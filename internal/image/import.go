@@ -104,6 +104,9 @@ func extractTar(r io.Reader, dest string) error {
 			}
 		case tar.TypeLink:
 			linkTarget := filepath.Join(dest, hdr.Linkname)
+			if linkTarget != cleanDest && !strings.HasPrefix(linkTarget, cleanDest+string(os.PathSeparator)) {
+				return fmt.Errorf("illegal hardlink target in tar: %q", hdr.Linkname)
+			}
 			os.Remove(target)
 			if err := os.Link(linkTarget, target); err != nil {
 				return err
