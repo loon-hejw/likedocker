@@ -33,14 +33,9 @@ func TestBuildInitCommandPassesUserArgs(t *testing.T) {
 	cmd := buildInitCommand(spec)
 
 	// The user command must be passed through after the sentinel.
-	joined := ""
-	for _, a := range cmd.Args {
-		joined += a + " "
-	}
 	if !contains(cmd.Args, "/bin/echo") || !contains(cmd.Args, "hello") {
 		t.Errorf("user args not propagated, got %v", cmd.Args)
 	}
-	_ = joined
 }
 
 func contains(ss []string, target string) bool {
