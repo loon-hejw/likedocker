@@ -5,9 +5,11 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
 
 	"github.com/hejw/likedocker/internal/cgroups"
 	"github.com/hejw/likedocker/internal/image"
+	"github.com/hejw/likedocker/internal/state"
 )
 
 // initSentinel is the hidden first argument that tells a re-exec'd process
@@ -17,9 +19,11 @@ const initSentinel = "__init"
 // ContainerSpec describes what to run inside the new namespaces.
 type ContainerSpec struct {
 	Hostname string
+	Name     string   // human-friendly container name; empty means use the id
 	Image    string   // image ref "name:tag"; empty means use the host rootfs (M1 behavior)
 	Memory   string   // memory limit like "256m"; empty means no limit
 	CPU      string   // cpu limit like "0.5" or "50%"; empty means no limit
+	Detach   bool     // run in background and return immediately
 	Args     []string // user command + args, e.g. ["/bin/sh", "-c", "echo hi"]
 }
 
@@ -60,71 +64,143 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 	return cmd
 }
 
-// Run launches the container: prepares an overlay rootfs (if an image is set)
-// and a cgroup (if limits are set), re-execs into new namespaces, applies the
-// cgroup to the child before it execs the user command, waits for it to exit,
-// and cleans up.
-func Run(spec ContainerSpec) error {
+// Run creates a container: prepares rootfs (if an image is set) and a cgroup
+// (if limits are set), records metadata to disk, launches it, and either waits
+// (foreground) or detaches (background). It returns the container id. Cleanup
+// of rootfs/cgroup is deferred to `rm`, not done here — the container persists.
+func Run(spec ContainerSpec) (string, error) {
+	st := state.DefaultStore()
+
 	id, err := newContainerID()
 	if err != nil {
-		return err
+		return "", err
+	}
+	name := spec.Name
+	if name == "" {
+		name = id
 	}
 
 	var rootfs string
 	if spec.Image != "" {
-		merged, cleanup, err := prepareRootfs(image.DefaultStore(), spec.Image, id)
+		merged, _, err := prepareRootfs(image.DefaultStore(), spec.Image, id)
 		if err != nil {
-			return err
+			return "", err
 		}
-		defer cleanup()
+		// NOTE: do not call the cleanup func here; `rm` unmounts/removes later.
 		rootfs = merged
 	}
 
-	// Set up a cgroup only if limits were requested.
 	var cg *cgroups.Cgroup
 	var syncRead, syncWrite *os.File
-	if spec.Memory != "" || spec.CPU != "" {
+	hasLimits := spec.Memory != "" || spec.CPU != ""
+	if hasLimits {
 		cg, err = cgroups.New(id)
 		if err != nil {
-			return err
+			return "", err
 		}
-		defer cg.Delete()
 		if spec.Memory != "" {
 			if err := cg.SetMemory(spec.Memory); err != nil {
-				return err
+				return "", err
 			}
 		}
 		if spec.CPU != "" {
 			if err := cg.SetCPU(spec.CPU); err != nil {
-				return err
+				return "", err
 			}
 		}
 		syncRead, syncWrite, err = os.Pipe()
 		if err != nil {
-			return fmt.Errorf("create sync pipe: %w", err)
+			return "", fmt.Errorf("create sync pipe: %w", err)
 		}
 		defer syncRead.Close()
 		defer syncWrite.Close()
 	}
 
 	cmd := buildInitCommand(spec, rootfs, syncRead)
-	if err := cmd.Start(); err != nil {
-		return err
+
+	// For background containers, detach into a new session so the container
+	// survives this CLI process exiting; redirect output to the log file.
+	var logFile *os.File
+	if spec.Detach {
+		logFile, err = openLogFile(st.Root, id)
+		if err != nil {
+			return "", err
+		}
+		cmd.Stdin = nil
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if cmd.SysProcAttr == nil {
+			cmd.SysProcAttr = &syscall.SysProcAttr{}
+		}
+		cmd.SysProcAttr.Setsid = true
 	}
 
+	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			logFile.Close()
+		}
+		return "", err
+	}
+
+	cgroupID := ""
 	if cg != nil {
-		// Child is blocked on fd 3. Add it to the cgroup, then release it.
+		cgroupID = id
 		if err := cg.AddProcess(cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait() // reap the killed child so it doesn't linger as a zombie
-			return err
+			_ = cmd.Wait()
+			if logFile != nil {
+				logFile.Close()
+			}
+			return "", err
 		}
 		if _, err := syncWrite.Write([]byte{1}); err != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait() // reap the killed child so it doesn't linger as a zombie
-			return fmt.Errorf("signal child to proceed: %w", err)
+			_ = cmd.Wait()
+			if logFile != nil {
+				logFile.Close()
+			}
+			return "", fmt.Errorf("signal child to proceed: %w", err)
 		}
 	}
 
-	return cmd.Wait()
+	c := &state.Container{
+		ID:        id,
+		Name:      name,
+		Image:     spec.Image,
+		Cmd:       spec.Args,
+		Status:    state.StatusRunning,
+		PID:       cmd.Process.Pid,
+		CgroupID:  cgroupID,
+		Rootfs:    rootfs,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := st.Save(c); err != nil {
+		return "", err
+	}
+
+	if spec.Detach {
+		// Background: close our copy of the log file and return immediately.
+		// The container keeps running in its own session.
+		if logFile != nil {
+			logFile.Close()
+		}
+		return id, nil
+	}
+
+	// Foreground: wait for the container to exit, then record the result.
+	waitErr := cmd.Wait()
+	code := 0
+	if waitErr != nil {
+		if exitErr, ok := waitErr.(*exec.ExitError); ok {
+			code = exitErr.ExitCode()
+		} else {
+			code = 1
+		}
+	}
+	c.Status = state.StatusExited
+	c.ExitCode = &code
+	if err := st.Save(c); err != nil {
+		return id, err
+	}
+	return id, nil
 }

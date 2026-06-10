@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"fmt"
+
 	"github.com/hejw/likedocker/internal/runtime"
 	"github.com/spf13/cobra"
 )
@@ -10,6 +12,8 @@ var (
 	runImage    string
 	runMemory   string
 	runCPU      string
+	runName     string
+	runDetach   bool
 )
 
 var runCmd = &cobra.Command{
@@ -19,12 +23,22 @@ var runCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		spec := runtime.ContainerSpec{
 			Hostname: runHostname,
+			Name:     runName,
 			Image:    runImage,
 			Memory:   runMemory,
 			CPU:      runCPU,
+			Detach:   runDetach,
 			Args:     args,
 		}
-		return runtime.Run(spec)
+		id, err := runtime.Run(spec)
+		if err != nil {
+			return err
+		}
+		if runDetach {
+			// Print the container id like docker does for detached runs.
+			fmt.Println(id)
+		}
+		return nil
 	},
 }
 
@@ -33,5 +47,7 @@ func init() {
 	runCmd.Flags().StringVar(&runImage, "image", "", "image to use as the container rootfs (name:tag); empty uses the host rootfs")
 	runCmd.Flags().StringVar(&runMemory, "memory", "", "memory limit, e.g. 256m or 1g; empty means no limit")
 	runCmd.Flags().StringVar(&runCPU, "cpu", "", "cpu limit, e.g. 0.5 or 50%; empty means no limit")
+	runCmd.Flags().StringVar(&runName, "name", "", "assign a name to the container")
+	runCmd.Flags().BoolVarP(&runDetach, "detach", "d", false, "run container in background and print its id")
 	rootCmd.AddCommand(runCmd)
 }

@@ -48,6 +48,12 @@ func New(id string) (*Cgroup, error) {
 	return c, nil
 }
 
+// FromID returns a Cgroup handle for an existing container id without creating
+// any directory. Use it for teardown (Delete) of a previously created cgroup.
+func FromID(id string) *Cgroup {
+	return &Cgroup{root: defaultRoot, id: id}
+}
+
 // enableControllers writes to the root cgroup's cgroup.subtree_control so that
 // child cgroups gain cpu and memory interface files. Writing controllers that
 // are already enabled is a no-op for the kernel.
