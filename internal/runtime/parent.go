@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"github.com/hejw/likedocker/internal/image"
 	"github.com/hejw/likedocker/internal/network"
 	"github.com/hejw/likedocker/internal/state"
+	"github.com/hejw/likedocker/internal/volume"
 )
 
 // initSentinel is the hidden first argument that tells a re-exec'd process
@@ -27,6 +29,7 @@ type ContainerSpec struct {
 	Detach      bool                  // run in background and return immediately
 	NetworkMode string                // "bridge" (default) or "none"
 	Ports       []network.PortMapping // host->container port forwards
+	Mounts      []volume.Mount        // volume bind mounts
 	Args        []string              // user command + args, e.g. ["/bin/sh", "-c", "echo hi"]
 }
 
@@ -50,6 +53,11 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 	env := append(os.Environ(), "LIKEDOCKER_HOSTNAME="+spec.Hostname)
 	if rootfs != "" {
 		env = append(env, "LIKEDOCKER_ROOTFS="+rootfs)
+	}
+	if len(spec.Mounts) > 0 {
+		if data, err := json.Marshal(spec.Mounts); err == nil {
+			env = append(env, "LIKEDOCKER_MOUNTS="+string(data))
+		}
 	}
 	if syncRead != nil {
 		// The child inherits ExtraFiles starting at fd 3.
@@ -196,6 +204,10 @@ func Run(spec ContainerSpec) (string, error) {
 	for i, p := range spec.Ports {
 		ports[i] = state.PortMapping{Host: p.Host, Container: p.Container}
 	}
+	mounts := make([]state.Mount, len(spec.Mounts))
+	for i, m := range spec.Mounts {
+		mounts[i] = state.Mount{Source: m.Source, Target: m.Target}
+	}
 	c := &state.Container{
 		ID:        id,
 		Name:      name,
@@ -205,6 +217,7 @@ func Run(spec ContainerSpec) (string, error) {
 		PID:       cmd.Process.Pid,
 		IP:        netRes.IP,
 		Ports:     ports,
+		Mounts:    mounts,
 		CgroupID:  cgroupID,
 		Rootfs:    rootfs,
 		HostVeth:  netRes.HostVeth,
