@@ -55,9 +55,10 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 		env = append(env, "LIKEDOCKER_ROOTFS="+rootfs)
 	}
 	if len(spec.Mounts) > 0 {
-		if data, err := json.Marshal(spec.Mounts); err == nil {
-			env = append(env, "LIKEDOCKER_MOUNTS="+string(data))
-		}
+		// Mounts is []volume.Mount with only string fields, so Marshal cannot
+		// fail; ignore the error rather than silently dropping the mounts.
+		data, _ := json.Marshal(spec.Mounts)
+		env = append(env, "LIKEDOCKER_MOUNTS="+string(data))
 	}
 	if syncRead != nil {
 		// The child inherits ExtraFiles starting at fd 3.
