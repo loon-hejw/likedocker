@@ -1,11 +1,15 @@
 package runtime
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
+
+	"github.com/hejw/likedocker/internal/volume"
 )
 
 // IsInitProcess reports whether this process was re-exec'd as the in-container
@@ -47,12 +51,21 @@ func InitMain() error {
 		return fmt.Errorf("make mount propagation private: %w", err)
 	}
 
-	// 3. Switch to the container's own rootfs if one was prepared. With a
-	//    rootfs we pivot_root into it and mount /proc + /sys inside. Without
-	//    one (no --image), fall back to M1 behavior: stay on the host rootfs
-	//    and just mount a fresh /proc. (pivot_root requires the root mount to
-	//    be non-shared, which step 2's make-rprivate already ensured.)
-	if rootfs := os.Getenv("LIKEDOCKER_ROOTFS"); rootfs != "" {
+	// 3. Bind-mount volumes, then switch to the container's own rootfs. Volume
+	//    bind mounts happen in this (private) mount namespace BEFORE pivot_root:
+	//    each volume is bound to <rootfs>/<target> so it appears at /<target>
+	//    after the pivot. Without a rootfs (no --image) we bind directly at the
+	//    target on the current root.
+	rootfs := os.Getenv("LIKEDOCKER_ROOTFS")
+	mounts, err := parseMountsEnv()
+	if err != nil {
+		return err
+	}
+	if err := bindVolumes(rootfs, mounts); err != nil {
+		return err
+	}
+
+	if rootfs != "" {
 		if err := pivotRoot(rootfs); err != nil {
 			return fmt.Errorf("pivot root: %w", err)
 		}
@@ -85,4 +98,37 @@ func InitMain() error {
 		return fmt.Errorf("look up command %q: %w", userArgs[0], err)
 	}
 	return syscall.Exec(binary, userArgs, os.Environ())
+}
+
+// parseMountsEnv decodes the LIKEDOCKER_MOUNTS env var (a JSON array of volume
+// mounts) passed by the parent. An empty/unset value means no volumes.
+func parseMountsEnv() ([]volume.Mount, error) {
+	raw := os.Getenv("LIKEDOCKER_MOUNTS")
+	if raw == "" {
+		return nil, nil
+	}
+	var mounts []volume.Mount
+	if err := json.Unmarshal([]byte(raw), &mounts); err != nil {
+		return nil, fmt.Errorf("parse mounts: %w", err)
+	}
+	return mounts, nil
+}
+
+// bindVolumes bind-mounts each volume's source onto its target. When rootfs is
+// non-empty the target is resolved under the rootfs (so it lands at /<target>
+// after pivot_root); otherwise it is bound at the target on the current root.
+func bindVolumes(rootfs string, mounts []volume.Mount) error {
+	for _, m := range mounts {
+		target := m.Target
+		if rootfs != "" {
+			target = filepath.Join(rootfs, m.Target)
+		}
+		if err := os.MkdirAll(target, 0755); err != nil {
+			return fmt.Errorf("create mount target %s: %w", target, err)
+		}
+		if err := syscall.Mount(m.Source, target, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind mount %s -> %s: %w", m.Source, target, err)
+		}
+	}
+	return nil
 }
