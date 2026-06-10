@@ -8,6 +8,8 @@ import (
 var (
 	runHostname string
 	runImage    string
+	runMemory   string
+	runCPU      string
 )
 
 var runCmd = &cobra.Command{
@@ -18,6 +20,8 @@ var runCmd = &cobra.Command{
 		spec := runtime.ContainerSpec{
 			Hostname: runHostname,
 			Image:    runImage,
+			Memory:   runMemory,
+			CPU:      runCPU,
 			Args:     args,
 		}
 		return runtime.Run(spec)
@@ -27,5 +31,7 @@ var runCmd = &cobra.Command{
 func init() {
 	runCmd.Flags().StringVar(&runHostname, "hostname", "likedocker", "hostname inside the container")
 	runCmd.Flags().StringVar(&runImage, "image", "", "image to use as the container rootfs (name:tag); empty uses the host rootfs")
+	runCmd.Flags().StringVar(&runMemory, "memory", "", "memory limit, e.g. 256m or 1g; empty means no limit")
+	runCmd.Flags().StringVar(&runCPU, "cpu", "", "cpu limit, e.g. 0.5 or 50%; empty means no limit")
 	rootCmd.AddCommand(runCmd)
 }
