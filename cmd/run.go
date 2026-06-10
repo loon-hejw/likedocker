@@ -5,6 +5,7 @@ import (
 
 	"github.com/hejw/likedocker/internal/network"
 	"github.com/hejw/likedocker/internal/runtime"
+	"github.com/hejw/likedocker/internal/volume"
 	"github.com/spf13/cobra"
 )
 
@@ -17,6 +18,7 @@ var (
 	runDetach   bool
 	runNetwork  string
 	runPublish  []string
+	runVolumes  []string
 )
 
 var runCmd = &cobra.Command{
@@ -32,6 +34,15 @@ var runCmd = &cobra.Command{
 			}
 			ports = append(ports, network.PortMapping{Host: host, Container: ctr})
 		}
+		var mounts []volume.Mount
+		vs := volume.DefaultStore()
+		for _, v := range runVolumes {
+			m, err := vs.Resolve(v)
+			if err != nil {
+				return err
+			}
+			mounts = append(mounts, m)
+		}
 		spec := runtime.ContainerSpec{
 			Hostname:    runHostname,
 			Name:        runName,
@@ -41,6 +52,7 @@ var runCmd = &cobra.Command{
 			Detach:      runDetach,
 			NetworkMode: runNetwork,
 			Ports:       ports,
+			Mounts:      mounts,
 			Args:        args,
 		}
 		id, err := runtime.Run(spec)
@@ -64,5 +76,6 @@ func init() {
 	runCmd.Flags().BoolVarP(&runDetach, "detach", "d", false, "run container in background and print its id")
 	runCmd.Flags().StringVar(&runNetwork, "network", "bridge", "network mode: bridge or none")
 	runCmd.Flags().StringArrayVarP(&runPublish, "publish", "p", nil, "publish a container port to the host (host:container)")
+	runCmd.Flags().StringArrayVarP(&runVolumes, "volume", "v", nil, "bind mount a volume (name:/path or /host/path:/path)")
 	rootCmd.AddCommand(runCmd)
 }
