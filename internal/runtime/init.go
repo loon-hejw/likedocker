@@ -65,7 +65,20 @@ func InitMain() error {
 		}
 	}
 
-	// 4. Resolve the user command against PATH and exec it, replacing this
+	// 4. If the parent is putting us into a cgroup, block until it signals
+	//    that it has done so. The read end of the sync pipe is fd 3 (passed
+	//    via ExtraFiles). This guarantees the user command runs already
+	//    constrained.
+	if os.Getenv(envSyncWait) != "" {
+		syncPipe := os.NewFile(3, "likedocker-sync")
+		if syncPipe != nil {
+			buf := make([]byte, 1)
+			_, _ = syncPipe.Read(buf)
+			syncPipe.Close()
+		}
+	}
+
+	// 5. Resolve the user command against PATH and exec it, replacing this
 	//    process image. After this call, the user command IS PID 1.
 	binary, err := exec.LookPath(userArgs[0])
 	if err != nil {
