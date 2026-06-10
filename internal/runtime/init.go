@@ -47,10 +47,22 @@ func InitMain() error {
 		return fmt.Errorf("make mount propagation private: %w", err)
 	}
 
-	// 3. Mount a fresh /proc so that `ps` etc. reflect the new PID namespace.
-	//    (We are still on the host rootfs in M1; pivot_root comes in M2.)
-	if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
-		return fmt.Errorf("mount /proc: %w", err)
+	// 3. Switch to the container's own rootfs if one was prepared. With a
+	//    rootfs we pivot_root into it and mount /proc + /sys inside. Without
+	//    one (no --image), fall back to M1 behavior: stay on the host rootfs
+	//    and just mount a fresh /proc. (pivot_root requires the root mount to
+	//    be non-shared, which step 2's make-rprivate already ensured.)
+	if rootfs := os.Getenv("LIKEDOCKER_ROOTFS"); rootfs != "" {
+		if err := pivotRoot(rootfs); err != nil {
+			return fmt.Errorf("pivot root: %w", err)
+		}
+		if err := mountContainerFilesystems(); err != nil {
+			return fmt.Errorf("mount container filesystems: %w", err)
+		}
+	} else {
+		if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
+			return fmt.Errorf("mount /proc: %w", err)
+		}
 	}
 
 	// 4. Resolve the user command against PATH and exec it, replacing this

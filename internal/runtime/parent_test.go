@@ -10,7 +10,7 @@ func TestBuildInitCommand(t *testing.T) {
 		Args:     []string{"/bin/sh", "-c", "echo hi"},
 	}
 
-	cmd := buildInitCommand(spec)
+	cmd := buildInitCommand(spec, "")
 
 	// First arg after the binary path must be the __init sentinel.
 	if len(cmd.Args) < 2 {
@@ -30,7 +30,7 @@ func TestBuildInitCommandPassesUserArgs(t *testing.T) {
 		Args:     []string{"/bin/echo", "hello"},
 	}
 
-	cmd := buildInitCommand(spec)
+	cmd := buildInitCommand(spec, "")
 
 	// The user command must be passed through after the sentinel.
 	if !contains(cmd.Args, "/bin/echo") || !contains(cmd.Args, "hello") {
@@ -41,6 +41,31 @@ func TestBuildInitCommandPassesUserArgs(t *testing.T) {
 func contains(ss []string, target string) bool {
 	for _, s := range ss {
 		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func TestBuildInitCommandSetsRootfsEnv(t *testing.T) {
+	spec := ContainerSpec{Hostname: "box1", Args: []string{"/bin/sh"}}
+
+	withRootfs := buildInitCommand(spec, "/var/lib/likedocker/containers/abc/merged")
+	if !envContains(withRootfs.Env, "LIKEDOCKER_ROOTFS=/var/lib/likedocker/containers/abc/merged") {
+		t.Errorf("expected LIKEDOCKER_ROOTFS in env, got %v", withRootfs.Env)
+	}
+
+	noRootfs := buildInitCommand(spec, "")
+	for _, e := range noRootfs.Env {
+		if len(e) >= 17 && e[:17] == "LIKEDOCKER_ROOTFS" {
+			t.Errorf("did not expect LIKEDOCKER_ROOTFS when rootfs empty, got %q", e)
+		}
+	}
+}
+
+func envContains(env []string, target string) bool {
+	for _, e := range env {
+		if e == target {
 			return true
 		}
 	}
