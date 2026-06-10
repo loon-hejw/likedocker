@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/hejw/likedocker/internal/cgroups"
 	"github.com/hejw/likedocker/internal/state"
@@ -27,6 +28,13 @@ func RemoveContainer(st *state.Store, id string, force bool) error {
 	}
 	if c.Status == state.StatusRunning && force {
 		_ = syscall.Kill(c.PID, syscall.SIGKILL)
+		// SIGKILL is asynchronous: the kernel needs a moment to reap the
+		// process. We must wait for it to die before deleting the cgroup,
+		// because cgroup v2 refuses to remove a directory that still has
+		// member processes (EBUSY). Skipping this wait would leak an orphan
+		// cgroup dir under /sys/fs/cgroup/likedocker, since st.Remove below
+		// then drops the metadata that points to it.
+		waitForExit(c.PID, time.Second)
 	}
 
 	// Unmount the overlay merged dir if a rootfs was prepared.
@@ -48,4 +56,17 @@ func RemoveContainer(st *state.Store, id string, force bool) error {
 		return err
 	}
 	return nil
+}
+
+// waitForExit polls until the process with the given pid is gone or the
+// timeout elapses. It is used after SIGKILL so that the cgroup can be deleted
+// once its last member process has been reaped.
+func waitForExit(pid int, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, syscall.Signal(0)); err == syscall.ESRCH {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
