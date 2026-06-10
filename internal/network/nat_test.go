@@ -59,3 +59,47 @@ func TestDNATRuleArgs(t *testing.T) {
 		t.Errorf("dnatRuleArgs = %v, want %v", got, want)
 	}
 }
+
+func TestWithVerb(t *testing.T) {
+	cases := []struct {
+		name string
+		verb string
+		args []string
+		want []string
+	}{
+		{
+			// nf_tables requires "-t <table>" before the verb, so the verb
+			// must be spliced in after the table specifier.
+			name: "table specifier splices verb after it",
+			verb: "-A",
+			args: []string{"-t", "nat", "POSTROUTING", "-j", "MASQUERADE"},
+			want: []string{"-t", "nat", "-A", "POSTROUTING", "-j", "MASQUERADE"},
+		},
+		{
+			name: "check verb spliced after table",
+			verb: "-C",
+			args: []string{"-t", "nat", "PREROUTING", "--dport", "8080"},
+			want: []string{"-t", "nat", "-C", "PREROUTING", "--dport", "8080"},
+		},
+		{
+			name: "no table specifier prepends verb",
+			verb: "-A",
+			args: []string{"FORWARD", "-j", "ACCEPT"},
+			want: []string{"-A", "FORWARD", "-j", "ACCEPT"},
+		},
+		{
+			name: "empty args prepends verb",
+			verb: "-D",
+			args: []string{},
+			want: []string{"-D"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := withVerb(c.verb, c.args)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("withVerb(%q, %v) = %v, want %v", c.verb, c.args, got, c.want)
+			}
+		})
+	}
+}
