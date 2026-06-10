@@ -116,10 +116,12 @@ func Run(spec ContainerSpec) error {
 		// Child is blocked on fd 3. Add it to the cgroup, then release it.
 		if err := cg.AddProcess(cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
+			_ = cmd.Wait() // reap the killed child so it doesn't linger as a zombie
 			return err
 		}
 		if _, err := syncWrite.Write([]byte{1}); err != nil {
 			_ = cmd.Process.Kill()
+			_ = cmd.Wait() // reap the killed child so it doesn't linger as a zombie
 			return fmt.Errorf("signal child to proceed: %w", err)
 		}
 	}
