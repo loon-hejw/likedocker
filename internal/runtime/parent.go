@@ -39,3 +39,10 @@ func buildInitCommand(spec ContainerSpec) *exec.Cmd {
 
 	return cmd
 }
+
+// Run launches the container: re-execs into new namespaces, waits for the
+// in-container process to exit, and returns its exit error (if any).
+func Run(spec ContainerSpec) error {
+	cmd := buildInitCommand(spec)
+	return cmd.Run()
+}
