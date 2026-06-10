@@ -37,6 +37,7 @@ type Container struct {
 	Mounts    []Mount       `json:"mounts,omitempty"`
 	CgroupID  string        `json:"cgroup_id,omitempty"`
 	Rootfs    string        `json:"rootfs,omitempty"`
+	HostVeth  string        `json:"host_veth,omitempty"`
 	CreatedAt time.Time     `json:"created_at"`
 	ExitCode  *int          `json:"exit_code"`
 }
