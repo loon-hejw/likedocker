@@ -62,10 +62,16 @@ func Setup(root string, req Request) (*Result, error) {
 		return nil, err
 	}
 
+	// Track installed mappings so we can roll back the whole network if a later
+	// step fails — the caller treats a Setup error as "nothing was set up" and
+	// does not run Teardown, so we must clean up after ourselves here.
+	var added []PortMapping
 	for _, p := range req.Ports {
 		if err := AddPortMapping(p.Host, ip, p.Container); err != nil {
+			Teardown(root, req.ContainerID, hostVeth, ip, added)
 			return nil, fmt.Errorf("add port mapping %d:%d: %w", p.Host, p.Container, err)
 		}
+		added = append(added, p)
 	}
 
 	return &Result{IP: ip, HostVeth: hostVeth}, nil
