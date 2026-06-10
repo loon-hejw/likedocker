@@ -1,8 +1,6 @@
 package cmd
 
 import (
-	"errors"
-
 	"github.com/hejw/likedocker/internal/runtime"
 	"github.com/spf13/cobra"
 )
@@ -14,9 +12,6 @@ var runCmd = &cobra.Command{
 	Short: "Run a command in a new set of namespaces",
 	Args:  cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if len(args) == 0 {
-			return errors.New("a command to run is required")
-		}
 		spec := runtime.ContainerSpec{
 			Hostname: runHostname,
 			Args:     args,
