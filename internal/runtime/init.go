@@ -8,9 +8,9 @@ import (
 	"syscall"
 )
 
-// isInitProcess reports whether this process was re-exec'd as the in-container
+// IsInitProcess reports whether this process was re-exec'd as the in-container
 // init (i.e. argv[1] == "__init").
-func isInitProcess(argv []string) bool {
+func IsInitProcess(argv []string) bool {
 	return len(argv) >= 2 && argv[1] == initSentinel
 }
 

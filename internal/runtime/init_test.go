@@ -32,13 +32,13 @@ func TestParseInitArgsMissingCommand(t *testing.T) {
 }
 
 func TestIsInitProcess(t *testing.T) {
-	if !isInitProcess([]string{"/proc/self/exe", "__init", "/bin/sh"}) {
-		t.Error("expected isInitProcess=true when argv[1] is __init")
+	if !IsInitProcess([]string{"/proc/self/exe", "__init", "/bin/sh"}) {
+		t.Error("expected IsInitProcess=true when argv[1] is __init")
 	}
-	if isInitProcess([]string{"likedocker", "run", "alpine"}) {
-		t.Error("expected isInitProcess=false for normal CLI invocation")
+	if IsInitProcess([]string{"likedocker", "run", "alpine"}) {
+		t.Error("expected IsInitProcess=false for normal CLI invocation")
 	}
-	if isInitProcess([]string{"likedocker"}) {
-		t.Error("expected isInitProcess=false when only one arg")
+	if IsInitProcess([]string{"likedocker"}) {
+		t.Error("expected IsInitProcess=false when only one arg")
 	}
 }
