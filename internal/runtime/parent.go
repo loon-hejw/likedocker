@@ -9,6 +9,7 @@ import (
 
 	"github.com/hejw/likedocker/internal/cgroups"
 	"github.com/hejw/likedocker/internal/image"
+	"github.com/hejw/likedocker/internal/network"
 	"github.com/hejw/likedocker/internal/state"
 )
 
@@ -18,13 +19,15 @@ const initSentinel = "__init"
 
 // ContainerSpec describes what to run inside the new namespaces.
 type ContainerSpec struct {
-	Hostname string
-	Name     string   // human-friendly container name; empty means use the id
-	Image    string   // image ref "name:tag"; empty means use the host rootfs (M1 behavior)
-	Memory   string   // memory limit like "256m"; empty means no limit
-	CPU      string   // cpu limit like "0.5" or "50%"; empty means no limit
-	Detach   bool     // run in background and return immediately
-	Args     []string // user command + args, e.g. ["/bin/sh", "-c", "echo hi"]
+	Hostname    string
+	Name        string                // human-friendly container name; empty means use the id
+	Image       string                // image ref "name:tag"; empty means use the host rootfs (M1 behavior)
+	Memory      string                // memory limit like "256m"; empty means no limit
+	CPU         string                // cpu limit like "0.5" or "50%"; empty means no limit
+	Detach      bool                  // run in background and return immediately
+	NetworkMode string                // "bridge" (default) or "none"
+	Ports       []network.PortMapping // host->container port forwards
+	Args        []string              // user command + args, e.g. ["/bin/sh", "-c", "echo hi"]
 }
 
 // envSyncWait, when set on the child, tells InitMain to block on fd 3 until the
@@ -58,7 +61,8 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWUTS |
 			syscall.CLONE_NEWPID |
-			syscall.CLONE_NEWNS,
+			syscall.CLONE_NEWNS |
+			syscall.CLONE_NEWNET, // isolated network namespace
 	}
 
 	return cmd
@@ -91,7 +95,6 @@ func Run(spec ContainerSpec) (string, error) {
 	}
 
 	var cg *cgroups.Cgroup
-	var syncRead, syncWrite *os.File
 	hasLimits := spec.Memory != "" || spec.CPU != ""
 	if hasLimits {
 		cg, err = cgroups.New(id)
@@ -108,13 +111,16 @@ func Run(spec ContainerSpec) (string, error) {
 				return "", err
 			}
 		}
-		syncRead, syncWrite, err = os.Pipe()
-		if err != nil {
-			return "", fmt.Errorf("create sync pipe: %w", err)
-		}
-		defer syncRead.Close()
-		defer syncWrite.Close()
 	}
+
+	// Always use a sync pipe in M5: the child must wait for the parent to set
+	// up its network namespace before it execs the user command.
+	syncRead, syncWrite, err := os.Pipe()
+	if err != nil {
+		return "", fmt.Errorf("create sync pipe: %w", err)
+	}
+	defer syncRead.Close()
+	defer syncWrite.Close()
 
 	cmd := buildInitCommand(spec, rootfs, syncRead)
 
@@ -153,16 +159,43 @@ func Run(spec ContainerSpec) (string, error) {
 			}
 			return "", err
 		}
-		if _, err := syncWrite.Write([]byte{1}); err != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			if logFile != nil {
-				logFile.Close()
-			}
-			return "", fmt.Errorf("signal child to proceed: %w", err)
-		}
 	}
 
+	// Configure the container's network now that its netns exists (it is
+	// blocked on the sync pipe, so its netns is stable).
+	mode := spec.NetworkMode
+	if mode == "" {
+		mode = network.ModeBridge
+	}
+	netRes, err := network.Setup(st.Root, network.Request{
+		ContainerID: id,
+		PID:         cmd.Process.Pid,
+		Mode:        mode,
+		Ports:       spec.Ports,
+	})
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if logFile != nil {
+			logFile.Close()
+		}
+		return "", fmt.Errorf("setup network: %w", err)
+	}
+
+	// Release the child to exec the user command.
+	if _, err := syncWrite.Write([]byte{1}); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if logFile != nil {
+			logFile.Close()
+		}
+		return "", fmt.Errorf("signal child to proceed: %w", err)
+	}
+
+	ports := make([]state.PortMapping, len(spec.Ports))
+	for i, p := range spec.Ports {
+		ports[i] = state.PortMapping{Host: p.Host, Container: p.Container}
+	}
 	c := &state.Container{
 		ID:        id,
 		Name:      name,
@@ -170,8 +203,11 @@ func Run(spec ContainerSpec) (string, error) {
 		Cmd:       spec.Args,
 		Status:    state.StatusRunning,
 		PID:       cmd.Process.Pid,
+		IP:        netRes.IP,
+		Ports:     ports,
 		CgroupID:  cgroupID,
 		Rootfs:    rootfs,
+		HostVeth:  netRes.HostVeth,
 		CreatedAt: time.Now().UTC(),
 	}
 	if err := st.Save(c); err != nil {

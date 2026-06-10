@@ -43,14 +43,29 @@ func dnatRuleArgs(hostPort int, containerIP string, containerPort int) []string 
 	}
 }
 
+// withVerb assembles a full iptables argument list. iptables (nf_tables
+// backend) requires the table specifier "-t <table>" to appear BEFORE the
+// chain verb (-A/-C/-D), so if args lead with "-t <table>" we splice the verb
+// in after it: e.g. ["-t","nat","POSTROUTING",...] + verb "-A" becomes
+// ["-t","nat","-A","POSTROUTING",...].
+func withVerb(verb string, args []string) []string {
+	if len(args) >= 2 && args[0] == "-t" {
+		out := make([]string, 0, len(args)+1)
+		out = append(out, args[0], args[1], verb)
+		out = append(out, args[2:]...)
+		return out
+	}
+	return append([]string{verb}, args...)
+}
+
 // iptablesEnsure adds a rule only if it does not already exist (idempotent):
 // `iptables -C <rule>` checks; if absent, `iptables -A <rule>` appends.
 func iptablesEnsure(args []string) error {
-	check := append([]string{"-C"}, args...)
+	check := withVerb("-C", args)
 	if err := exec.Command("iptables", check...).Run(); err == nil {
 		return nil // already present
 	}
-	add := append([]string{"-A"}, args...)
+	add := withVerb("-A", args)
 	out, err := exec.Command("iptables", add...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("iptables -A %v: %w (%s)", args, err, strings.TrimSpace(string(out)))
@@ -60,7 +75,7 @@ func iptablesEnsure(args []string) error {
 
 // iptablesDelete removes a rule, ignoring "rule does not exist" errors.
 func iptablesDelete(args []string) error {
-	del := append([]string{"-D"}, args...)
+	del := withVerb("-D", args)
 	if out, err := exec.Command("iptables", del...).CombinedOutput(); err != nil {
 		// Deleting a non-existent rule returns non-zero; treat as best-effort.
 		_ = out
