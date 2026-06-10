@@ -1,0 +1,44 @@
+package runtime
+
+import (
+	"reflect"
+	"testing"
+)
+
+func TestParseInitArgs(t *testing.T) {
+	// Simulated argv inside the re-exec'd process:
+	// os.Args = ["/proc/self/exe", "__init", "/bin/echo", "hello"]
+	argv := []string{"/proc/self/exe", "__init", "/bin/echo", "hello"}
+
+	userArgs, err := parseInitArgs(argv)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []string{"/bin/echo", "hello"}
+	if !reflect.DeepEqual(userArgs, want) {
+		t.Errorf("got %v, want %v", userArgs, want)
+	}
+}
+
+func TestParseInitArgsMissingCommand(t *testing.T) {
+	// No user command after the sentinel.
+	argv := []string{"/proc/self/exe", "__init"}
+
+	_, err := parseInitArgs(argv)
+	if err == nil {
+		t.Error("expected error when no command is given, got nil")
+	}
+}
+
+func TestIsInitProcess(t *testing.T) {
+	if !IsInitProcess([]string{"/proc/self/exe", "__init", "/bin/sh"}) {
+		t.Error("expected IsInitProcess=true when argv[1] is __init")
+	}
+	if IsInitProcess([]string{"likedocker", "run", "alpine"}) {
+		t.Error("expected IsInitProcess=false for normal CLI invocation")
+	}
+	if IsInitProcess([]string{"likedocker"}) {
+		t.Error("expected IsInitProcess=false when only one arg")
+	}
+}
