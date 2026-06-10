@@ -5,7 +5,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var runHostname string
+var (
+	runHostname string
+	runImage    string
+)
 
 var runCmd = &cobra.Command{
 	Use:   "run [flags] -- COMMAND [ARG...]",
@@ -14,6 +17,7 @@ var runCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		spec := runtime.ContainerSpec{
 			Hostname: runHostname,
+			Image:    runImage,
 			Args:     args,
 		}
 		return runtime.Run(spec)
@@ -22,5 +26,6 @@ var runCmd = &cobra.Command{
 
 func init() {
 	runCmd.Flags().StringVar(&runHostname, "hostname", "likedocker", "hostname inside the container")
+	runCmd.Flags().StringVar(&runImage, "image", "", "image to use as the container rootfs (name:tag); empty uses the host rootfs")
 	rootCmd.AddCommand(runCmd)
 }
