@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -57,7 +58,7 @@ func TestBuildInitCommandSetsRootfsEnv(t *testing.T) {
 
 	noRootfs := buildInitCommand(spec, "")
 	for _, e := range noRootfs.Env {
-		if len(e) >= 17 && e[:17] == "LIKEDOCKER_ROOTFS" {
+		if strings.HasPrefix(e, "LIKEDOCKER_ROOTFS=") {
 			t.Errorf("did not expect LIKEDOCKER_ROOTFS when rootfs empty, got %q", e)
 		}
 	}
