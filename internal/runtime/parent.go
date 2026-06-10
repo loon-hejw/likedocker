@@ -148,11 +148,17 @@ func Run(spec ContainerSpec) (string, error) {
 		if err := cg.AddProcess(cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
+			if logFile != nil {
+				logFile.Close()
+			}
 			return "", err
 		}
 		if _, err := syncWrite.Write([]byte{1}); err != nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
+			if logFile != nil {
+				logFile.Close()
+			}
 			return "", fmt.Errorf("signal child to proceed: %w", err)
 		}
 	}
