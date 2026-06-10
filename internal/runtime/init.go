@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
@@ -36,27 +37,27 @@ func InitMain() error {
 	//    calling sethostname("").
 	if hn := os.Getenv("LIKEDOCKER_HOSTNAME"); hn != "" {
 		if err := syscall.Sethostname([]byte(hn)); err != nil {
-			return err
+			return fmt.Errorf("set hostname: %w", err)
 		}
 	}
 
 	// 2. Make mount propagation private so our mounts don't leak to the host.
 	//    Equivalent to: mount --make-rprivate /
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
-		return err
+		return fmt.Errorf("make mount propagation private: %w", err)
 	}
 
 	// 3. Mount a fresh /proc so that `ps` etc. reflect the new PID namespace.
 	//    (We are still on the host rootfs in M1; pivot_root comes in M2.)
 	if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
-		return err
+		return fmt.Errorf("mount /proc: %w", err)
 	}
 
 	// 4. Resolve the user command against PATH and exec it, replacing this
 	//    process image. After this call, the user command IS PID 1.
 	binary, err := exec.LookPath(userArgs[0])
 	if err != nil {
-		return err
+		return fmt.Errorf("look up command %q: %w", userArgs[0], err)
 	}
 	return syscall.Exec(binary, userArgs, os.Environ())
 }
