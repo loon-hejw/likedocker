@@ -64,6 +64,10 @@ func Execute(p *Pipeline) error {
 	for _, stage := range p.Stages {
 		fmt.Printf("=== stage: %s ===\n", stage.Name)
 
+		if len(stage.Steps) == 0 {
+			return fmt.Errorf("stage %q has no steps", stage.Name)
+		}
+
 		script := "cd " + workdir + " && " + strings.Join(stage.Steps, " && ")
 		spec := runtime.ContainerSpec{
 			Image:  p.StageImage(stage),
