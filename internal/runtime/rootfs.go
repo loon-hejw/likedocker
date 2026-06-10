@@ -13,6 +13,10 @@ import (
 // merged dirs, and mounts an overlay at merged. It returns the merged mountpoint
 // (the container's future root) and a cleanup function that unmounts the overlay
 // and removes the container dir.
+//
+// On error the returned cleanup func is nil and prepareRootfs has already
+// removed anything it created, so the caller must check the error before
+// deferring cleanup (deferring a nil func panics).
 func prepareRootfs(store *image.Store, imageRef, containerID string) (string, func(), error) {
 	name, tag := image.ParseImageRef(imageRef)
 	lower := store.LayerDir(name, tag)
@@ -28,11 +32,13 @@ func prepareRootfs(store *image.Store, imageRef, containerID string) (string, fu
 
 	for _, d := range []string{upper, work, merged} {
 		if err := os.MkdirAll(d, 0755); err != nil {
+			_ = os.RemoveAll(cdir)
 			return "", nil, fmt.Errorf("create %s: %w", d, err)
 		}
 	}
 
 	if err := image.MountOverlay(lower, upper, work, merged); err != nil {
+		_ = os.RemoveAll(cdir)
 		return "", nil, err
 	}
 
