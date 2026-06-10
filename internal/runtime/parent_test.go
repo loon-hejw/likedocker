@@ -1,0 +1,53 @@
+package runtime
+
+import (
+	"testing"
+)
+
+func TestBuildInitCommand(t *testing.T) {
+	spec := ContainerSpec{
+		Hostname: "box1",
+		Args:     []string{"/bin/sh", "-c", "echo hi"},
+	}
+
+	cmd := buildInitCommand(spec)
+
+	// First arg after the binary path must be the __init sentinel.
+	if len(cmd.Args) < 2 {
+		t.Fatalf("expected at least 2 args, got %v", cmd.Args)
+	}
+	if cmd.Args[0] != "/proc/self/exe" {
+		t.Errorf("expected re-exec via /proc/self/exe, got %q", cmd.Args[0])
+	}
+	if cmd.Args[1] != "__init" {
+		t.Errorf("expected __init sentinel as first arg, got %q", cmd.Args[1])
+	}
+}
+
+func TestBuildInitCommandPassesUserArgs(t *testing.T) {
+	spec := ContainerSpec{
+		Hostname: "box1",
+		Args:     []string{"/bin/echo", "hello"},
+	}
+
+	cmd := buildInitCommand(spec)
+
+	// The user command must be passed through after the sentinel.
+	joined := ""
+	for _, a := range cmd.Args {
+		joined += a + " "
+	}
+	if !contains(cmd.Args, "/bin/echo") || !contains(cmd.Args, "hello") {
+		t.Errorf("user args not propagated, got %v", cmd.Args)
+	}
+	_ = joined
+}
+
+func contains(ss []string, target string) bool {
+	for _, s := range ss {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
