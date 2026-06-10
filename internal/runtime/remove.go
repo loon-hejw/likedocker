@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hejw/likedocker/internal/cgroups"
+	"github.com/hejw/likedocker/internal/network"
 	"github.com/hejw/likedocker/internal/state"
 )
 
@@ -50,6 +51,13 @@ func RemoveContainer(st *state.Store, id string, force bool) error {
 		cg := cgroups.FromID(c.CgroupID)
 		_ = cg.Delete()
 	}
+
+	// Tear down networking: remove port mappings, delete the veth, free the IP.
+	ports := make([]network.PortMapping, len(c.Ports))
+	for i, p := range c.Ports {
+		ports[i] = network.PortMapping{Host: p.Host, Container: p.Container}
+	}
+	network.Teardown(st.Root, id, c.HostVeth, c.IP, ports)
 
 	// Remove the container directory (config.json, upper/work/merged, logs).
 	if err := st.Remove(id); err != nil {

@@ -27,10 +27,10 @@ func ExecInContainer(st *state.Store, id string, args []string) error {
 		return fmt.Errorf("exec requires a command")
 	}
 
-	// nsenter -t <pid> -m -u -i -p -- <cmd...>
+	// nsenter -t <pid> -m -u -i -n -p -- <cmd...>
 	nsenterArgs := []string{
 		"-t", strconv.Itoa(c.PID),
-		"-m", "-u", "-i", "-p",
+		"-m", "-u", "-i", "-n", "-p",
 		"--",
 	}
 	nsenterArgs = append(nsenterArgs, args...)

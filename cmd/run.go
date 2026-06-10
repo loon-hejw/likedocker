@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 
+	"github.com/hejw/likedocker/internal/network"
 	"github.com/hejw/likedocker/internal/runtime"
 	"github.com/spf13/cobra"
 )
@@ -14,6 +15,8 @@ var (
 	runCPU      string
 	runName     string
 	runDetach   bool
+	runNetwork  string
+	runPublish  []string
 )
 
 var runCmd = &cobra.Command{
@@ -21,14 +24,24 @@ var runCmd = &cobra.Command{
 	Short: "Run a command in a new set of namespaces",
 	Args:  cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		var ports []network.PortMapping
+		for _, p := range runPublish {
+			host, ctr, err := network.ParsePortMapping(p)
+			if err != nil {
+				return err
+			}
+			ports = append(ports, network.PortMapping{Host: host, Container: ctr})
+		}
 		spec := runtime.ContainerSpec{
-			Hostname: runHostname,
-			Name:     runName,
-			Image:    runImage,
-			Memory:   runMemory,
-			CPU:      runCPU,
-			Detach:   runDetach,
-			Args:     args,
+			Hostname:    runHostname,
+			Name:        runName,
+			Image:       runImage,
+			Memory:      runMemory,
+			CPU:         runCPU,
+			Detach:      runDetach,
+			NetworkMode: runNetwork,
+			Ports:       ports,
+			Args:        args,
 		}
 		id, err := runtime.Run(spec)
 		if err != nil {
@@ -49,5 +62,7 @@ func init() {
 	runCmd.Flags().StringVar(&runCPU, "cpu", "", "cpu limit, e.g. 0.5 or 50%; empty means no limit")
 	runCmd.Flags().StringVar(&runName, "name", "", "assign a name to the container")
 	runCmd.Flags().BoolVarP(&runDetach, "detach", "d", false, "run container in background and print its id")
+	runCmd.Flags().StringVar(&runNetwork, "network", "bridge", "network mode: bridge or none")
+	runCmd.Flags().StringArrayVarP(&runPublish, "publish", "p", nil, "publish a container port to the host (host:container)")
 	rootCmd.AddCommand(runCmd)
 }
