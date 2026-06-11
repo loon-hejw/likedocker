@@ -136,3 +136,14 @@ func TestBuildInitCommand_DetachOverrideWins(t *testing.T) {
 		t.Errorf("override Stdout = %v, want &logFile", cmd.Stdout)
 	}
 }
+
+func TestBuildInitCommand_PrivilegedEnv(t *testing.T) {
+	priv := buildInitCommand(ContainerSpec{Args: []string{"/bin/true"}, Privileged: true}, "", nil)
+	if !envContains(priv.Env, "LIKEDOCKER_PRIVILEGED=1") {
+		t.Errorf("privileged: env missing LIKEDOCKER_PRIVILEGED=1: %v", priv.Env)
+	}
+	plain := buildInitCommand(ContainerSpec{Args: []string{"/bin/true"}}, "", nil)
+	if envContains(plain.Env, "LIKEDOCKER_PRIVILEGED=1") {
+		t.Errorf("non-privileged: env unexpectedly has LIKEDOCKER_PRIVILEGED=1")
+	}
+}

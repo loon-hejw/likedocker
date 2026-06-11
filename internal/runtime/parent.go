@@ -39,6 +39,7 @@ type ContainerSpec struct {
 	Cmd         []string              // image cmd (used by T3 as default command)
 	Stdout      io.Writer             // foreground stdout; nil uses os.Stdout
 	Stderr      io.Writer             // foreground stderr; nil uses os.Stderr
+	Privileged  bool                  // mount cgroup2 in the container (enables nested likedocker with --memory/--cpu)
 }
 
 // envSyncWait, when set on the child, tells InitMain to block on fd 3 until the
@@ -84,6 +85,9 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 	}
 	if spec.WorkingDir != "" {
 		env = append(env, "LIKEDOCKER_WORKDIR="+spec.WorkingDir)
+	}
+	if spec.Privileged {
+		env = append(env, "LIKEDOCKER_PRIVILEGED=1")
 	}
 	if syncRead != nil {
 		// The child inherits ExtraFiles starting at fd 3.
