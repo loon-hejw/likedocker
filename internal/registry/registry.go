@@ -58,6 +58,11 @@ func Pull(store *image.Store, ref, platform string, creds auth.Credentials) (*Pu
 		return nil, fmt.Errorf("fetch image: %w", err)
 	}
 
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return nil, fmt.Errorf("read image config: %w", err)
+	}
+
 	layers, err := img.Layers()
 	if err != nil {
 		return nil, fmt.Errorf("read layers: %w", err)
@@ -76,12 +81,16 @@ func Pull(store *image.Store, ref, platform string, creds auth.Credentials) (*Pu
 	// image.ParseImageRef), not ggcr's normalized RepositoryStr ("library/...").
 	storeName, storeTag := image.ParseImageRef(ref)
 	m := image.ImageManifest{
-		Name:     storeName,
-		Tag:      storeTag,
-		Registry: r.Context().RegistryStr(),
-		Platform: plat.OS + "/" + plat.Architecture,
-		Layers:   diffIDs,
-		PulledAt: time.Now().UTC(),
+		Name:       storeName,
+		Tag:        storeTag,
+		Registry:   r.Context().RegistryStr(),
+		Platform:   plat.OS + "/" + plat.Architecture,
+		Env:        cfg.Config.Env,
+		Entrypoint: cfg.Config.Entrypoint,
+		Cmd:        cfg.Config.Cmd,
+		WorkingDir: cfg.Config.WorkingDir,
+		Layers:     diffIDs,
+		PulledAt:   time.Now().UTC(),
 	}
 	if err := store.WriteImageManifest(m); err != nil {
 		return nil, fmt.Errorf("write manifest: %w", err)

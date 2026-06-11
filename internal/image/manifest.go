@@ -12,12 +12,16 @@ import (
 // ImageManifest is likedocker's own per-image record (not an OCI manifest).
 // Layers are diffIDs ordered bottom (base) to top.
 type ImageManifest struct {
-	Name     string    `json:"name"`
-	Tag      string    `json:"tag"`
-	Registry string    `json:"registry"`
-	Platform string    `json:"platform"`
-	Layers   []string  `json:"layers"`
-	PulledAt time.Time `json:"pulled_at"`
+	Name       string    `json:"name"`
+	Tag        string    `json:"tag"`
+	Registry   string    `json:"registry"`
+	Platform   string    `json:"platform"`
+	Env        []string  `json:"env,omitempty"`
+	Entrypoint []string  `json:"entrypoint,omitempty"`
+	Cmd        []string  `json:"cmd,omitempty"`
+	WorkingDir string    `json:"working_dir,omitempty"`
+	Layers     []string  `json:"layers"`
+	PulledAt   time.Time `json:"pulled_at"`
 }
 
 // WriteImageManifest persists m under the image's manifest path.

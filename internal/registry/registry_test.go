@@ -10,10 +10,10 @@ import (
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/hejw/likedocker/internal/auth"
@@ -88,6 +88,64 @@ func TestPullExtractsLayers(t *testing.T) {
 	}
 	if len(m.Layers) != 2 {
 		t.Errorf("manifest layers = %d, want 2", len(m.Layers))
+	}
+}
+
+func TestPullCapturesConfig(t *testing.T) {
+	srv := httptest.NewServer(registry.New())
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := u.Host
+
+	base, err := mutate.AppendLayers(empty.Image, tarLayer(t, map[string]string{"a.txt": "x\n"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cf, err := base.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cf = cf.DeepCopy()
+	cf.Config.Env = []string{"PATH=/usr/local/go/bin:/usr/bin", "FOO=bar"}
+	cf.Config.Entrypoint = []string{"/entry"}
+	cf.Config.Cmd = []string{"run"}
+	cf.Config.WorkingDir = "/src"
+	img, err := mutate.ConfigFile(base, cf)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ref, err := name.ParseReference(host+"/cfg/img:v1", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(ref, img); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	store := image.NewStore(t.TempDir())
+	if _, err := Pull(store, host+"/cfg/img:v1", "", auth.Credentials{}); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	storeName, storeTag := image.ParseImageRef(host + "/cfg/img:v1")
+	m, err := store.ReadImageManifest(storeName, storeTag)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	if len(m.Env) != 2 || m.Env[0] != "PATH=/usr/local/go/bin:/usr/bin" {
+		t.Errorf("Env not captured: %+v", m.Env)
+	}
+	if len(m.Entrypoint) != 1 || m.Entrypoint[0] != "/entry" {
+		t.Errorf("Entrypoint not captured: %+v", m.Entrypoint)
+	}
+	if len(m.Cmd) != 1 || m.Cmd[0] != "run" {
+		t.Errorf("Cmd not captured: %+v", m.Cmd)
+	}
+	if m.WorkingDir != "/src" {
+		t.Errorf("WorkingDir not captured: %q", m.WorkingDir)
 	}
 }
 
