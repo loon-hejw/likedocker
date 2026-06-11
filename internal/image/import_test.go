@@ -2,7 +2,6 @@ package image
 
 import (
 	"archive/tar"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -49,35 +48,28 @@ func TestImport(t *testing.T) {
 		t.Fatalf("Import failed: %v", err)
 	}
 
-	// File extracted with correct content.
-	got, err := os.ReadFile(filepath.Join(s.LayerDir("test", "v1"), "bin", "hello"))
+	m, err := s.ReadImageManifest("test", "v1")
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	if len(m.Layers) != 1 {
+		t.Fatalf("expected 1 layer, got %d", len(m.Layers))
+	}
+	layerDir := s.LayerPath(m.Layers[0])
+
+	got, err := os.ReadFile(filepath.Join(layerDir, "bin", "hello"))
 	if err != nil {
 		t.Fatalf("read extracted file: %v", err)
 	}
 	if string(got) != "hi\n" {
 		t.Errorf("extracted content = %q, want %q", got, "hi\n")
 	}
-
-	// Symlink recreated.
-	link := filepath.Join(s.LayerDir("test", "v1"), "bin", "link")
+	link := filepath.Join(layerDir, "bin", "link")
 	if target, err := os.Readlink(link); err != nil || target != "hello" {
 		t.Errorf("symlink target = %q (err %v), want %q", target, err, "hello")
 	}
-
-	// Manifest written and parseable.
-	data, err := os.ReadFile(s.ManifestPath("test", "v1"))
-	if err != nil {
-		t.Fatalf("read manifest: %v", err)
-	}
-	var m Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		t.Fatalf("parse manifest: %v", err)
-	}
-	if m.Name != "test" || m.Tag != "v1" {
-		t.Errorf("manifest = %+v, want name=test tag=v1", m)
-	}
-	if m.CreatedAt.IsZero() {
-		t.Error("manifest CreatedAt is zero")
+	if m.Name != "test" || m.Tag != "v1" || m.PulledAt.IsZero() {
+		t.Errorf("manifest = %+v", m)
 	}
 }
 
@@ -97,5 +89,70 @@ func TestImportRejectsPathTraversal(t *testing.T) {
 	s := NewStore(filepath.Join(tmp, "store"))
 	if err := s.Import(tarPath, "evil", "v1"); err == nil {
 		t.Error("expected Import to reject path traversal, got nil error")
+	}
+}
+
+func TestImportRejectsSymlinkTraversal(t *testing.T) {
+	tmp := t.TempDir()
+	tarPath := filepath.Join(tmp, "evil.tar")
+	f, err := os.Create(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	// 1) a symlink "evil" -> "/" (lexically legal: target is not validated)
+	if err := tw.WriteHeader(&tar.Header{Name: "evil", Typeflag: tar.TypeSymlink, Linkname: "/", Mode: 0777}); err != nil {
+		t.Fatal(err)
+	}
+	// 2) a regular file "evil/x" — would write through the symlink to /x
+	if err := tw.WriteHeader(&tar.Header{Name: "evil/x", Typeflag: tar.TypeReg, Mode: 0644, Size: 0}); err != nil {
+		t.Fatal(err)
+	}
+	tw.Close()
+	f.Close()
+
+	s := NewStore(filepath.Join(tmp, "store"))
+	if err := s.Import(tarPath, "evil", "v1"); err == nil {
+		t.Error("expected Import to reject symlink traversal, got nil error")
+	}
+	if _, err := os.Lstat("/x"); err == nil {
+		t.Fatal("symlink traversal escaped: /x was created")
+	}
+}
+
+// TestImportRejectsSymlinkTraversalWritableTarget targets a writable directory
+// outside dest. Unlike the "/"-targeted case (which the OS blocks via file
+// permissions when not root), this proves the guard itself stops the escape:
+// without ensureNoSymlinkInParents the file would be written into outside/x.
+func TestImportRejectsSymlinkTraversalWritableTarget(t *testing.T) {
+	tmp := t.TempDir()
+	outside := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(outside, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	tarPath := filepath.Join(tmp, "evil.tar")
+	f, err := os.Create(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	// symlink "evil" -> the writable outside dir (linkname not validated).
+	if err := tw.WriteHeader(&tar.Header{Name: "evil", Typeflag: tar.TypeSymlink, Linkname: outside, Mode: 0777}); err != nil {
+		t.Fatal(err)
+	}
+	// regular file "evil/x" — would be written through the symlink to outside/x.
+	if err := tw.WriteHeader(&tar.Header{Name: "evil/x", Typeflag: tar.TypeReg, Mode: 0644, Size: 0}); err != nil {
+		t.Fatal(err)
+	}
+	tw.Close()
+	f.Close()
+
+	s := NewStore(filepath.Join(tmp, "store"))
+	if err := s.Import(tarPath, "evil", "v1"); err == nil {
+		t.Error("expected Import to reject symlink traversal, got nil error")
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "x")); err == nil {
+		t.Fatal("symlink traversal escaped: outside/x was created")
 	}
 }

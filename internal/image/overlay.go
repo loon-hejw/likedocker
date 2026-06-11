@@ -2,18 +2,21 @@ package image
 
 import (
 	"fmt"
+	"strings"
 	"syscall"
 )
 
-// buildOverlayOptions builds the mount option string for an overlay mount.
-func buildOverlayOptions(lower, upper, work string) string {
-	return fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work)
+// buildOverlayOptions builds the mount option string. lowers is ordered
+// top (highest priority) first, base last — matching overlayfs lowerdir order.
+func buildOverlayOptions(lowers []string, upper, work string) string {
+	return fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s",
+		strings.Join(lowers, ":"), upper, work)
 }
 
-// MountOverlay mounts an overlay filesystem at merged, layering upper (writable)
-// over lower (read-only image layer), using work as overlayfs scratch space.
-func MountOverlay(lower, upper, work, merged string) error {
-	opts := buildOverlayOptions(lower, upper, work)
+// MountOverlay mounts an overlay at merged, layering upper (writable) over the
+// ordered lowers (top first, base last), using work as scratch space.
+func MountOverlay(lowers []string, upper, work, merged string) error {
+	opts := buildOverlayOptions(lowers, upper, work)
 	if err := syscall.Mount("overlay", merged, "overlay", 0, opts); err != nil {
 		return fmt.Errorf("mount overlay at %s: %w", merged, err)
 	}
