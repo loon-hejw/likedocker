@@ -45,7 +45,11 @@ func newRunID() (string, error) {
 // directory bind-mounted into each stage container. It aborts on the first
 // stage whose command exits non-zero. A run record is persisted under
 // pipelines/<run-id>/. It returns an error if any stage fails or cannot run.
-func Execute(p *Pipeline) error {
+//
+// Unless keepWorkspace is set, the workspace directory (build artifacts, copied
+// context, etc.) is removed when the run finishes — on success or failure —
+// leaving only run.json and logs/ under pipelines/<run-id>/.
+func Execute(p *Pipeline, keepWorkspace bool) error {
 	st := state.DefaultStore()
 
 	runID, err := newRunID()
@@ -56,6 +60,11 @@ func Execute(p *Pipeline) error {
 	workspace := filepath.Join(runDir, "workspace")
 	if err := os.MkdirAll(workspace, 0755); err != nil {
 		return fmt.Errorf("create workspace: %w", err)
+	}
+	if !keepWorkspace {
+		// Best-effort: drop the workspace on every exit path, keeping run.json
+		// and logs/ (which live under runDir, not workspace).
+		defer os.RemoveAll(workspace)
 	}
 
 	if p.Context != "" {

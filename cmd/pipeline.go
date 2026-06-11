@@ -13,7 +13,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var pipelineContext string
+var (
+	pipelineContext       string
+	pipelineKeepWorkspace bool
+)
 
 var pipelineCmd = &cobra.Command{
 	Use:   "pipeline",
@@ -39,7 +42,7 @@ var pipelineRunCmd = &cobra.Command{
 			return err
 		}
 		p.Context = pipeline.ResolveContext(filepath.Dir(absYaml), pipelineContext, p.Context)
-		return pipeline.Execute(p)
+		return pipeline.Execute(p, pipelineKeepWorkspace)
 	},
 }
 
@@ -123,6 +126,7 @@ var pipelineLogsCmd = &cobra.Command{
 
 func init() {
 	pipelineRunCmd.Flags().StringVar(&pipelineContext, "context", "", "host source dir copied into the workspace (overrides the yaml context: field)")
+	pipelineRunCmd.Flags().BoolVar(&pipelineKeepWorkspace, "keep-workspace", false, "keep the run's workspace dir after finishing (default removes it, keeping only run.json and logs/)")
 	pipelineCmd.AddCommand(pipelineRunCmd, pipelineLsCmd, pipelineInspectCmd, pipelineLogsCmd)
 	rootCmd.AddCommand(pipelineCmd)
 }
