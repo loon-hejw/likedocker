@@ -36,7 +36,8 @@ Most operations need root, e.g. `sudo ./likedocker run ...`.
 | `pipeline run` | Run a CI pipeline from YAML |
 
 Run flags of note: `--image`, `--memory`, `--cpu`, `--name`, `-d/--detach`,
-`--network bridge|none`, `-p host:container`, `-v name:/path` or `-v /host:/path`.
+`--network bridge|none`, `-p host:container`, `-v name:/path` or `-v /host:/path`,
+`--privileged` (see below).
 
 ## Quick start
 
@@ -121,3 +122,30 @@ sudo ./likedocker image prune
 ```
 
 `prune` only deletes orphans — layers still referenced by any image are kept.
+
+---
+
+## M12: nested likedocker (`run --privileged`)
+
+likedocker containers already run as root with full capabilities, so a likedocker
+container can host another likedocker. The one missing piece for an image-based
+container is a writable `cgroup2`: `run --privileged` mounts `cgroup2` at
+`/sys/fs/cgroup` inside the container, letting an inner likedocker create cgroups
+(so the inner `--memory`/`--cpu` work).
+
+```sh
+# inner run uses --memory, which needs cgroup2 mounted by --privileged on the outer
+sudo ./likedocker run --image likedocker:dev --privileged -- \
+  likedocker run --memory 32m -- echo hello-from-nested
+```
+
+Notes:
+
+- Without `--privileged`, the inner cgroup creation fails (`/sys/fs/cgroup` has no
+  cgroup2). Networking, overlay, and non-cgroup runs nest without the flag.
+- The inner `likedocker` binary baked into the image must match the image's libc —
+  build it statically (`CGO_ENABLED=0 go build`) to run in a musl rootfs like Alpine.
+- **Security:** `--privileged` mounts the host's cgroup2 hierarchy read-write into
+  the container, so the container can manipulate host cgroups. Default is off.
+- The inner's cgroups are siblings in the shared host cgroup tree (no cgroup
+  namespace isolation yet).
