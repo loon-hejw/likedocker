@@ -72,17 +72,13 @@ func Pull(store *image.Store, ref, platform string, creds auth.Credentials) (*Pu
 		diffIDs = append(diffIDs, diffID)
 	}
 
-	repo := r.Context()
-	imageName := repo.RepositoryStr()
-	tag := "latest"
-	if t, ok := r.(name.Tag); ok {
-		tag = t.TagStr()
-	}
-
+	// Store under the name the user typed (matching how run/rmi look it up via
+	// image.ParseImageRef), not ggcr's normalized RepositoryStr ("library/...").
+	storeName, storeTag := image.ParseImageRef(ref)
 	m := image.ImageManifest{
-		Name:     imageName,
-		Tag:      tag,
-		Registry: repo.RegistryStr(),
+		Name:     storeName,
+		Tag:      storeTag,
+		Registry: r.Context().RegistryStr(),
 		Platform: plat.OS + "/" + plat.Architecture,
 		Layers:   diffIDs,
 		PulledAt: time.Now().UTC(),

@@ -3,6 +3,7 @@ package image
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -44,35 +45,35 @@ func (s *Store) ReadImageManifest(name, tag string) (ImageManifest, error) {
 	return m, nil
 }
 
-// ListImages returns all stored images by scanning <root>/images/<name>/<tag>.
+// ListImages returns all stored images by scanning <root>/images for manifests.
+// It walks recursively so repository names containing slashes (e.g.
+// "ghcr.io/user/repo") are handled correctly.
 func (s *Store) ListImages() ([]ImageManifest, error) {
 	root := filepath.Join(s.Root, "images")
-	names, err := os.ReadDir(root)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
 	var out []ImageManifest
-	for _, n := range names {
-		if !n.IsDir() {
-			continue
-		}
-		tags, err := os.ReadDir(filepath.Join(root, n.Name()))
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil, err
-		}
-		for _, tg := range tags {
-			if !tg.IsDir() {
-				continue
+			if os.IsNotExist(err) {
+				return nil // images/ doesn't exist yet
 			}
-			m, err := s.ReadImageManifest(n.Name(), tg.Name())
-			if err != nil {
-				continue // skip unreadable/partial entries
-			}
-			out = append(out, m)
+			return err
 		}
+		if d.IsDir() || d.Name() != "manifest.json" {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil // skip unreadable
+		}
+		var m ImageManifest
+		if err := json.Unmarshal(data, &m); err != nil {
+			return nil // skip unparseable/partial
+		}
+		out = append(out, m)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

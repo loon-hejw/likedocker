@@ -81,7 +81,8 @@ func TestPullExtractsLayers(t *testing.T) {
 		t.Errorf("missing extracted files: %+v", found)
 	}
 
-	m, err := store.ReadImageManifest("test/img", "v1")
+	storeName, storeTag := image.ParseImageRef(host + "/test/img:v1")
+	m, err := store.ReadImageManifest(storeName, storeTag)
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
 	}
@@ -124,7 +125,8 @@ func TestPullThenManifestReadable(t *testing.T) {
 		t.Fatalf("Pull: %v", err)
 	}
 
-	m, err := store.ReadImageManifest("demo/app", "v1")
+	storeName, storeTag := image.ParseImageRef(host + "/demo/app:v1")
+	m, err := store.ReadImageManifest(storeName, storeTag)
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
 	}
