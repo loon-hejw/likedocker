@@ -30,11 +30,6 @@ func (s *Store) ImageDir(name, tag string) string {
 	return filepath.Join(s.Root, "images", name, tag)
 }
 
-// LayerDir returns the read-only rootfs layer directory for an image.
-func (s *Store) LayerDir(name, tag string) string {
-	return filepath.Join(s.ImageDir(name, tag), "layer")
-}
-
 // ImageManifestPath returns the likedocker manifest path for an image.
 func (s *Store) ImageManifestPath(name, tag string) string {
 	return filepath.Join(s.ImageDir(name, tag), "manifest.json")

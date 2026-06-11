@@ -8,9 +8,6 @@ func TestStorePaths(t *testing.T) {
 	if got := s.ImageDir("alpine", "latest"); got != "/var/lib/likedocker/images/alpine/latest" {
 		t.Errorf("ImageDir = %q", got)
 	}
-	if got := s.LayerDir("alpine", "latest"); got != "/var/lib/likedocker/images/alpine/latest/layer" {
-		t.Errorf("LayerDir = %q", got)
-	}
 	if got := s.ImageManifestPath("alpine", "latest"); got != "/var/lib/likedocker/images/alpine/latest/manifest.json" {
 		t.Errorf("ImageManifestPath = %q", got)
 	}

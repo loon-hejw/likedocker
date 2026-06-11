@@ -19,10 +19,22 @@ import (
 // deferring cleanup (deferring a nil func panics).
 func prepareRootfs(store *image.Store, imageRef, containerID string) (string, func(), error) {
 	name, tag := image.ParseImageRef(imageRef)
-	lower := store.LayerDir(name, tag)
+	m, err := store.ReadImageManifest(name, tag)
+	if err != nil {
+		return "", nil, fmt.Errorf("image %q not found: %w", imageRef, err)
+	}
+	if len(m.Layers) == 0 {
+		return "", nil, fmt.Errorf("image %q has no layers", imageRef)
+	}
 
-	if _, err := os.Stat(lower); err != nil {
-		return "", nil, fmt.Errorf("image %q not found (looked in %s): %w", imageRef, lower, err)
+	// manifest layers are bottom->top; overlay lowerdir wants top->bottom.
+	lowers := make([]string, 0, len(m.Layers))
+	for i := len(m.Layers) - 1; i >= 0; i-- {
+		p := store.LayerPath(m.Layers[i])
+		if _, err := os.Stat(p); err != nil {
+			return "", nil, fmt.Errorf("missing layer %s for %q: %w", m.Layers[i], imageRef, err)
+		}
+		lowers = append(lowers, p)
 	}
 
 	cdir := store.ContainerDir(containerID)
@@ -37,7 +49,7 @@ func prepareRootfs(store *image.Store, imageRef, containerID string) (string, fu
 		}
 	}
 
-	if err := image.MountOverlay([]string{lower}, upper, work, merged); err != nil {
+	if err := image.MountOverlay(lowers, upper, work, merged); err != nil {
 		_ = os.RemoveAll(cdir)
 		return "", nil, err
 	}
