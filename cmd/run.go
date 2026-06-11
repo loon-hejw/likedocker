@@ -10,16 +10,16 @@ import (
 )
 
 var (
-	runHostname    string
-	runImage       string
-	runMemory      string
-	runCPU         string
-	runName        string
-	runDetach      bool
-	runNetwork     string
-	runPublish     []string
-	runVolumes     []string
-	runPrivileged  bool
+	runHostname   string
+	runImage      string
+	runMemory     string
+	runCPU        string
+	runName       string
+	runDetach     bool
+	runNetwork    string
+	runPublish    []string
+	runVolumes    []string
+	runPrivileged bool
 )
 
 // validateRunArgs rejects the one impossible combination: no command and no
@@ -35,7 +35,7 @@ func validateRunArgs(args []string, imageRef string) error {
 var runCmd = &cobra.Command{
 	Use:   "run [flags] -- COMMAND [ARG...]",
 	Short: "Run a command in a new set of namespaces",
-	Args: cobra.ArbitraryArgs,
+	Args:  cobra.ArbitraryArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := validateRunArgs(args, runImage); err != nil {
 			return err
