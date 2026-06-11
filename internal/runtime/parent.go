@@ -31,6 +31,11 @@ type ContainerSpec struct {
 	Ports       []network.PortMapping // host->container port forwards
 	Mounts      []volume.Mount        // volume bind mounts
 	Args        []string              // user command + args, e.g. ["/bin/sh", "-c", "echo hi"]
+	Env         []string              // explicit env overrides (highest precedence), "K=V"
+	ImageEnv    []string              // env from the image config (middle precedence), "K=V"
+	WorkingDir  string                // working dir inside the container (image WorkingDir or override)
+	Entrypoint  []string              // image entrypoint (used by T3 as default command)
+	Cmd         []string              // image cmd (used by T3 as default command)
 }
 
 // envSyncWait, when set on the child, tells InitMain to block on fd 3 until the
@@ -59,6 +64,17 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 		// fail; ignore the error rather than silently dropping the mounts.
 		data, _ := json.Marshal(spec.Mounts)
 		env = append(env, "LIKEDOCKER_MOUNTS="+string(data))
+	}
+	if len(spec.ImageEnv) > 0 {
+		data, _ := json.Marshal(spec.ImageEnv)
+		env = append(env, "LIKEDOCKER_IMAGE_ENV="+string(data))
+	}
+	if len(spec.Env) > 0 {
+		data, _ := json.Marshal(spec.Env)
+		env = append(env, "LIKEDOCKER_EXPLICIT_ENV="+string(data))
+	}
+	if spec.WorkingDir != "" {
+		env = append(env, "LIKEDOCKER_WORKDIR="+spec.WorkingDir)
 	}
 	if syncRead != nil {
 		// The child inherits ExtraFiles starting at fd 3.

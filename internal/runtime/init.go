@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/hejw/likedocker/internal/volume"
@@ -93,11 +94,73 @@ func InitMain() error {
 
 	// 5. Resolve the user command against PATH and exec it, replacing this
 	//    process image. After this call, the user command IS PID 1.
+	finalEnv := mergeEnv(os.Environ(),
+		decodeEnvJSON(os.Getenv("LIKEDOCKER_IMAGE_ENV")),
+		decodeEnvJSON(os.Getenv("LIKEDOCKER_EXPLICIT_ENV")))
+
+	// Resolve the user binary against the MERGED PATH (the image PATH must win,
+	// e.g. golang's /usr/local/go/bin), so set the process PATH before LookPath.
+	for _, kv := range finalEnv {
+		if strings.HasPrefix(kv, "PATH=") {
+			os.Setenv("PATH", kv[len("PATH="):])
+			break
+		}
+	}
+
+	// Apply the working directory if the image/spec requested one. A failure
+	// here is non-fatal (shell scripts may `cd` themselves).
+	if wd := os.Getenv("LIKEDOCKER_WORKDIR"); wd != "" {
+		if err := os.Chdir(wd); err != nil {
+			fmt.Fprintf(os.Stderr, "likedocker: warning: chdir %q: %v\n", wd, err)
+		}
+	}
+
 	binary, err := exec.LookPath(userArgs[0])
 	if err != nil {
 		return fmt.Errorf("look up command %q: %w", userArgs[0], err)
 	}
-	return syscall.Exec(binary, userArgs, os.Environ())
+	return syscall.Exec(binary, userArgs, finalEnv)
+}
+
+// mergeEnv layers environment slices ("K=V") with later layers overriding
+// earlier ones by key, preserving first-seen order. Any LIKEDOCKER_-prefixed
+// variable is dropped so likedocker's internal control vars never leak into the
+// user process. Precedence (low to high) is the order the layers are passed:
+// host < image < explicit.
+func mergeEnv(layers ...[]string) []string {
+	idx := map[string]int{}
+	var vals []string
+	for _, layer := range layers {
+		for _, kv := range layer {
+			eq := strings.IndexByte(kv, '=')
+			if eq < 0 {
+				continue
+			}
+			k := kv[:eq]
+			if strings.HasPrefix(k, "LIKEDOCKER_") {
+				continue
+			}
+			if i, ok := idx[k]; ok {
+				vals[i] = kv
+			} else {
+				idx[k] = len(vals)
+				vals = append(vals, kv)
+			}
+		}
+	}
+	return vals
+}
+
+// decodeEnvJSON decodes a JSON array of "K=V" strings; empty/invalid -> nil.
+func decodeEnvJSON(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var v []string
+	if err := json.Unmarshal([]byte(s), &v); err != nil {
+		return nil
+	}
+	return v
 }
 
 // parseMountsEnv decodes the LIKEDOCKER_MOUNTS env var (a JSON array of volume

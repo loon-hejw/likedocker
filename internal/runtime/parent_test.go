@@ -72,3 +72,22 @@ func envContains(env []string, target string) bool {
 	}
 	return false
 }
+
+func TestBuildInitCommandPassesImageConfig(t *testing.T) {
+	spec := ContainerSpec{
+		Hostname:   "h",
+		ImageEnv:   []string{"PATH=/usr/local/go/bin"},
+		Env:        []string{"FOO=bar"},
+		WorkingDir: "/go",
+	}
+	cmd := buildInitCommand(spec, "/some/rootfs", nil)
+	if !envContains(cmd.Env, `LIKEDOCKER_IMAGE_ENV=["PATH=/usr/local/go/bin"]`) {
+		t.Errorf("missing LIKEDOCKER_IMAGE_ENV; env=%v", cmd.Env)
+	}
+	if !envContains(cmd.Env, `LIKEDOCKER_EXPLICIT_ENV=["FOO=bar"]`) {
+		t.Errorf("missing LIKEDOCKER_EXPLICIT_ENV; env=%v", cmd.Env)
+	}
+	if !envContains(cmd.Env, "LIKEDOCKER_WORKDIR=/go") {
+		t.Errorf("missing LIKEDOCKER_WORKDIR; env=%v", cmd.Env)
+	}
+}
