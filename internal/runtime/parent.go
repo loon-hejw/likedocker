@@ -111,12 +111,22 @@ func Run(spec ContainerSpec) (string, error) {
 
 	var rootfs string
 	if spec.Image != "" {
-		merged, _, err := prepareRootfs(image.DefaultStore(), spec.Image, id)
+		merged, manifest, _, err := prepareRootfs(image.DefaultStore(), spec.Image, id)
 		if err != nil {
 			return "", err
 		}
 		// NOTE: do not call the cleanup func here; `rm` unmounts/removes later.
 		rootfs = merged
+
+		// Apply the image's OCI config: env (provides PATH etc), working dir, and
+		// — when the user gave no command — the image's entrypoint+cmd as default.
+		spec.ImageEnv = manifest.Env
+		if spec.WorkingDir == "" {
+			spec.WorkingDir = manifest.WorkingDir
+		}
+		if len(spec.Args) == 0 {
+			spec.Args = append(append([]string{}, manifest.Entrypoint...), manifest.Cmd...)
+		}
 	}
 
 	var cg *cgroups.Cgroup
