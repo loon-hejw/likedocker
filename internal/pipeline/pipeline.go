@@ -12,18 +12,24 @@ import (
 type Pipeline struct {
 	Image   string  `yaml:"image"`   // default image for stages that don't override
 	Workdir string  `yaml:"workdir"` // container working dir; defaults to /workspace
+	Shell   string  `yaml:"shell"`   // default shell for stages that don't override
 	Stages  []Stage `yaml:"stages"`
 }
 
 // Stage is one ordered phase of the pipeline.
 type Stage struct {
-	Name  string   `yaml:"name"`
-	Image string   `yaml:"image"` // optional; overrides Pipeline.Image
-	Steps []string `yaml:"steps"`
+	Name  string            `yaml:"name"`
+	Image string            `yaml:"image"` // optional; overrides Pipeline.Image
+	Shell string            `yaml:"shell"` // optional; overrides Pipeline.Shell
+	Env   map[string]string `yaml:"env"`   // optional; explicit env injected into the stage
+	Steps []string          `yaml:"steps"`
 }
 
 // defaultWorkdir is used when the pipeline does not specify one.
 const defaultWorkdir = "/workspace"
+
+// defaultShell wraps stage steps when neither stage nor pipeline sets one.
+const defaultShell = "/bin/sh"
 
 // Parse decodes a pipeline YAML document. It requires at least one stage.
 func Parse(data []byte) (*Pipeline, error) {
@@ -44,6 +50,19 @@ func (p *Pipeline) StageImage(s Stage) string {
 		return s.Image
 	}
 	return p.Image
+}
+
+// StageShell returns the shell wrapping a stage's steps: stage override, else
+// pipeline default, else /bin/sh. Shell-less images (kaniko ships /busybox/sh)
+// set this per stage.
+func (p *Pipeline) StageShell(s Stage) string {
+	if s.Shell != "" {
+		return s.Shell
+	}
+	if p.Shell != "" {
+		return p.Shell
+	}
+	return defaultShell
 }
 
 // WorkdirOrDefault returns the configured workdir or the default.

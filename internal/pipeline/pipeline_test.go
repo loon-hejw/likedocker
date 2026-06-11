@@ -6,12 +6,16 @@ func TestParse(t *testing.T) {
 	yml := `
 image: alpine:latest
 workdir: /workspace
+shell: /busybox/sh
 stages:
   - name: build
     image: golang:latest
     steps:
       - go build -o app .
   - name: test
+    shell: /bin/bash
+    env:
+      DOCKER_CONFIG: /workspace/.docker
     steps:
       - ./app --version
       - echo done
@@ -37,6 +41,49 @@ stages:
 	}
 	if len(p.Stages[1].Steps) != 2 {
 		t.Errorf("stage1 steps = %v", p.Stages[1].Steps)
+	}
+	if p.Shell != "/busybox/sh" {
+		t.Errorf("Shell = %q, want /busybox/sh", p.Shell)
+	}
+	if p.Stages[1].Shell != "/bin/bash" {
+		t.Errorf("stage1 Shell = %q, want /bin/bash", p.Stages[1].Shell)
+	}
+	if p.Stages[1].Env["DOCKER_CONFIG"] != "/workspace/.docker" {
+		t.Errorf("stage1 Env = %v", p.Stages[1].Env)
+	}
+}
+
+func TestStageShellDefault(t *testing.T) {
+	p := &Pipeline{}
+	if got := p.StageShell(Stage{}); got != "/bin/sh" {
+		t.Errorf("default shell = %q, want /bin/sh", got)
+	}
+	p2 := &Pipeline{Shell: "/busybox/sh"}
+	if got := p2.StageShell(Stage{}); got != "/busybox/sh" {
+		t.Errorf("pipeline shell = %q, want /busybox/sh", got)
+	}
+	if got := p2.StageShell(Stage{Shell: "/bin/bash"}); got != "/bin/bash" {
+		t.Errorf("stage override = %q, want /bin/bash", got)
+	}
+}
+
+func TestStageEnv(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://proxy:1")
+	stage := Stage{Env: map[string]string{"DOCKER_CONFIG": "/workspace/.docker"}}
+	env := stageEnv(stage)
+	has := func(kv string) bool {
+		for _, e := range env {
+			if e == kv {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("HTTPS_PROXY=http://proxy:1") {
+		t.Errorf("proxy not forwarded: %v", env)
+	}
+	if !has("DOCKER_CONFIG=/workspace/.docker") {
+		t.Errorf("stage env missing: %v", env)
 	}
 }
 
