@@ -127,6 +127,12 @@ func Run(spec ContainerSpec) (string, error) {
 		if len(spec.Args) == 0 {
 			spec.Args = append(append([]string{}, manifest.Entrypoint...), manifest.Cmd...)
 		}
+
+		if spec.NetworkMode != network.ModeNone {
+			if err := writeResolvConf(merged); err != nil {
+				fmt.Fprintf(os.Stderr, "likedocker: warning: write resolv.conf: %v\n", err)
+			}
+		}
 	}
 
 	var cg *cgroups.Cgroup
@@ -215,6 +221,12 @@ func Run(spec ContainerSpec) (string, error) {
 			logFile.Close()
 		}
 		return "", fmt.Errorf("setup network: %w", err)
+	}
+
+	if rootfs != "" && spec.NetworkMode != network.ModeNone {
+		if err := writeHosts(rootfs, netRes.IP, spec.Hostname); err != nil {
+			fmt.Fprintf(os.Stderr, "likedocker: warning: write hosts: %v\n", err)
+		}
 	}
 
 	// Release the child to exec the user command.
