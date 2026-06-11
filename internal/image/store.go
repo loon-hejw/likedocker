@@ -40,6 +40,21 @@ func (s *Store) ManifestPath(name, tag string) string {
 	return filepath.Join(s.ImageDir(name, tag), "manifest.json")
 }
 
+// ImageManifestPath returns the likedocker manifest path for an image.
+func (s *Store) ImageManifestPath(name, tag string) string {
+	return filepath.Join(s.ImageDir(name, tag), "manifest.json")
+}
+
+// LayerPath returns the content-addressed directory for a layer's diffID.
+// A leading "sha256:" algorithm prefix is accepted and stripped.
+func (s *Store) LayerPath(diffID string) string {
+	hex := diffID
+	if i := strings.Index(diffID, ":"); i >= 0 {
+		hex = diffID[i+1:]
+	}
+	return filepath.Join(s.Root, "layers", "sha256", hex)
+}
+
 // ContainerDir returns <root>/containers/<id>.
 func (s *Store) ContainerDir(id string) string {
 	return filepath.Join(s.Root, "containers", id)

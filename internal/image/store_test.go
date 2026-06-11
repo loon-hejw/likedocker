@@ -14,6 +14,15 @@ func TestStorePaths(t *testing.T) {
 	if got := s.ManifestPath("alpine", "latest"); got != "/var/lib/likedocker/images/alpine/latest/manifest.json" {
 		t.Errorf("ManifestPath = %q", got)
 	}
+	if got := s.ImageManifestPath("alpine", "latest"); got != "/var/lib/likedocker/images/alpine/latest/manifest.json" {
+		t.Errorf("ImageManifestPath = %q", got)
+	}
+	if got := s.LayerPath("sha256:abc123"); got != "/var/lib/likedocker/layers/sha256/abc123" {
+		t.Errorf("LayerPath = %q", got)
+	}
+	if got := s.LayerPath("abc123"); got != "/var/lib/likedocker/layers/sha256/abc123" {
+		t.Errorf("LayerPath bare hex = %q", got)
+	}
 	if got := s.ContainerDir("abc123"); got != "/var/lib/likedocker/containers/abc123" {
 		t.Errorf("ContainerDir = %q", got)
 	}
