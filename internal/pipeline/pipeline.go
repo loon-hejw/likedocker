@@ -4,6 +4,7 @@ package pipeline
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"gopkg.in/yaml.v3"
 )
@@ -13,6 +14,7 @@ type Pipeline struct {
 	Image   string  `yaml:"image"`   // default image for stages that don't override
 	Workdir string  `yaml:"workdir"` // container working dir; defaults to /workspace
 	Shell   string  `yaml:"shell"`   // default shell for stages that don't override
+	Context string  `yaml:"context"` // host source dir copied into the workspace; empty means none
 	Stages  []Stage `yaml:"stages"`
 }
 
@@ -71,4 +73,21 @@ func (p *Pipeline) WorkdirOrDefault() string {
 		return p.Workdir
 	}
 	return defaultWorkdir
+}
+
+// ResolveContext picks the effective context dir (flag wins over yaml), then
+// resolves it against yamlDir if relative. Returns "" when both are empty,
+// meaning no context is injected. Pure: does not touch the filesystem.
+func ResolveContext(yamlDir, flagCtx, yamlCtx string) string {
+	ctx := yamlCtx
+	if flagCtx != "" {
+		ctx = flagCtx
+	}
+	if ctx == "" {
+		return ""
+	}
+	if filepath.IsAbs(ctx) {
+		return filepath.Clean(ctx)
+	}
+	return filepath.Join(yamlDir, ctx)
 }

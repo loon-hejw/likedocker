@@ -120,3 +120,32 @@ func TestParseInvalid(t *testing.T) {
 		t.Error("expected error for malformed YAML")
 	}
 }
+
+func TestParseContext(t *testing.T) {
+	p, err := Parse([]byte("context: ./app\nstages:\n  - name: s\n    steps:\n      - echo hi\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if p.Context != "./app" {
+		t.Errorf("Context = %q, want ./app", p.Context)
+	}
+}
+
+func TestResolveContext(t *testing.T) {
+	// flag overrides yaml
+	if got := ResolveContext("/proj", "flagdir", "yamldir"); got != "/proj/flagdir" {
+		t.Errorf("flag override = %q, want /proj/flagdir", got)
+	}
+	// yaml used when flag empty
+	if got := ResolveContext("/proj", "", "src"); got != "/proj/src" {
+		t.Errorf("yaml = %q, want /proj/src", got)
+	}
+	// absolute stays absolute
+	if got := ResolveContext("/proj", "/abs/ctx", ""); got != "/abs/ctx" {
+		t.Errorf("abs = %q, want /abs/ctx", got)
+	}
+	// both empty -> empty (no injection)
+	if got := ResolveContext("/proj", "", ""); got != "" {
+		t.Errorf("empty = %q, want empty", got)
+	}
+}

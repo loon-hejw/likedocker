@@ -23,7 +23,7 @@ This example exercises the M9 runtime/pipeline features:
 |------|---------|
 | `app/` | the Go module (`main.go`, `main_test.go`, `go.mod`) — no external deps |
 | `Dockerfile` | `FROM scratch` + the static binary; minimal final image |
-| `pipeline.yaml` | the 4-stage pipeline |
+| `pipeline.yaml` | the 3-stage pipeline |
 
 ## Run (build only, no registry needed)
 
@@ -36,19 +36,33 @@ sudo likedocker pull gcr.io/kaniko-project/executor:debug
 sudo likedocker pipeline run examples/go-ci/pipeline.yaml
 ```
 
-Expected: all four stages pass and the final stage writes
-`/workspace/image.tar` (`--no-push`), ending with `pipeline <id>: success (4 stages)`.
+The workspace is seeded from the `context:` directory (`examples/go-ci/` — this
+directory), so `app/` and `Dockerfile` are copied into the workspace before any
+stage runs. To use a different source directory, pass `--context <dir>` on the
+command line:
+
+```sh
+sudo likedocker pipeline run examples/go-ci/pipeline.yaml --context /path/to/src
+```
+
+Stage changes do **not** write back to the host source. Build artifacts (e.g.
+`app-bin`, `image.tar`) stay in the run's workspace under
+`/var/lib/likedocker/pipelines/<run-id>/workspace/`.
+
+Expected: all three stages pass and the final stage writes
+`/workspace/image.tar` (`--no-push`), ending with `pipeline <id>: success (3 stages)`.
 
 ## Push to a real registry
 
 The committed pipeline builds with `--no-push` so it needs no credentials. To
 actually push, change the `image` stage in `pipeline.yaml`:
 
-1. **Add a credentials file** to the workspace and point kaniko at it. Add steps
-   to the `scaffold` stage that write `.docker/config.json` (replace `USER`/`TOKEN`;
-   for Docker Hub the registry key is `https://index.docker.io/v1/`, for others
-   use the registry host, e.g. `registry.example.com`). Do **not** commit real
-   credentials.
+1. **Add a credentials file** to the workspace and point kaniko at it. Write
+   `.docker/config.json` (replace `USER`/`TOKEN`; for Docker Hub the registry
+   key is `https://index.docker.io/v1/`, for others use the registry host, e.g.
+   `registry.example.com`) into the source directory that `context:` copies, or
+   create it as an extra step in the `image` stage before invoking the executor.
+   Do **not** commit real credentials.
 
 2. **Tell the image stage where the config is, and push** by setting `env:` and
    swapping `--no-push --tarPath=...` for `--destination`:
@@ -75,10 +89,3 @@ actually push, change the `image` stage in `pipeline.yaml`:
      sudo HTTPS_PROXY=http://<proxy-host>:<port> likedocker pipeline run examples/go-ci/pipeline.yaml
      ```
 
-## Note: why the `scaffold` stage base64-decodes the source
-
-likedocker's pipeline workspace starts empty and there is not yet a way to mount
-host source into it, so the `scaffold` stage seeds the source by base64-decoding
-it inline. The decoded files are byte-for-byte identical to `app/` and
-`Dockerfile` in this directory (kept here as the readable source of truth). A
-real `context:`/source-mount is a planned follow-up.
