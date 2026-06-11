@@ -36,7 +36,7 @@ func (s *Store) ReadImageManifest(name, tag string) (ImageManifest, error) {
 	var m ImageManifest
 	data, err := os.ReadFile(s.ImageManifestPath(name, tag))
 	if err != nil {
-		return m, err
+		return m, fmt.Errorf("read manifest %s:%s: %w", name, tag, err)
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
 		return m, fmt.Errorf("parse manifest %s:%s: %w", name, tag, err)

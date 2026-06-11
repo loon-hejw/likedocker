@@ -28,8 +28,12 @@ func TestImageManifestRoundTrip(t *testing.T) {
 
 func TestListAndRemoveImages(t *testing.T) {
 	s := NewStore(filepath.Join(t.TempDir()))
-	_ = s.WriteImageManifest(ImageManifest{Name: "a", Tag: "1", Layers: []string{"sha256:x"}})
-	_ = s.WriteImageManifest(ImageManifest{Name: "b", Tag: "2", Layers: []string{"sha256:y"}})
+	if err := s.WriteImageManifest(ImageManifest{Name: "a", Tag: "1", Layers: []string{"sha256:x"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteImageManifest(ImageManifest{Name: "b", Tag: "2", Layers: []string{"sha256:y"}}); err != nil {
+		t.Fatal(err)
+	}
 	imgs, err := s.ListImages()
 	if err != nil || len(imgs) != 2 {
 		t.Fatalf("ListImages = %v (err %v), want 2", imgs, err)
