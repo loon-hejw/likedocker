@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -88,4 +89,74 @@ func (s *Store) RemoveImage(name, tag string) error {
 		return fmt.Errorf("image %s:%s not found", name, tag)
 	}
 	return os.RemoveAll(s.ImageDir(name, tag))
+}
+
+// PruneLayers deletes content-addressed layer directories under
+// layers/sha256 that are not referenced by any image manifest. It returns the
+// diffID hexes removed and the total bytes reclaimed. A missing layers dir is
+// not an error.
+func (s *Store) PruneLayers() (removed []string, freed int64, err error) {
+	imgs, err := s.ListImages()
+	if err != nil {
+		return nil, 0, err
+	}
+	inUse := map[string]bool{}
+	for _, m := range imgs {
+		for _, diffID := range m.Layers {
+			inUse[layerHex(diffID)] = true
+		}
+	}
+
+	layersDir := filepath.Join(s.Root, "layers", "sha256")
+	entries, rerr := os.ReadDir(layersDir)
+	if rerr != nil {
+		if os.IsNotExist(rerr) {
+			return nil, 0, nil
+		}
+		return nil, 0, rerr
+	}
+	for _, e := range entries {
+		if !e.IsDir() || inUse[e.Name()] {
+			continue
+		}
+		dir := filepath.Join(layersDir, e.Name())
+		size, derr := dirSize(dir)
+		if derr != nil {
+			return removed, freed, derr
+		}
+		if rmErr := os.RemoveAll(dir); rmErr != nil {
+			return removed, freed, rmErr
+		}
+		removed = append(removed, e.Name())
+		freed += size
+	}
+	return removed, freed, nil
+}
+
+// layerHex strips a leading "sha256:" (or any "alg:") prefix from a diffID.
+func layerHex(diffID string) string {
+	if i := strings.Index(diffID, ":"); i >= 0 {
+		return diffID[i+1:]
+	}
+	return diffID
+}
+
+// dirSize sums the sizes of all regular files under dir.
+func dirSize(dir string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		total += info.Size()
+		return nil
+	})
+	return total, err
 }
