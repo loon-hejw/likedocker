@@ -145,7 +145,10 @@ Notes:
   cgroup2). Networking, overlay, and non-cgroup runs nest without the flag.
 - The inner `likedocker` binary baked into the image must match the image's libc —
   build it statically (`CGO_ENABLED=0 go build`) to run in a musl rootfs like Alpine.
-- **Security:** `--privileged` mounts the host's cgroup2 hierarchy read-write into
-  the container, so the container can manipulate host cgroups. Default is off.
+- **Security:** `--privileged` mounts a fresh `cgroup2` view of the host's unified
+  hierarchy read-write (no cgroup namespace), so the container can manipulate host
+  cgroups. Default is off.
 - The inner's cgroups are siblings in the shared host cgroup tree (no cgroup
   namespace isolation yet).
+- `--privileged` targets image-based containers. With a host-rootfs container on a
+  cgroup-v2 host the cgroup2 mount is already inherited (the flag is a no-op there).

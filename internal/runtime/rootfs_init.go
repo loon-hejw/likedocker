@@ -152,7 +152,10 @@ func maybeMountCgroup2() error {
 	if err := os.MkdirAll(cgroup2Dir, 0755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", cgroup2Dir, err)
 	}
-	if err := syscall.Mount("cgroup2", cgroup2Dir, "cgroup2", 0, ""); err != nil {
+	// NOSUID/NODEV/NOEXEC match how runc/docker mount cgroup2 — the cgroup
+	// filesystem never legitimately holds suid/device/executable files.
+	flags := uintptr(syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC)
+	if err := syscall.Mount("cgroup2", cgroup2Dir, "cgroup2", flags, ""); err != nil {
 		return fmt.Errorf("mount cgroup2: %w", err)
 	}
 	return nil
