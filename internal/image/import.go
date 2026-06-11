@@ -58,6 +58,35 @@ func (s *Store) Import(tarPath, name, tag string) error {
 	return nil
 }
 
+// ensureNoSymlinkInParents verifies that no existing path segment between dest
+// and target is a symlink, preventing extraction from following a malicious
+// symlink out of dest. dest must be the cleaned destination root.
+func ensureNoSymlinkInParents(dest, target string) error {
+	rel, err := filepath.Rel(dest, target)
+	if err != nil {
+		return err
+	}
+	cur := dest
+	parts := strings.Split(filepath.Dir(rel), string(os.PathSeparator))
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		cur = filepath.Join(cur, p)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil // remaining segments don't exist yet; safe
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to extract through symlinked parent %q", cur)
+		}
+	}
+	return nil
+}
+
 // extractTar unpacks a tar stream into dest, rejecting any entry whose path
 // would escape dest (path traversal protection). Character/block devices and
 // FIFOs are skipped — a minimal rootfs ships a static /dev and these need
@@ -77,6 +106,10 @@ func extractTar(r io.Reader, dest string) error {
 		target := filepath.Join(dest, hdr.Name)
 		if target != cleanDest && !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) {
 			return fmt.Errorf("illegal path in tar: %q", hdr.Name)
+		}
+
+		if err := ensureNoSymlinkInParents(cleanDest, target); err != nil {
+			return err
 		}
 
 		switch hdr.Typeflag {

@@ -99,3 +99,68 @@ func TestImportRejectsPathTraversal(t *testing.T) {
 		t.Error("expected Import to reject path traversal, got nil error")
 	}
 }
+
+func TestImportRejectsSymlinkTraversal(t *testing.T) {
+	tmp := t.TempDir()
+	tarPath := filepath.Join(tmp, "evil.tar")
+	f, err := os.Create(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	// 1) a symlink "evil" -> "/" (lexically legal: target is not validated)
+	if err := tw.WriteHeader(&tar.Header{Name: "evil", Typeflag: tar.TypeSymlink, Linkname: "/", Mode: 0777}); err != nil {
+		t.Fatal(err)
+	}
+	// 2) a regular file "evil/x" — would write through the symlink to /x
+	if err := tw.WriteHeader(&tar.Header{Name: "evil/x", Typeflag: tar.TypeReg, Mode: 0644, Size: 0}); err != nil {
+		t.Fatal(err)
+	}
+	tw.Close()
+	f.Close()
+
+	s := NewStore(filepath.Join(tmp, "store"))
+	if err := s.Import(tarPath, "evil", "v1"); err == nil {
+		t.Error("expected Import to reject symlink traversal, got nil error")
+	}
+	if _, err := os.Lstat("/x"); err == nil {
+		t.Fatal("symlink traversal escaped: /x was created")
+	}
+}
+
+// TestImportRejectsSymlinkTraversalWritableTarget targets a writable directory
+// outside dest. Unlike the "/"-targeted case (which the OS blocks via file
+// permissions when not root), this proves the guard itself stops the escape:
+// without ensureNoSymlinkInParents the file would be written into outside/x.
+func TestImportRejectsSymlinkTraversalWritableTarget(t *testing.T) {
+	tmp := t.TempDir()
+	outside := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(outside, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	tarPath := filepath.Join(tmp, "evil.tar")
+	f, err := os.Create(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	// symlink "evil" -> the writable outside dir (linkname not validated).
+	if err := tw.WriteHeader(&tar.Header{Name: "evil", Typeflag: tar.TypeSymlink, Linkname: outside, Mode: 0777}); err != nil {
+		t.Fatal(err)
+	}
+	// regular file "evil/x" — would be written through the symlink to outside/x.
+	if err := tw.WriteHeader(&tar.Header{Name: "evil/x", Typeflag: tar.TypeReg, Mode: 0644, Size: 0}); err != nil {
+		t.Fatal(err)
+	}
+	tw.Close()
+	f.Close()
+
+	s := NewStore(filepath.Join(tmp, "store"))
+	if err := s.Import(tarPath, "evil", "v1"); err == nil {
+		t.Error("expected Import to reject symlink traversal, got nil error")
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "x")); err == nil {
+		t.Fatal("symlink traversal escaped: outside/x was created")
+	}
+}
