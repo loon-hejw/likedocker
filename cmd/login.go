@@ -29,7 +29,10 @@ var loginCmd = &cobra.Command{
 		reader := bufio.NewReader(os.Stdin)
 		if user == "" {
 			fmt.Print("Username: ")
-			line, _ := reader.ReadString('\n')
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return fmt.Errorf("read username: %w", err)
+			}
 			user = strings.TrimSpace(line)
 		}
 		if pass == "" {

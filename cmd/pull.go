@@ -28,8 +28,11 @@ var pullCmd = &cobra.Command{
 		}
 		reg := r.Context().RegistryStr()
 
-		creds := auth.Resolve(auth.DefaultPath(), reg,
-			auth.Credentials{Username: pullUsername, Password: pullPassword}, nil)
+		var override auth.Credentials
+		if pullUsername != "" && pullPassword != "" {
+			override = auth.Credentials{Username: pullUsername, Password: pullPassword}
+		}
+		creds := auth.Resolve(auth.DefaultPath(), reg, override, nil)
 
 		store := image.DefaultStore()
 		fmt.Printf("Pulling %s ...\n", ref)
