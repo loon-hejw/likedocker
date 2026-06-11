@@ -21,11 +21,24 @@ var (
 	runVolumes  []string
 )
 
+// validateRunArgs rejects the one impossible combination: no command and no
+// image to take an entrypoint from. With an image, an empty command falls back
+// to the image's entrypoint+cmd (applied in runtime.Run).
+func validateRunArgs(args []string, imageRef string) error {
+	if len(args) == 0 && imageRef == "" {
+		return fmt.Errorf("no command given and no --image to take an entrypoint from")
+	}
+	return nil
+}
+
 var runCmd = &cobra.Command{
 	Use:   "run [flags] -- COMMAND [ARG...]",
 	Short: "Run a command in a new set of namespaces",
-	Args:  cobra.MinimumNArgs(1),
+	Args: cobra.ArbitraryArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := validateRunArgs(args, runImage); err != nil {
+			return err
+		}
 		var ports []network.PortMapping
 		for _, p := range runPublish {
 			host, ctr, err := network.ParsePortMapping(p)
