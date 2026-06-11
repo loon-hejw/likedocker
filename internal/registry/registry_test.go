@@ -89,3 +89,63 @@ func TestPullExtractsLayers(t *testing.T) {
 		t.Errorf("manifest layers = %d, want 2", len(m.Layers))
 	}
 }
+
+// TestPullThenManifestReadable proves the full pull -> content-addressed-store
+// path offline against an in-memory registry: a 2-layer image is pushed,
+// Pull extracts it into a temp store, then ReadImageManifest must return 2
+// layers and each LayerPath(diffID) dir must exist holding that layer's file.
+func TestPullThenManifestReadable(t *testing.T) {
+	srv := httptest.NewServer(registry.New())
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := u.Host
+
+	// Each layer carries a distinct file so we can assert per-layer placement.
+	img, err := mutate.AppendLayers(empty.Image,
+		tarLayer(t, map[string]string{"base.txt": "base\n"}),
+		tarLayer(t, map[string]string{"top.txt": "top\n"}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := name.ParseReference(host+"/demo/app:v1", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(ref, img); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	store := image.NewStore(t.TempDir())
+	if _, err := Pull(store, host+"/demo/app:v1", "", auth.Credentials{}); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+
+	m, err := store.ReadImageManifest("demo/app", "v1")
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	if len(m.Layers) != 2 {
+		t.Fatalf("manifest layers = %d, want 2", len(m.Layers))
+	}
+
+	// Layers are ordered bottom->top, matching the AppendLayers order above.
+	wantFiles := []string{"base.txt", "top.txt"}
+	for i, diffID := range m.Layers {
+		dir := store.LayerPath(diffID)
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("layer %d (%s) dir missing: %v", i, diffID, err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("layer %d path %s is not a directory", i, dir)
+		}
+		fp := filepath.Join(dir, wantFiles[i])
+		if _, err := os.Stat(fp); err != nil {
+			t.Errorf("expected %s in layer %d: %v", wantFiles[i], i, err)
+		}
+	}
+}
