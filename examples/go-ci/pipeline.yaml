@@ -47,9 +47,11 @@ stages:
       DOCKER_CONFIG: /workspace/.docker   # directory where kaniko reads registry creds
     steps:
       # Materialize kaniko's auth file from $REGISTRY_AUTH (base64 of "user:password"),
-      # injected at runtime — see the header comment. The credential lives only in
-      # this run's workspace, never in the repo.
-      - mkdir -p /workspace/.docker
+      # injected at runtime — see the header comment. The trap removes the credential
+      # when the stage's shell exits (push success OR failure), so it never lingers in
+      # the run's workspace on disk. All steps share one shell, so a trap set here covers
+      # the whole stage.
+      - mkdir -p /workspace/.docker && trap 'rm -rf /workspace/.docker' EXIT
       - printf '{"auths":{"harbor.bhidi.com":{"auth":"%s"}}}' "$REGISTRY_AUTH" > /workspace/.docker/config.json
       # --skip-tls-verify: Harbor uses a self-signed cert. Drop it for a registry
       # with a publicly trusted certificate.
