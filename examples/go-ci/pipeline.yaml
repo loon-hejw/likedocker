@@ -1,0 +1,45 @@
+# likedocker CI example: build + test a Go app, then build a container image
+# with kaniko — all as ordered pipeline stages sharing one workspace.
+#
+# Run (build-only, no registry needed):
+#   sudo likedocker pull golang:alpine
+#   sudo likedocker pull gcr.io/kaniko-project/executor:debug
+#   sudo likedocker pipeline run examples/go-ci/pipeline.yaml
+#
+# To actually PUSH to a registry, see README.md (swap the image stage's
+# --no-push for --destination + credentials).
+#
+# NOTE: the workspace starts empty and likedocker's pipeline cannot yet mount
+# host source into it, so the `scaffold` stage seeds the source via base64. The
+# decoded files are identical to examples/go-ci/app/ and Dockerfile.
+
+image: golang:alpine          # default image for the build/test stages
+workdir: /workspace
+shell: /bin/sh
+
+stages:
+  - name: scaffold            # seed source into the empty shared workspace
+    steps:
+      - mkdir -p app
+      - echo bW9kdWxlIGV4YW1wbGUuY29tL2FwcAoKZ28gMS4yMgo= | base64 -d > app/go.mod
+      - echo cGFja2FnZSBtYWluCgppbXBvcnQgImZtdCIKCi8vIHZlcnNpb24gaXMgd2hhdCB0aGUgZGVtbyBiaW5hcnkgcmVwb3J0czsgdGhlIHRlc3QgcGlucyBpdCBzbyBhIHJlZ3Jlc3Npb24KLy8gZmFpbHMgdGhlIHBpcGVsaW5lJ3MgdGVzdCBzdGFnZS4KY29uc3QgdmVyc2lvbiA9ICIxLjAuMCIKCmZ1bmMgZ3JlZXRpbmcoKSBzdHJpbmcgewoJcmV0dXJuICJoZWxsbyBmcm9tIGxpa2Vkb2NrZXIgQ0kgdiIgKyB2ZXJzaW9uCn0KCmZ1bmMgbWFpbigpIHsKCWZtdC5QcmludGxuKGdyZWV0aW5nKCkpCn0K | base64 -d > app/main.go
+      - echo cGFja2FnZSBtYWluCgppbXBvcnQgKAoJInN0cmluZ3MiCgkidGVzdGluZyIKKQoKZnVuYyBUZXN0R3JlZXRpbmcodCAqdGVzdGluZy5UKSB7Cglnb3QgOj0gZ3JlZXRpbmcoKQoJaWYgIXN0cmluZ3MuSGFzUHJlZml4KGdvdCwgImhlbGxvIGZyb20gbGlrZWRvY2tlciBDSSIpIHsKCQl0LkZhdGFsZigidW5leHBlY3RlZCBncmVldGluZzogJXEiLCBnb3QpCgl9CglpZiAhc3RyaW5ncy5Db250YWlucyhnb3QsIHZlcnNpb24pIHsKCQl0LkVycm9yZigiZ3JlZXRpbmcgJXEgc2hvdWxkIGNvbnRhaW4gdmVyc2lvbiAlcSIsIGdvdCwgdmVyc2lvbikKCX0KfQo= | base64 -d > app/main_test.go
+      - echo RlJPTSBzY3JhdGNoCkNPUFkgYXBwLWJpbiAvYXBwCkVOVFJZUE9JTlQgWyIvYXBwIl0K | base64 -d > Dockerfile
+      - ls -R
+
+  - name: build               # image PATH provides `go`; /dev/null is present
+    steps:
+      - cd app && GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -o /workspace/app-bin .
+      - ls -l /workspace/app-bin
+      - /workspace/app-bin
+
+  - name: test
+    steps:
+      - cd app && GOTOOLCHAIN=local GOPROXY=off go test -v ./...
+
+  - name: image               # kaniko has no /bin/sh -> use its busybox shell
+    image: gcr.io/kaniko-project/executor:debug
+    shell: /busybox/sh
+    steps:
+      - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --no-push --tarPath=/workspace/image.tar
+      - ls -l /workspace/image.tar

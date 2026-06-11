@@ -1,10 +1,14 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // pivotRoot makes newRoot the root of the current mount namespace and detaches
@@ -55,6 +59,59 @@ func mountContainerFilesystems() error {
 	}
 	if err := syscall.Mount("sysfs", "/sys", "sysfs", 0, ""); err != nil {
 		return fmt.Errorf("mount /sys: %w", err)
+	}
+	return nil
+}
+
+type devNode struct {
+	path         string
+	major, minor uint32
+}
+
+// standardDevNodes is the minimal set of character devices a container needs
+// (matches what runc/docker create). Without /dev/null, tools like `go build`
+// fail.
+var standardDevNodes = []devNode{
+	{"/dev/null", 1, 3},
+	{"/dev/zero", 1, 5},
+	{"/dev/full", 1, 7},
+	{"/dev/random", 1, 8},
+	{"/dev/urandom", 1, 9},
+	{"/dev/tty", 5, 0},
+}
+
+// devSymlinks wires the standard fd symlinks via /proc/self/fd.
+var devSymlinks = map[string]string{
+	"/dev/fd":     "/proc/self/fd",
+	"/dev/stdin":  "/proc/self/fd/0",
+	"/dev/stdout": "/proc/self/fd/1",
+	"/dev/stderr": "/proc/self/fd/2",
+}
+
+// makeDevNodes populates the container's /dev with the standard character
+// devices and fd symlinks. Must run post-pivot_root (so /dev is the container's)
+// with /proc mounted (for the fd symlinks). The container runs as real root
+// (sudo) so CAP_MKNOD is available. An already-existing node is tolerated.
+func makeDevNodes() error {
+	if err := os.MkdirAll("/dev", 0755); err != nil {
+		return fmt.Errorf("mkdir /dev: %w", err)
+	}
+	old := unix.Umask(0)
+	defer unix.Umask(old)
+	mode := uint32(unix.S_IFCHR | 0o666)
+	for _, d := range standardDevNodes {
+		dev := int(unix.Mkdev(d.major, d.minor))
+		if err := unix.Mknod(d.path, mode, dev); err != nil {
+			if errors.Is(err, unix.EEXIST) {
+				continue
+			}
+			return fmt.Errorf("mknod %s: %w", d.path, err)
+		}
+	}
+	for link, target := range devSymlinks {
+		if err := os.Symlink(target, link); err != nil && !errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("symlink %s: %w", link, err)
+		}
 	}
 	return nil
 }

@@ -31,6 +31,11 @@ type ContainerSpec struct {
 	Ports       []network.PortMapping // host->container port forwards
 	Mounts      []volume.Mount        // volume bind mounts
 	Args        []string              // user command + args, e.g. ["/bin/sh", "-c", "echo hi"]
+	Env         []string              // explicit env overrides (highest precedence), "K=V"
+	ImageEnv    []string              // env from the image config (middle precedence), "K=V"
+	WorkingDir  string                // working dir inside the container (image WorkingDir or override)
+	Entrypoint  []string              // image entrypoint (used by T3 as default command)
+	Cmd         []string              // image cmd (used by T3 as default command)
 }
 
 // envSyncWait, when set on the child, tells InitMain to block on fd 3 until the
@@ -59,6 +64,17 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 		// fail; ignore the error rather than silently dropping the mounts.
 		data, _ := json.Marshal(spec.Mounts)
 		env = append(env, "LIKEDOCKER_MOUNTS="+string(data))
+	}
+	if len(spec.ImageEnv) > 0 {
+		data, _ := json.Marshal(spec.ImageEnv)
+		env = append(env, "LIKEDOCKER_IMAGE_ENV="+string(data))
+	}
+	if len(spec.Env) > 0 {
+		data, _ := json.Marshal(spec.Env)
+		env = append(env, "LIKEDOCKER_EXPLICIT_ENV="+string(data))
+	}
+	if spec.WorkingDir != "" {
+		env = append(env, "LIKEDOCKER_WORKDIR="+spec.WorkingDir)
 	}
 	if syncRead != nil {
 		// The child inherits ExtraFiles starting at fd 3.
@@ -95,12 +111,28 @@ func Run(spec ContainerSpec) (string, error) {
 
 	var rootfs string
 	if spec.Image != "" {
-		merged, _, err := prepareRootfs(image.DefaultStore(), spec.Image, id)
+		merged, manifest, _, err := prepareRootfs(image.DefaultStore(), spec.Image, id)
 		if err != nil {
 			return "", err
 		}
 		// NOTE: do not call the cleanup func here; `rm` unmounts/removes later.
 		rootfs = merged
+
+		// Apply the image's OCI config: env (provides PATH etc), working dir, and
+		// — when the user gave no command — the image's entrypoint+cmd as default.
+		spec.ImageEnv = manifest.Env
+		if spec.WorkingDir == "" {
+			spec.WorkingDir = manifest.WorkingDir
+		}
+		if len(spec.Args) == 0 {
+			spec.Args = append(append([]string{}, manifest.Entrypoint...), manifest.Cmd...)
+		}
+
+		if spec.NetworkMode != network.ModeNone {
+			if err := writeResolvConf(merged); err != nil {
+				fmt.Fprintf(os.Stderr, "likedocker: warning: write resolv.conf: %v\n", err)
+			}
+		}
 	}
 
 	var cg *cgroups.Cgroup
@@ -189,6 +221,12 @@ func Run(spec ContainerSpec) (string, error) {
 			logFile.Close()
 		}
 		return "", fmt.Errorf("setup network: %w", err)
+	}
+
+	if rootfs != "" && spec.NetworkMode != network.ModeNone {
+		if err := writeHosts(rootfs, netRes.IP, spec.Hostname); err != nil {
+			fmt.Fprintf(os.Stderr, "likedocker: warning: write hosts: %v\n", err)
+		}
 	}
 
 	// Release the child to exec the user command.

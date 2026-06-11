@@ -72,7 +72,8 @@ func Execute(p *Pipeline) error {
 		spec := runtime.ContainerSpec{
 			Image:  p.StageImage(stage),
 			Mounts: []volume.Mount{{Source: workspace, Target: workdir}},
-			Args:   []string{"/bin/sh", "-c", script},
+			Args:   []string{p.StageShell(stage), "-c", script},
+			Env:    stageEnv(stage),
 		}
 
 		id, runErr := runtime.Run(spec)
@@ -103,6 +104,29 @@ func Execute(p *Pipeline) error {
 	}
 	fmt.Printf("pipeline %s: success (%d stages)\n", runID, len(rec.Stages))
 	return nil
+}
+
+// proxyEnvKeys are forwarded from the `pipeline run` process into every stage
+// container. M9's env-merge no longer leaks the full host env, so proxy settings
+// must be passed explicitly for stages that reach the network (e.g. kaniko push).
+var proxyEnvKeys = []string{
+	"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+	"https_proxy", "http_proxy", "no_proxy",
+}
+
+// stageEnv builds the explicit env for a stage: forwarded proxy vars first, then
+// the stage's own env (which wins on conflict via the container's env-merge).
+func stageEnv(stage Stage) []string {
+	var env []string
+	for _, k := range proxyEnvKeys {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	for k, v := range stage.Env {
+		env = append(env, k+"="+v)
+	}
+	return env
 }
 
 // writeRunRecord persists the run summary to pipelines/<run-id>/run.json.
