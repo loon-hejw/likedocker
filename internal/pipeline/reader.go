@@ -57,6 +57,9 @@ func ListRuns(root string) ([]*RunRecord, error) {
 // ReadStageLog returns the bytes of a stage log (logRel is the run-dir-relative
 // path stored in StageResult.LogFile). A missing file yields nil, nil.
 func ReadStageLog(root, runID, logRel string) ([]byte, error) {
+	if logRel == "" {
+		return nil, nil
+	}
 	path := filepath.Join(pipelinesDir(root), runID, logRel)
 	data, err := os.ReadFile(path)
 	if err != nil {

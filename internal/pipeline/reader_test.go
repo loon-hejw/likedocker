@@ -109,3 +109,18 @@ func TestReadStageLogPresent(t *testing.T) {
 		t.Errorf("got %q, want 'hello log'", data)
 	}
 }
+
+func TestReadStageLogEmptyRel(t *testing.T) {
+	// A pre-M11 run dir exists but LogFile was empty; must not read the dir.
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "pipelines", "run"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	data, err := ReadStageLog(root, "run", "")
+	if err != nil {
+		t.Fatalf("ReadStageLog empty rel: %v", err)
+	}
+	if data != nil {
+		t.Errorf("expected nil for empty logRel, got %q", data)
+	}
+}

@@ -106,6 +106,10 @@ var pipelineLogsCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
+			if len(data) == 0 {
+				fmt.Println("(no log captured)")
+				continue
+			}
 			if _, err := os.Stdout.Write(data); err != nil {
 				return err
 			}
