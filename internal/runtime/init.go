@@ -73,6 +73,9 @@ func InitMain() error {
 		if err := mountContainerFilesystems(); err != nil {
 			return fmt.Errorf("mount container filesystems: %w", err)
 		}
+		if err := makeDevNodes(); err != nil {
+			return fmt.Errorf("create device nodes: %w", err)
+		}
 	} else {
 		if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
 			return fmt.Errorf("mount /proc: %w", err)
