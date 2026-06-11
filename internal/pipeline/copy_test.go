@@ -3,6 +3,7 @@ package pipeline
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -43,7 +44,47 @@ func TestCopyTree(t *testing.T) {
 
 func TestCopyTreeMissingSrc(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "out")
-	if err := copyTree(filepath.Join(t.TempDir(), "nope"), dst); err == nil {
+	err := copyTree(filepath.Join(t.TempDir(), "nope"), dst)
+	if err == nil {
 		t.Error("expected error for missing src")
+	}
+	if !strings.Contains(err.Error(), "nope") {
+		t.Errorf("error %q should contain %q", err.Error(), "nope")
+	}
+}
+
+func TestCopyTreeSymlink(t *testing.T) {
+	src := t.TempDir()
+	// src/a.txt (0644)
+	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("alpha"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// src/link.txt -> a.txt (symlink)
+	if err := os.Symlink("a.txt", filepath.Join(src, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "out")
+	if err := copyTree(src, dst); err != nil {
+		t.Fatalf("copyTree: %v", err)
+	}
+
+	// link.txt should exist as a regular file (not a symlink) with content "alpha"
+	info, err := os.Lstat(filepath.Join(dst, "link.txt"))
+	if err != nil {
+		t.Fatalf("lstat link.txt: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Error("link.txt in dst should not be a symlink")
+	}
+	if !info.Mode().IsRegular() {
+		t.Errorf("link.txt in dst should be a regular file, got mode %v", info.Mode())
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "link.txt"))
+	if err != nil {
+		t.Fatalf("read link.txt: %v", err)
+	}
+	if string(got) != "alpha" {
+		t.Errorf("link.txt content = %q, want %q", string(got), "alpha")
 	}
 }
