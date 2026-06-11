@@ -2,7 +2,6 @@ package image
 
 import (
 	"archive/tar"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -49,35 +48,28 @@ func TestImport(t *testing.T) {
 		t.Fatalf("Import failed: %v", err)
 	}
 
-	// File extracted with correct content.
-	got, err := os.ReadFile(filepath.Join(s.LayerDir("test", "v1"), "bin", "hello"))
+	m, err := s.ReadImageManifest("test", "v1")
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	if len(m.Layers) != 1 {
+		t.Fatalf("expected 1 layer, got %d", len(m.Layers))
+	}
+	layerDir := s.LayerPath(m.Layers[0])
+
+	got, err := os.ReadFile(filepath.Join(layerDir, "bin", "hello"))
 	if err != nil {
 		t.Fatalf("read extracted file: %v", err)
 	}
 	if string(got) != "hi\n" {
 		t.Errorf("extracted content = %q, want %q", got, "hi\n")
 	}
-
-	// Symlink recreated.
-	link := filepath.Join(s.LayerDir("test", "v1"), "bin", "link")
+	link := filepath.Join(layerDir, "bin", "link")
 	if target, err := os.Readlink(link); err != nil || target != "hello" {
 		t.Errorf("symlink target = %q (err %v), want %q", target, err, "hello")
 	}
-
-	// Manifest written and parseable.
-	data, err := os.ReadFile(s.ManifestPath("test", "v1"))
-	if err != nil {
-		t.Fatalf("read manifest: %v", err)
-	}
-	var m Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		t.Fatalf("parse manifest: %v", err)
-	}
-	if m.Name != "test" || m.Tag != "v1" {
-		t.Errorf("manifest = %+v, want name=test tag=v1", m)
-	}
-	if m.CreatedAt.IsZero() {
-		t.Error("manifest CreatedAt is zero")
+	if m.Name != "test" || m.Tag != "v1" || m.PulledAt.IsZero() {
+		t.Errorf("manifest = %+v", m)
 	}
 }
 

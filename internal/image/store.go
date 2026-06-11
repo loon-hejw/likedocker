@@ -35,11 +35,6 @@ func (s *Store) LayerDir(name, tag string) string {
 	return filepath.Join(s.ImageDir(name, tag), "layer")
 }
 
-// ManifestPath returns the manifest.json path for an image.
-func (s *Store) ManifestPath(name, tag string) string {
-	return filepath.Join(s.ImageDir(name, tag), "manifest.json")
-}
-
 // ImageManifestPath returns the likedocker manifest path for an image.
 func (s *Store) ImageManifestPath(name, tag string) string {
 	return filepath.Join(s.ImageDir(name, tag), "manifest.json")
