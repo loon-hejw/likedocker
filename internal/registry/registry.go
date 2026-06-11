@@ -65,20 +65,10 @@ func Pull(store *image.Store, ref, platform string, creds auth.Credentials) (*Pu
 
 	diffIDs := make([]string, 0, len(layers))
 	for _, l := range layers {
-		dh, err := l.DiffID()
+		diffID, err := storeLayer(store, l)
 		if err != nil {
-			return nil, fmt.Errorf("layer diffID: %w", err)
+			return nil, err
 		}
-		diffID := dh.String() // "sha256:<hex>"
-		rc, err := l.Uncompressed()
-		if err != nil {
-			return nil, fmt.Errorf("open layer %s: %w", diffID, err)
-		}
-		if err := store.StoreLayerKnown(diffID, rc); err != nil {
-			rc.Close()
-			return nil, fmt.Errorf("store layer %s: %w", diffID, err)
-		}
-		rc.Close()
 		diffIDs = append(diffIDs, diffID)
 	}
 
@@ -105,6 +95,26 @@ func Pull(store *image.Store, ref, platform string, creds auth.Credentials) (*Pu
 		Name: m.Name, Tag: m.Tag, Registry: m.Registry,
 		Platform: m.Platform, Layers: diffIDs,
 	}, nil
+}
+
+// storeLayer extracts one layer into the content-addressed store and returns
+// its diffID. The reader is closed before returning so layers are processed
+// one at a time rather than all held open at once.
+func storeLayer(store *image.Store, l v1.Layer) (string, error) {
+	dh, err := l.DiffID()
+	if err != nil {
+		return "", fmt.Errorf("layer diffID: %w", err)
+	}
+	diffID := dh.String() // "sha256:<hex>"
+	rc, err := l.Uncompressed()
+	if err != nil {
+		return "", fmt.Errorf("open layer %s: %w", diffID, err)
+	}
+	defer rc.Close()
+	if err := store.StoreLayerKnown(diffID, rc); err != nil {
+		return "", fmt.Errorf("store layer %s: %w", diffID, err)
+	}
+	return diffID, nil
 }
 
 func parsePlatform(s string) (v1.Platform, error) {
