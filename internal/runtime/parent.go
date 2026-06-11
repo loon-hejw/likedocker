@@ -135,6 +135,10 @@ func Run(spec ContainerSpec) (string, error) {
 		}
 	}
 
+	if len(spec.Args) == 0 {
+		return "", fmt.Errorf("no command to run: image %q has no entrypoint or cmd; specify a command", spec.Image)
+	}
+
 	var cg *cgroups.Cgroup
 	hasLimits := spec.Memory != "" || spec.CPU != ""
 	if hasLimits {
