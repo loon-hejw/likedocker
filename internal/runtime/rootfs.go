@@ -37,7 +37,7 @@ func prepareRootfs(store *image.Store, imageRef, containerID string) (string, fu
 		}
 	}
 
-	if err := image.MountOverlay(lower, upper, work, merged); err != nil {
+	if err := image.MountOverlay([]string{lower}, upper, work, merged); err != nil {
 		_ = os.RemoveAll(cdir)
 		return "", nil, err
 	}
