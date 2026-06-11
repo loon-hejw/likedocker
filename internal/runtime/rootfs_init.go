@@ -96,6 +96,8 @@ func makeDevNodes() error {
 	if err := os.MkdirAll("/dev", 0755); err != nil {
 		return fmt.Errorf("mkdir /dev: %w", err)
 	}
+	old := unix.Umask(0)
+	defer unix.Umask(old)
 	mode := uint32(unix.S_IFCHR | 0o666)
 	for _, d := range standardDevNodes {
 		dev := int(unix.Mkdev(d.major, d.minor))
