@@ -1,16 +1,21 @@
-# likedocker CI example: build + test a Go app, then build a container image
-# with kaniko — all as ordered pipeline stages sharing one workspace.
+# likedocker CI example: build + test a Go app, build a container image with
+# kaniko, then push it to a registry — all as ordered pipeline stages sharing
+# one workspace.
 #
-# Run (build-only, no registry needed):
+# Build only (no registry needed) — drop or comment out the `push` stage, then:
 #   sudo likedocker pull golang:alpine
 #   sudo likedocker pull gcr.io/kaniko-project/executor:debug
 #   sudo likedocker pipeline run examples/go-ci/pipeline.yaml
 #
+# Build AND push — supply registry credentials at runtime via $REGISTRY_AUTH
+# (base64 of "user:password"); it is forwarded into the stage like proxy vars
+# and is NEVER committed:
+#   sudo REGISTRY_AUTH=$(printf 'robot:TOKEN' | base64 | tr -d '\n') \
+#     likedocker pipeline run examples/go-ci/pipeline.yaml
+#
 # The workspace is seeded from `context:` (this directory), so app/ and
 # Dockerfile are present without any scaffold step. Override the source dir
 # with `--context <dir>` on the command line.
-#
-# To actually PUSH to a registry, see README.md.
 
 image: golang:alpine          # default image for the build/test stages
 workdir: /workspace
@@ -34,3 +39,18 @@ stages:
     steps:
       - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --no-push --tarPath=/workspace/image.tar
       - ls -l /workspace/image.tar
+
+  - name: push                # build the image again and push it to the registry
+    image: gcr.io/kaniko-project/executor:debug
+    shell: /busybox/sh
+    env:
+      DOCKER_CONFIG: /workspace/.docker   # directory where kaniko reads registry creds
+    steps:
+      # Materialize kaniko's auth file from $REGISTRY_AUTH (base64 of "user:password"),
+      # injected at runtime — see the header comment. The credential lives only in
+      # this run's workspace, never in the repo.
+      - mkdir -p /workspace/.docker
+      - printf '{"auths":{"harbor.bhidi.com":{"auth":"%s"}}}' "$REGISTRY_AUTH" > /workspace/.docker/config.json
+      # --skip-tls-verify: Harbor uses a self-signed cert. Drop it for a registry
+      # with a publicly trusted certificate.
+      - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --destination=harbor.bhidi.com/library/go-ci-app:v1 --skip-tls-verify
