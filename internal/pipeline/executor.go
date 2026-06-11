@@ -136,6 +136,27 @@ func stageEnv(stage Stage) []string {
 	return env
 }
 
+// sanitizeStage maps any character outside [A-Za-z0-9._-] to '-', so a stage
+// name is safe to use as a path component (no separators, no traversal).
+func sanitizeStage(name string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			return r
+		case r == '.' || r == '_' || r == '-':
+			return r
+		default:
+			return '-'
+		}
+	}, name)
+}
+
+// stageLogName returns the run-dir-relative log path for a stage: a 0-based
+// index prefix keeps names unique even when (sanitized) names collide.
+func stageLogName(index int, name string) string {
+	return filepath.Join("logs", fmt.Sprintf("%02d-%s.log", index, sanitizeStage(name)))
+}
+
 // writeRunRecord persists the run summary to pipelines/<run-id>/run.json.
 func writeRunRecord(runDir string, rec RunRecord) error {
 	data, err := json.MarshalIndent(rec, "", "  ")
