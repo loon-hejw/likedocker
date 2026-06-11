@@ -56,6 +56,13 @@ func Execute(p *Pipeline) error {
 		return fmt.Errorf("create workspace: %w", err)
 	}
 
+	if p.Context != "" {
+		if err := copyTree(p.Context, workspace); err != nil {
+			return fmt.Errorf("copy context into workspace: %w", err)
+		}
+		fmt.Printf("copied context %s into workspace\n", p.Context)
+	}
+
 	fmt.Printf("pipeline run %s (workspace %s)\n", runID, workspace)
 
 	rec := RunRecord{RunID: runID, Status: "success", CreatedAt: time.Now().UTC()}
