@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"syscall"
@@ -36,6 +37,8 @@ type ContainerSpec struct {
 	WorkingDir  string                // working dir inside the container (image WorkingDir or override)
 	Entrypoint  []string              // image entrypoint (used by T3 as default command)
 	Cmd         []string              // image cmd (used by T3 as default command)
+	Stdout      io.Writer             // foreground stdout; nil uses os.Stdout
+	Stderr      io.Writer             // foreground stderr; nil uses os.Stderr
 }
 
 // envSyncWait, when set on the child, tells InitMain to block on fd 3 until the
@@ -54,6 +57,12 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	if spec.Stdout != nil {
+		cmd.Stdout = spec.Stdout
+	}
+	if spec.Stderr != nil {
+		cmd.Stderr = spec.Stderr
+	}
 
 	env := append(os.Environ(), "LIKEDOCKER_HOSTNAME="+spec.Hostname)
 	if rootfs != "" {

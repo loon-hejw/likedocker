@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"bytes"
+	"os"
 	"strings"
 	"testing"
 )
@@ -89,5 +91,48 @@ func TestBuildInitCommandPassesImageConfig(t *testing.T) {
 	}
 	if !envContains(cmd.Env, "LIKEDOCKER_WORKDIR=/go") {
 		t.Errorf("missing LIKEDOCKER_WORKDIR; env=%v", cmd.Env)
+	}
+}
+
+func TestBuildInitCommand_DefaultWriters(t *testing.T) {
+	cmd := buildInitCommand(ContainerSpec{Args: []string{"/bin/true"}}, "", nil)
+	if cmd.Stdout != os.Stdout {
+		t.Errorf("default Stdout = %v, want os.Stdout", cmd.Stdout)
+	}
+	if cmd.Stderr != os.Stderr {
+		t.Errorf("default Stderr = %v, want os.Stderr", cmd.Stderr)
+	}
+	if cmd.Stdin != os.Stdin {
+		t.Errorf("default Stdin = %v, want os.Stdin", cmd.Stdin)
+	}
+}
+
+func TestBuildInitCommand_CustomWriters(t *testing.T) {
+	var outBuf, errBuf bytes.Buffer
+	cmd := buildInitCommand(ContainerSpec{
+		Args:   []string{"/bin/true"},
+		Stdout: &outBuf,
+		Stderr: &errBuf,
+	}, "", nil)
+	if cmd.Stdout != &outBuf {
+		t.Errorf("Stdout = %v, want &outBuf", cmd.Stdout)
+	}
+	if cmd.Stderr != &errBuf {
+		t.Errorf("Stderr = %v, want &errBuf", cmd.Stderr)
+	}
+}
+
+// Pins the ordering invariant the detach path relies on: a later reassignment
+// (as Run does for background containers) wins over the spec writer.
+func TestBuildInitCommand_DetachOverrideWins(t *testing.T) {
+	var specOut bytes.Buffer
+	cmd := buildInitCommand(ContainerSpec{
+		Args:   []string{"/bin/true"},
+		Stdout: &specOut,
+	}, "", nil)
+	var logFile bytes.Buffer
+	cmd.Stdout = &logFile // mimic Run's detach override after buildInitCommand
+	if cmd.Stdout != &logFile {
+		t.Errorf("override Stdout = %v, want &logFile", cmd.Stdout)
 	}
 }
