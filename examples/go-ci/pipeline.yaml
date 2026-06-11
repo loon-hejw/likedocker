@@ -46,13 +46,17 @@ stages:
     env:
       DOCKER_CONFIG: /workspace/.docker   # directory where kaniko reads registry creds
     steps:
+      # Replace registry.example.com / your-project with your own registry and
+      # project. The auths key below MUST match the registry host in the
+      # --destination flag.
+      #
       # Materialize kaniko's auth file from $REGISTRY_AUTH (base64 of "user:password"),
       # injected at runtime — see the header comment. The trap removes the credential
       # when the stage's shell exits (push success OR failure), so it never lingers in
       # the run's workspace on disk. All steps share one shell, so a trap set here covers
       # the whole stage.
       - mkdir -p /workspace/.docker && trap 'rm -rf /workspace/.docker' EXIT
-      - printf '{"auths":{"harbor.bhidi.com":{"auth":"%s"}}}' "$REGISTRY_AUTH" > /workspace/.docker/config.json
-      # --skip-tls-verify: Harbor uses a self-signed cert. Drop it for a registry
-      # with a publicly trusted certificate.
-      - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --destination=harbor.bhidi.com/library/go-ci-app:v1 --skip-tls-verify
+      - printf '{"auths":{"registry.example.com":{"auth":"%s"}}}' "$REGISTRY_AUTH" > /workspace/.docker/config.json
+      # --skip-tls-verify: only needed if your registry uses a self-signed /
+      # internal CA cert. Drop it for a registry with a publicly trusted cert.
+      - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --destination=registry.example.com/your-project/app:v1 --skip-tls-verify
