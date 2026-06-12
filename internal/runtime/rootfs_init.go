@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -112,6 +113,50 @@ func makeDevNodes() error {
 		if err := os.Symlink(target, link); err != nil && !errors.Is(err, fs.ErrExist) {
 			return fmt.Errorf("symlink %s: %w", link, err)
 		}
+	}
+	return nil
+}
+
+// cgroup2Dir is the in-container mount point for the unified cgroup hierarchy.
+const cgroup2Dir = "/sys/fs/cgroup"
+
+// cgroup2Mounted reports whether procMounts (the contents of /proc/mounts) has
+// a cgroup2 filesystem mounted at /sys/fs/cgroup.
+func cgroup2Mounted(procMounts string) bool {
+	for _, line := range strings.Split(procMounts, "\n") {
+		f := strings.Fields(line)
+		// fields: device mountpoint fstype options dump pass
+		if len(f) >= 3 && f[1] == cgroup2Dir && f[2] == "cgroup2" {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeMountCgroup2 mounts cgroup2 at /sys/fs/cgroup when the container is
+// privileged (LIKEDOCKER_PRIVILEGED=1) and it is not already mounted. This lets
+// an inner likedocker create cgroups inside an image-based (pivoted) container.
+// Idempotent: a host-rootfs container already inherits the host cgroup2 mount
+// and is skipped.
+func maybeMountCgroup2() error {
+	if os.Getenv("LIKEDOCKER_PRIVILEGED") != "1" {
+		return nil
+	}
+	data, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return fmt.Errorf("read /proc/mounts: %w", err)
+	}
+	if cgroup2Mounted(string(data)) {
+		return nil
+	}
+	if err := os.MkdirAll(cgroup2Dir, 0755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", cgroup2Dir, err)
+	}
+	// NOSUID/NODEV/NOEXEC match how runc/docker mount cgroup2 — the cgroup
+	// filesystem never legitimately holds suid/device/executable files.
+	flags := uintptr(syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC)
+	if err := syscall.Mount("cgroup2", cgroup2Dir, "cgroup2", flags, ""); err != nil {
+		return fmt.Errorf("mount cgroup2: %w", err)
 	}
 	return nil
 }

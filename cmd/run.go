@@ -10,15 +10,16 @@ import (
 )
 
 var (
-	runHostname string
-	runImage    string
-	runMemory   string
-	runCPU      string
-	runName     string
-	runDetach   bool
-	runNetwork  string
-	runPublish  []string
-	runVolumes  []string
+	runHostname   string
+	runImage      string
+	runMemory     string
+	runCPU        string
+	runName       string
+	runDetach     bool
+	runNetwork    string
+	runPublish    []string
+	runVolumes    []string
+	runPrivileged bool
 )
 
 // validateRunArgs rejects the one impossible combination: no command and no
@@ -34,7 +35,7 @@ func validateRunArgs(args []string, imageRef string) error {
 var runCmd = &cobra.Command{
 	Use:   "run [flags] -- COMMAND [ARG...]",
 	Short: "Run a command in a new set of namespaces",
-	Args: cobra.ArbitraryArgs,
+	Args:  cobra.ArbitraryArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := validateRunArgs(args, runImage); err != nil {
 			return err
@@ -67,6 +68,7 @@ var runCmd = &cobra.Command{
 			Ports:       ports,
 			Mounts:      mounts,
 			Args:        args,
+			Privileged:  runPrivileged,
 		}
 		id, err := runtime.Run(spec)
 		if err != nil {
@@ -90,5 +92,6 @@ func init() {
 	runCmd.Flags().StringVar(&runNetwork, "network", "bridge", "network mode: bridge or none")
 	runCmd.Flags().StringArrayVarP(&runPublish, "publish", "p", nil, "publish a container port to the host (host:container)")
 	runCmd.Flags().StringArrayVarP(&runVolumes, "volume", "v", nil, "bind mount a volume (name:/path or /host/path:/path)")
+	runCmd.Flags().BoolVar(&runPrivileged, "privileged", false, "mount cgroup2 in the container so an inner likedocker can use --memory/--cpu (nested)")
 	rootCmd.AddCommand(runCmd)
 }

@@ -2,6 +2,21 @@ package runtime
 
 import "testing"
 
+func TestCgroup2Mounted(t *testing.T) {
+	present := "proc /proc proc rw 0 0\ncgroup2 /sys/fs/cgroup cgroup2 rw,nosuid 0 0\nsysfs /sys sysfs rw 0 0\n"
+	if !cgroup2Mounted(present) {
+		t.Error("expected true when /sys/fs/cgroup is cgroup2")
+	}
+	absent := "proc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\n"
+	if cgroup2Mounted(absent) {
+		t.Error("expected false when no cgroup2 mount")
+	}
+	wrong := "tmpfs /sys/fs/cgroup tmpfs rw 0 0\n"
+	if cgroup2Mounted(wrong) {
+		t.Error("expected false for non-cgroup2 fstype at the path")
+	}
+}
+
 func TestStandardDevNodes(t *testing.T) {
 	want := map[string][2]uint32{
 		"/dev/null": {1, 3}, "/dev/zero": {1, 5}, "/dev/full": {1, 7},

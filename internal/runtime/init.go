@@ -82,6 +82,10 @@ func InitMain() error {
 		}
 	}
 
+	if err := maybeMountCgroup2(); err != nil {
+		return fmt.Errorf("mount cgroup2: %w", err)
+	}
+
 	// 4. If the parent is putting us into a cgroup, block until it signals
 	//    that it has done so. The read end of the sync pipe is fd 3 (passed
 	//    via ExtraFiles). This guarantees the user command runs already
