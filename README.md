@@ -1,14 +1,52 @@
 # likedocker
 
-A from-scratch container runtime in Go: Linux namespaces, overlayfs rootfs,
-cgroup v2 limits, bridge networking, volumes, OCI registry pull, and a small CI
-pipeline engine. Built milestone-by-milestone (M1–M10).
+**English** · [中文](README.zh-CN.md)
+
+A container runtime built from scratch in Go — Linux namespaces, overlayfs
+rootfs, cgroup v2 limits, bridge networking, volumes, OCI registry pull, a small
+CI pipeline engine, and nested execution. Built incrementally over twelve
+milestones (M1–M12) to demystify how containers actually work, with no
+dependency on Docker or containerd at runtime.
+
+> Educational by design, but real: it pulls and runs genuine OCI images
+> (Alpine, golang, kaniko, …), builds container images in a pipeline, and even
+> runs **inside** Docker.
+
+## Highlights
+
+- **Isolation** — PID / UTS / mount / network namespaces via a `/proc/self/exe`
+  re-exec bootstrap; `pivot_root` into an overlayfs rootfs.
+- **Images** — pull any OCI image (`go-containerregistry`), content-addressed,
+  multi-layer overlay store shared across images; local tar import.
+- **Resource limits** — cgroup v2 `--memory` / `--cpu` with controller
+  delegation.
+- **Lifecycle** — `run` / `ps` / `inspect` / `logs` / `stop` / `rm` / `exec`,
+  detached (`-d`) containers with persisted state.
+- **Networking** — bridge + veth + NAT, `-p host:container` port mapping,
+  `--network none`.
+- **Volumes** — named volumes and host bind mounts (`-v`).
+- **CI pipelines** — YAML-defined stages run as containers over a shared
+  workspace, host source copy-in, per-stage logs, configurable shell.
+- **Private registries** — `login` / `logout`, credential resolution by flag /
+  env / config file.
+- **Nested** — `run --privileged` mounts cgroup2 inside the container so a
+  *likedocker inside a container* (or Docker) can itself run containers.
+
+## How it works
+
+likedocker re-execs its own binary (`/proc/self/exe __init`) with new namespace
+clone flags; the child sets up the container (hostname, mount propagation,
+volume binds, `pivot_root`, `/proc` + `/sys`, `/dev` nodes, DNS), waits on a
+sync pipe until the parent has placed it in a cgroup and configured networking,
+then `exec`s the user command as PID 1. Images are stored content-addressed
+under `/var/lib/likedocker/layers/sha256/<diffID>/` and composed with overlayfs;
+networking uses `vishvananda/netlink` plus `iptables` for NAT.
 
 ## Requirements
 
-- Linux with cgroup v2 (`/sys/fs/cgroup/cgroup.controllers` present).
-- Root privileges (namespaces, mounts, cgroups, iptables).
-- Go 1.22+ to build.
+- Linux with **cgroup v2** (`/sys/fs/cgroup/cgroup.controllers` present)
+- **root** (namespaces, mounts, cgroups, iptables)
+- **Go 1.22+** to build
 
 State lives under `/var/lib/likedocker` (images, layers, containers, volumes,
 pipeline runs).
@@ -17,9 +55,22 @@ pipeline runs).
 
 ```sh
 go build -o likedocker .
+# static binary (for packaging likedocker into a container image):
+CGO_ENABLED=0 go build -o likedocker .
 ```
 
-Most operations need root, e.g. `sudo ./likedocker run ...`.
+Most operations require root, e.g. `sudo ./likedocker run ...`.
+
+## Quick start
+
+```sh
+sudo ./likedocker pull alpine:latest
+sudo ./likedocker run --image alpine:latest -- echo hello
+sudo ./likedocker run -d --name web --memory 128m --image nginx:latest -p 8080:80
+sudo ./likedocker ps
+sudo ./likedocker logs web
+sudo ./likedocker stop web && sudo ./likedocker rm web
+```
 
 ## Commands
 
@@ -34,121 +85,146 @@ Most operations need root, e.g. `sudo ./likedocker run ...`.
 | `login` / `logout` | Manage registry credentials |
 | `volume create/ls/rm` | Manage named volumes |
 | `pipeline run` | Run a CI pipeline from YAML |
+| `pipeline ls` / `inspect` / `logs` | List runs / show a run / read stage logs |
 
-Run flags of note: `--image`, `--memory`, `--cpu`, `--name`, `-d/--detach`,
-`--network bridge|none`, `-p host:container`, `-v name:/path` or `-v /host:/path`,
-`--privileged` (see below).
+Common `run` flags: `--image`, `--memory`, `--cpu`, `--name`, `-d/--detach`,
+`--network bridge|none`, `-p host:container`, `-v name:/path` or
+`-v /host:/path`, `--privileged`, `--hostname`.
 
-## Quick start
+## CI pipelines
 
-```sh
-sudo ./likedocker pull alpine:latest
-sudo ./likedocker run --image alpine:latest -- echo hello
-sudo ./likedocker ps -a
-```
-
----
-
-## M10 features
-
-### 1. Pipeline source context (copy-in)
-
-A pipeline's stages share a `workspace` directory. With `context:`, host source
-is copied into that workspace before any stage runs, so stages can build real
-code instead of an empty directory.
+A pipeline is YAML: ordered stages, each run in a container, sharing one
+`workspace`. Host source is copied in via `context:`; the pipeline stops on the
+first failing stage; per-stage output is streamed live **and** saved.
 
 ```yaml
-# pipeline.yaml
-image: golang:alpine
+image: golang:alpine        # default stage image
 workdir: /workspace
-context: .        # host dir copied into the workspace (relative to THIS yaml file)
+shell: /bin/sh
+context: .                  # host dir copied into the workspace (relative to this file)
 stages:
   - name: build
     steps:
       - cd app && go build -o /workspace/app-bin .
+  - name: test
+    steps:
+      - cd app && go test ./...
+  - name: image             # kaniko builds an OCI image, no daemon
+    image: gcr.io/kaniko-project/executor:debug
+    shell: /busybox/sh
+    steps:
+      - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --no-push --tarPath=/workspace/image.tar
 ```
 
 ```sh
-# context: in the yaml is relative to the yaml file's directory
 sudo ./likedocker pipeline run examples/go-ci/pipeline.yaml
-
-# --context overrides the yaml value; relative paths also resolve
-# against the yaml file's directory (not the shell's cwd)
-sudo ./likedocker pipeline run examples/go-ci/pipeline.yaml --context /path/to/src
+sudo ./likedocker pipeline ls                       # newest first
+sudo ./likedocker pipeline inspect <run-id>         # JSON with per-stage log paths
+sudo ./likedocker pipeline logs <run-id> [stage]    # saved per-stage logs
 ```
 
-Semantics:
-
-- **Copy-in, not bind:** stage changes do **not** write back to the host source.
-- Build artifacts stay in the run's workspace at
-  `/var/lib/likedocker/pipelines/<run-id>/workspace/`.
-- The whole context directory is copied recursively (no ignore filter), so point
-  it at a clean source tree.
-
-A complete example (Go build + test + kaniko image build) lives in
-[`examples/go-ci/`](examples/go-ci/).
-
-### 2. Run an image's entrypoint with no command
-
-`run` no longer requires a command. With `--image`, an empty command falls back
-to the image's `ENTRYPOINT` + `CMD`.
-
-```sh
-# Runs the image's entrypoint/cmd
-sudo ./likedocker run --image nginx:latest
-
-# Still works: explicit command overrides the image default
-sudo ./likedocker run --image alpine:latest -- echo hi
-```
-
-Errors are explicit:
-
-- No command **and** no `--image`:
-  `no command given and no --image to take an entrypoint from`
-- Image has no entrypoint and no cmd:
-  `no command to run: image "<ref>" has no entrypoint or cmd; specify a command`
-
-### 3. Reclaim unreferenced layers (`image prune`)
-
-Image layers are content-addressed and shared across images under
-`/var/lib/likedocker/layers/sha256/`. `rmi` removes an image record but leaves
-its layers on disk (they may be shared). `image prune` deletes layers that no
-image references anymore.
-
-```sh
-sudo ./likedocker rmi some/old-image:tag
-sudo ./likedocker image prune
-# Removed 3 layer(s), reclaimed 145.2 MB
-```
-
-`prune` only deletes orphans — layers still referenced by any image are kept.
-
----
-
-## M12: nested likedocker (`run --privileged`)
-
-likedocker containers already run as root with full capabilities, so a likedocker
-container can host another likedocker. The one missing piece for an image-based
-container is a writable `cgroup2`: `run --privileged` mounts `cgroup2` at
-`/sys/fs/cgroup` inside the container, letting an inner likedocker create cgroups
-(so the inner `--memory`/`--cpu` work).
-
-```sh
-# inner run uses --memory, which needs cgroup2 mounted by --privileged on the outer
-sudo ./likedocker run --image likedocker:dev --privileged -- \
-  likedocker run --memory 32m -- echo hello-from-nested
-```
+Ready-to-run examples (build + test + image) for multiple ecosystems:
+[`examples/go-ci`](examples/go-ci), [`examples/python-ci`](examples/python-ci),
+[`examples/node-ci`](examples/node-ci), [`examples/java-ci`](examples/java-ci).
+Each builds an image that `docker load && docker run` confirms runnable.
 
 Notes:
+- The run's `workspace` is deleted on completion by default (keeping only
+  `run.json` and `logs/`); pass `--keep-workspace` to retain build artifacts.
+- kaniko pulls non-`scratch` base images from a registry, so forward your proxy
+  if needed: `sudo HTTPS_PROXY=... ./likedocker pipeline run ...`.
 
-- Without `--privileged`, the inner cgroup creation fails (`/sys/fs/cgroup` has no
-  cgroup2). Networking, overlay, and non-cgroup runs nest without the flag.
-- The inner `likedocker` binary baked into the image must match the image's libc —
-  build it statically (`CGO_ENABLED=0 go build`) to run in a musl rootfs like Alpine.
-- **Security:** `--privileged` mounts a fresh `cgroup2` view of the host's unified
-  hierarchy read-write (no cgroup namespace), so the container can manipulate host
-  cgroups. Default is off.
-- The inner's cgroups are siblings in the shared host cgroup tree (no cgroup
-  namespace isolation yet).
-- `--privileged` targets image-based containers. With a host-rootfs container on a
-  cgroup-v2 host the cgroup2 mount is already inherited (the flag is a no-op there).
+## Private registries
+
+```sh
+sudo ./likedocker login harbor.example.com            # prompts user/password
+sudo ./likedocker login harbor.example.com -u robot -p TOKEN
+sudo ./likedocker pull harbor.example.com/team/app:v1
+```
+
+Credentials are stored at `~/.likedocker/config.json` (base64, `0600`).
+Resolution order: `--username/--password` flags > env
+(`LIKEDOCKER_REGISTRY_USER` / `LIKEDOCKER_REGISTRY_PASS`) > config file >
+anonymous. The login registry key must match the ref's registry host (Docker Hub
+is `index.docker.io`). Run `login` and `pull` under the same user (e.g. both with
+`sudo`) so they share the same `$HOME`/config.
+
+## Nested likedocker (`run --privileged`)
+
+likedocker containers run as root with full capabilities, so a likedocker
+container can host another. The only missing piece for an image-based container
+is a writable cgroup2: `run --privileged` mounts `cgroup2` at `/sys/fs/cgroup`
+inside the container, letting an inner likedocker create cgroups (so the inner
+`--memory`/`--cpu` work).
+
+It also runs inside a standard container engine. Build an image and run a
+pipeline inside Docker:
+
+```dockerfile
+# Dockerfile
+FROM alpine:latest
+RUN apk add --no-cache iptables util-linux   # likedocker shells out to iptables/nsenter
+COPY likedocker /usr/local/bin/likedocker
+ENTRYPOINT ["/usr/local/bin/likedocker"]
+```
+
+```sh
+CGO_ENABLED=0 go build -o likedocker .
+docker build -t likedocker:latest .
+docker run --rm --privileged \
+  -v /var/lib/likedocker:/var/lib/likedocker \
+  -v "$PWD":/work -w /work \
+  likedocker:latest pipeline run examples/go-ci/pipeline.yaml
+```
+
+Validated against likedocker-in-likedocker, containerd/nerdctl, and Docker.
+
+## Project layout
+
+```
+cmd/                 cobra commands (run, pull, pipeline, …)
+internal/runtime/    re-exec bootstrap, namespaces, pivot_root, /dev, cgroup mount
+internal/image/      content-addressed store, tar import, overlayfs
+internal/registry/   OCI pull (go-containerregistry)
+internal/auth/       registry credentials
+internal/cgroups/    cgroup v2 manager
+internal/network/    bridge / veth / NAT
+internal/volume/     named & bind volumes
+internal/state/      container persistence + reconcile
+internal/pipeline/   YAML parser + executor + run records
+examples/            go / python / node / java CI examples
+docs/superpowers/    per-milestone specs and plans
+```
+
+## Milestones
+
+| | Feature |
+|---|---|
+| M1 | Skeleton, cobra CLI, re-exec bootstrap, PID/UTS/MNT namespaces |
+| M2 | rootfs: tar import + overlayfs + pivot_root |
+| M3 | cgroup v2 `--memory` / `--cpu` |
+| M4 | State persistence + `ps`/`inspect`/`logs`/`stop`/`rm`/`exec`, detached `-d` |
+| M5 | Networking: bridge + veth + NAT + port mapping |
+| M6 | Volumes: named + host bind (`-v`) |
+| M7 | Pipeline: YAML parser + executor |
+| M8 | Registry pull: OCI, multi-layer overlay, content-addressed store |
+| M9 | Apply OCI image config (Env/Entrypoint/Cmd/WorkingDir), `/dev`, DNS, pipeline shell |
+| M10 | Pipeline context copy-in, pure-entrypoint `run`, `image prune` (layer GC) |
+| M11 | Pipeline per-stage logs (`pipeline ls`/`inspect`/`logs`) |
+| M12 | `run --privileged`: in-container cgroup2 for nested likedocker |
+
+## Limitations
+
+likedocker is a learning project, **not a production runtime**:
+
+- No user namespaces, seccomp, or capability dropping — containers run as real
+  root with full capabilities.
+- No cgroup-namespace isolation for nested cgroups yet.
+- `pull` has no `--skip-tls-verify`; tar extraction uses a lexical (not
+  `openat2`) traversal guard.
+- PID-based lifecycle (no daemon); assumes cgroup v2 and a Linux host.
+
+## License
+
+No license file yet — treat as "all rights reserved" until one is added, or open
+an issue/PR to add one (e.g. MIT) if you'd like to reuse it.
