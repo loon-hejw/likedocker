@@ -1,0 +1,22 @@
+# likedocker CI example (Java): compile with javac, run a dependency-free test,
+# then build an image with kaniko.
+image: eclipse-temurin:21-jdk-alpine
+workdir: /workspace
+shell: /bin/sh
+context: .
+
+stages:
+  - name: build
+    steps:
+      - cd app && javac Main.java TestMain.java && ls -l *.class
+
+  - name: test
+    steps:
+      - cd app && java TestMain
+
+  - name: image
+    image: gcr.io/kaniko-project/executor:debug
+    shell: /busybox/sh
+    steps:
+      - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --destination=javaci-app:test --no-push --tarPath=/workspace/image.tar
+      - ls -l /workspace/image.tar

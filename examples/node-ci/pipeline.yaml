@@ -1,0 +1,18 @@
+# likedocker CI example (Node.js): test with the built-in node:test runner
+# (no npm deps), then build an image with kaniko.
+image: node:20-alpine
+workdir: /workspace
+shell: /bin/sh
+context: .
+
+stages:
+  - name: test
+    steps:
+      - cd app && node --test
+
+  - name: image
+    image: gcr.io/kaniko-project/executor:debug
+    shell: /busybox/sh
+    steps:
+      - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --destination=nodeci-app:test --no-push --tarPath=/workspace/image.tar
+      - ls -l /workspace/image.tar

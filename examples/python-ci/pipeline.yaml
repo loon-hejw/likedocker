@@ -1,0 +1,18 @@
+# likedocker CI example (Python): test a Python app, then build an image with
+# kaniko. Dependency-free (stdlib unittest), so no pip/network needed.
+image: python:3-alpine
+workdir: /workspace
+shell: /bin/sh
+context: .
+
+stages:
+  - name: test
+    steps:
+      - cd app && python -m unittest -v
+
+  - name: image
+    image: gcr.io/kaniko-project/executor:debug
+    shell: /busybox/sh
+    steps:
+      - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --destination=pyci-app:test --no-push --tarPath=/workspace/image.tar
+      - ls -l /workspace/image.tar
