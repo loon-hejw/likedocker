@@ -1,0 +1,6 @@
+arm64 firecracker.tgz 2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2 https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-aarch64.tgz
+arm64 kernel 26e902eac6afa7ccb53ae42d1f27417751578618a5ccf6ee0ade3bb660ad0398 https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261125-454a9e84e707-0/aarch64/vmlinux-6.18.62
+arm64 juicefs.tgz 19f72a30d3642a2f7971c8c4a31d2647de62f19520716e85c3a777de5f4c9036 https://github.com/juicedata/juicefs/releases/download/v1.4.2/juicefs-1.4.2-linux-arm64.tar.gz
+amd64 firecracker.tgz 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz
+amd64 kernel a05918a04e7e6a62b09d7ba6a5cc5c192c6b6cf3bbc8a7278906dc93bf066ddc https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62
+amd64 juicefs.tgz 79648a0a67145bf42ca4e8336578c13a5bbc9a0bd34df340b3b93dac1e975247 https://github.com/juicedata/juicefs/releases/download/v1.4.2/juicefs-1.4.2-linux-amd64.tar.gz

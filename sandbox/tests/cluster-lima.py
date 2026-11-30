@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Run a disposable control service and two real Workers on the existing KVM lab."""
+import argparse
+import concurrent.futures
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tarfile
+import tempfile
+import urllib.error
+import urllib.parse
+
+
+from cluster_capacity import API, measurements, sample, until
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def issue(directory, name, extra=""):
+    path = directory / name
+    opts = directory / (name + ".ext")
+    opts.write_text(f"subjectAltName=DNS:{name}{extra}\nextendedKeyUsage=serverAuth,clientAuth\n")
+    run("openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-keyout", str(path) + ".key", "-out", str(path) + ".csr", "-subj", "/CN=" + name,
+        stderr=subprocess.DEVNULL)
+    run("openssl", "x509", "-req", "-in", str(path) + ".csr", "-CA", directory / "ca.pem",
+        "-CAkey", directory / "ca.key", "-CAcreateserial", "-days", "1", "-extfile", opts,
+        "-out", str(path) + ".pem", stderr=subprocess.DEVNULL)
+
+
+def stop_process(process):
+    if process and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+class Node:
+    def __init__(self, lima, name, directory, worker_bin, control_port, tag, guest_bin, profile):
+        self.lima, self.name = lima, name
+        self.host_port, self.local_port, self.uplink = port(), port(), port()
+        self.unit = "lksb-pilot-" + tag
+        self.remote = "/var/tmp/" + self.unit
+        self.tunnel = None
+        self.control_port = control_port
+        self.project_dir = None
+        self.ssh_config = Path(os.environ.get("LIMA_HOME", Path.home() / ".lima")) / lima / "ssh.config"
+        issue(directory, name)
+        cfg = {"id": name, "listen": f"127.0.0.1:{self.local_port}", "server": f"https://127.0.0.1:{self.uplink}",
+               "cpus": 1, "memory_mib": 768, "start_slots": 1,
+               "tls": {k: f"{self.remote}/{v}" for k, v in
+                       {"cert": name + ".pem", "key": name + ".key", "ca": "ca.pem"}.items()}}
+        config = directory / (name + ".json")
+        config.write_text(json.dumps(cfg))
+        self.shell("sudo", "mkdir", "-m", "0700", self.remote)
+        try:
+            bundle = directory / (name + ".tar")
+            with tarfile.open(bundle, "w") as archive:
+                for src, dst in [(worker_bin, "worker"), (config, "config.json"),
+                                 (directory / "ca.pem", "ca.pem"), (directory / (name + ".key"), name + ".key"),
+                                 (directory / (name + ".pem"), name + ".pem")]:
+                    archive.add(src, arcname=dst)
+                if guest_bin:
+                    archive.add(guest_bin, arcname="guest")
+            with bundle.open("rb") as f:
+                self.shell("sudo", "tar", "-xf", "-", "-C", self.remote, stdin=f)
+            properties = ["--property=KillMode=process"]
+            if guest_bin:
+                self.prepare_template(tag, profile)
+                properties.append("--property=BindReadOnlyPaths="+self.remote+"/host.json:/etc/likedocker-sandbox/config.json")
+            self.connect()
+            self.shell("sudo", "systemd-run", "--quiet", "--collect", "--unit", self.unit,
+                       *properties, self.remote + "/worker", "worker", "--config", self.remote + "/config.json")
+        except BaseException:
+            self.close()
+            raise
+
+    def shell(self, *args, **kwargs):
+        return run("limactl", "shell", "--workdir=/", self.lima, "--", *args, **kwargs)
+
+    def prepare_template(self, tag, profile):
+        # The lab may have an older guest. Bind a private template and host
+        # config into this unit only; its supervisor inherits the same mount.
+        script = """
+import json,os,subprocess,sys
+from pathlib import Path
+root,tag,profile,node=sys.argv[1:]
+cfg=json.load(open('/etc/likedocker-sandbox/config.json'))
+disk=root+'/test.ext4'
+subprocess.run(['cp','--sparse=always','--reflink=auto',cfg['template'],disk],check=True)
+for op in ['rm /usr/local/bin/likedocker-guest','write '+root+'/guest /usr/local/bin/likedocker-guest',
+           'set_inode_field /usr/local/bin/likedocker-guest mode 0100755']:
+    subprocess.run(['debugfs','-w','-R',op,disk],check=True,stdout=subprocess.DEVNULL)
+cfg.update(template=disk,template_version='cluster-pilot-'+tag)
+shared=Path(cfg['profiles'][profile]['mount'])/('.cluster-pilot-projects-'+tag)
+if node=='node-a':
+    shared.mkdir(mode=0o700)
+cfg['profiles'][profile]['workspace_storage']={'directory':str(shared)}
+Path(root+'/host.json').write_text(json.dumps(cfg))
+print(shared)
+"""
+        path = self.shell("sudo","python3","-c",script,self.remote,tag,profile,self.name,
+                          capture_output=True,text=True).stdout.strip()
+        if self.name == "node-a":
+            self.project_dir = path
+
+    def connect(self):
+        self.tunnel = subprocess.Popen(["ssh", "-F", str(self.ssh_config), "-S", "none", "-N",
+            "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=5",
+            "-L", f"127.0.0.1:{self.host_port}:127.0.0.1:{self.local_port}",
+            "-R", f"127.0.0.1:{self.uplink}:127.0.0.1:{self.control_port}", "lima-" + self.lima])
+
+    def disconnect(self):
+        stop_process(self.tunnel)
+        self.tunnel = None
+
+    def close(self):
+        self.disconnect()
+        subprocess.run(["limactl", "shell", "--workdir=/", self.lima, "--", "sudo", "systemctl", "stop", self.unit],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.shell("sudo", "rm", "-r", "--", self.remote)
+        if self.project_dir:
+            self.shell("sudo","rm","-r","--",self.project_dir)
+
+
+def exercise(apis, nodes, tracked, profile, workspace):
+    alice, teammate, bob = apis
+    base = "/v1/sandboxes"
+    spec = {"storage": profile, "cpus": 1, "memory_mib": 768, "disk_gib": 3}
+    if workspace:
+        spec["workspace_id"] = workspace
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        ids = list(pool.map(lambda _: alice.request("POST", base, spec, "same", 202)["id"], range(4)))
+    assert len(set(ids)) == 1
+    sid = ids[0]
+    tracked.append((alice, sid))
+    session = alice.task(sid, "running")
+    first = session["node_id"]
+    for outsider in (teammate, bob):
+        outsider.request("GET", f"{base}/{sid}", expected=404)
+        assert outsider.request("GET", base) == []
+        outsider.request("POST", f"{base}/{sid}/call", {"op": "read", "path": "file"}, expected=404)
+    alice.request("POST", base, spec, "over-quota", 429)
+    alice.mcp(sid, "initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "pilot", "version": "1"}, "capabilities": {}})
+    assert "write_file" in [t["name"] for t in alice.mcp(sid, "tools/list", {})["tools"]]
+    alice.mcp(sid, "tools/call", {"name": "write_file", "arguments": {"path":"state.txt", "text":sid}})
+    if workspace:
+        saved=alice.mcp(sid,"tools/call",{"name":"workspace_save","arguments":{}})
+        assert saved["structuredContent"]["status"]=="saved",saved
+    first_result = alice.mcp(sid, "tools/call", {"name":"exec","arguments":{"args":["cat","state.txt"]}})
+    assert first_result["structuredContent"]["stdout"] == sid
+    metrics = [alice.task(sid, "running")]
+    # Another tenant writes and fsyncs 4 MiB through its own guest root disk.
+    probe = ("import os,time; assert not os.path.exists('state.txt'); p=os.urandom(4*1024*1024); f=open('probe.bin','wb'); t=time.monotonic(); "
+             "f.write(p); f.flush(); os.fsync(f.fileno()); f.close(); print(round(4/(time.monotonic()-t),2))")
+    job = bob.request("POST",base,dict(spec,kind="job",args=["python3","-c",probe]),"job",202)["id"]
+    tracked.append((bob,job))
+    result = bob.task(job,"completed")
+    assert result["result"]["exit_code"] == 0 and not result["provisioned"] and "error" not in result["result"], result
+    print("Guest write+fsync MiB/s", float(result["result"]["stdout"]), flush=True)
+    metrics.append(result)
+    # Confirm the backing disk of the completed job disappeared from shared storage.
+    nodes[first].shell("sudo","python3","-c",
+        "import json,os,sys; p=json.load(open('/etc/likedocker-sandbox/config.json'))['profiles'][sys.argv[1]]; "
+        "assert not os.path.exists(os.path.join(p['mount'],sys.argv[2]))",profile,job)
+    nodes[first].disconnect()
+    try:
+        alice.task(sid,"unknown")
+        alice.request("POST",f"{base}/{sid}/call",{"op":"exec","args":["true"]},expected=503)
+        other = next(n for key,n in nodes.items() if key != first)
+        attempt = subprocess.run(["limactl","shell","--workdir=/",other.lima,"--","sudo",other.remote+"/worker","start",sid],
+                                 capture_output=True,text=True)
+        assert attempt.returncode != 0 and ("writer lock" in attempt.stderr or "task is running" in attempt.stderr), attempt.stderr
+    finally:
+        nodes[first].connect()
+    assert alice.task(sid,"running")["node_id"]==first
+    alice.request("POST",f"{base}/{sid}/stop",expected=202)
+    alice.task(sid,"stopped")
+    alice.request("POST",f"{base}/{sid}/start",expected=202)
+    resumed=alice.task(sid,"running")
+    assert resumed["node_id"]!=first, resumed
+    text=alice.mcp(sid,"tools/call",{"name":"read_file","arguments":{"path":"state.txt"}})
+    assert text["structuredContent"]["text"]==sid,text
+    print("Verified MCP, tenant isolation, quota, distinct writer and cold resume",first,"->",resumed["node_id"], flush=True)
+    print("Worker MemAvailable MiB", {n["id"]:n["host_available_memory_mib"] for n in alice.request("GET","/v1/nodes")}, flush=True)
+    measurements(metrics)
+
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server-bin", required=True, type=Path)
+    parser.add_argument("--worker-bin", required=True, type=Path)
+    parser.add_argument("--guest-bin", type=Path, help="verify project MCP with a private copy of the node template")
+    parser.add_argument("--profile", default="nfs", choices=("nfs", "s3"))
+    parser.add_argument("--levels", default="1,2", help="comma-separated burst sizes after the recovery test")
+    parser.add_argument("nodes", nargs=2)
+    args = parser.parse_args()
+    if args.nodes[0] == args.nodes[1]:
+        parser.error("two different test nodes are required")
+    run("local-pg", "guard", "likedocker-sandbox")
+    # Evaluate only the configuration emitted by the local-pg project manager.
+    names = ["LOCAL_PG_"+x for x in ("HOST", "PORT", "DATABASE", "USER", "PASSWORD", "DSN")]
+    output = subprocess.check_output(["sh", "-ec",
+        'eval "$(local-pg env likedocker-sandbox --target host --format shell)"; printf "%s\\0" '
+        + " ".join('"$'+key+'"' for key in names)])
+    pg = dict(zip(names, output.decode().split("\0")))
+    tag = secrets.token_hex(6)
+    schema = "lksb_probe_" + tag
+    db_env = {**os.environ, **{"PG"+dest: pg["LOCAL_PG_"+src] for dest,src in {
+        "HOST":"HOST","PORT":"PORT","DATABASE":"DATABASE","USER":"USER","PASSWORD":"PASSWORD"}.items()}}
+    def sql(query):
+        return run("psql","-Xq","-v","ON_ERROR_STOP=1","-c",query,env=db_env)
+    url = urllib.parse.urlsplit(pg["LOCAL_PG_DSN"])
+    query = dict(urllib.parse.parse_qsl(url.query), search_path=schema)
+    dsn = urllib.parse.urlunsplit(url._replace(query=urllib.parse.urlencode(query)))
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="lksb-pilot-") as tmp, contextlib.ExitStack() as stack:
+        directory = Path(tmp)
+        run("openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-days","1",
+            "-keyout",directory/"ca.key","-out",directory/"ca.pem","-subj","/CN=pilot-ca",stderr=subprocess.DEVNULL)
+        issue(directory,"likedocker-server",",IP:127.0.0.1")
+        control = port()
+        nodes = {}
+        for i,lima in enumerate(args.nodes):
+            name = ("node-a","node-b")[i]
+            node = Node(lima,name,directory,args.worker_bin,control,tag,args.guest_bin,args.profile)
+            stack.callback(node.close)
+            nodes[name] = node
+        tokens = [secrets.token_urlsafe(32) for _ in range(3)]
+        cfg = {"listen":f"127.0.0.1:{control}", "workers":{k:f"https://127.0.0.1:{v.host_port}" for k,v in nodes.items()},
+               "limits":{"per_user":1,"per_tenant":2,"queue":8,"idle_seconds":-1},
+               "credentials":{}, "tls":{k:str(directory/v) for k,v in
+                   {"cert":"likedocker-server.pem","key":"likedocker-server.key","ca":"ca.pem"}.items()}}
+        for token,(tenant,owner) in zip(tokens,[("red","alice"),("red","other"),("blue","bob")]):
+            cfg["credentials"][hashlib.sha256(token.encode()).hexdigest()] = {
+                "tenant":tenant,"owner":owner,"permissions":["read","execute","manage","nodes"]}
+        config = directory/"server.json"
+        config.write_text(json.dumps(cfg))
+        sql("CREATE SCHEMA "+schema)
+        stack.callback(sql,"DROP SCHEMA "+schema+" CASCADE")
+        log = stack.enter_context((directory/"server.log").open("w+"))
+        process = subprocess.Popen([args.server_bin,"server","--config",config],
+                                   env={**os.environ,"LIKEDOCKER_DATABASE_URL":dsn},stdout=log,stderr=log)
+        stack.callback(stop_process, process)
+        apis = [API("https://"+cfg["listen"],directory/"ca.pem",tok) for tok in tokens]
+        def ready():
+            if process.poll() is not None:
+                raise RuntimeError("control service exited")
+            try:
+                return len(apis[0].request("GET","/v1/nodes")) == len(nodes)
+            except urllib.error.URLError:
+                return False
+        tracked = []
+        try:
+            until(ready, 45)
+            print("Both KVM workers registered", flush=True)
+            exercise(apis,nodes,tracked,args.profile,tag if args.guest_bin else None)
+        except BaseException:
+            log.seek(0)
+            print(log.read()[-4000:],flush=True)
+            for node in nodes.values():
+                node.shell("sudo","journalctl","-u",node.unit,"-n","8","--no-pager")
+            raise
+        finally:
+            for api,task in tracked:
+                api.request("DELETE","/v1/sandboxes/"+task,expected=202)
+                api.task(task,"deleted")
+        for n in map(int, args.levels.split(",")):
+            sample([apis[0], apis[2]], n, {"storage":args.profile, "cpus":1, "memory_mib":768, "disk_gib":3}, 120)
+
+
+if __name__ == "__main__":
+    main()

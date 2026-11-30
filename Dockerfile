@@ -4,7 +4,7 @@
 # NAT. util-linux provides nsenter (used by `likedocker exec`).
 #
 # Build:
-#   CGO_ENABLED=0 go build -o likedocker .
+#   CGO_ENABLED=0 GOOS=linux go build -o likedocker .
 #   docker build -t likedocker:latest .
 #
 # Run a nested likedocker (needs --privileged so cgroup2 is mounted):

@@ -1,0 +1,19 @@
+(version 1)
+(deny default)
+(import "system.sb")
+; System library and loader rules come from macOS. Task-specific grants follow.
+(deny network*)
+(deny mach-lookup)
+(deny file-write-create (prefix "/cores/"))
+(deny sysctl-read (sysctl-name "kern.procargs" "kern.procargs2"))
+(allow process-fork dynamic-code-generation)
+(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid))
+(allow signal (target self) (target children))
+(allow process-info* (target self))
+(allow file-read* (literal "/private/etc/ssl/cert.pem") (literal "/private/var/select/sh"))
+; POSIX shebangs and language runtime callbacks inherit this same profile.
+(allow file-read* process-exec* file-map-executable
+    (literal "/usr/bin/env") (literal "/bin/sh") (literal (param "POSIXSH")))
+(allow file-read* file-map-executable process-exec* (subpath (param "RUNTIME")))
+(allow file-read* file-write* file-map-executable process-exec*
+    (subpath (param "WORKSPACE")) (subpath (param "TASKHOME")) (subpath (param "TASKTMP")))

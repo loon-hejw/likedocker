@@ -1,0 +1,132 @@
+package host
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestConfiguredRemoteMount(t *testing.T) {
+	const nfs = "276 1 0:5 / /mnt/remote rw,relatime - nfs4 host:/export rw,vers=4.1,local_lock=none"
+	for _, tc := range []struct {
+		info, id, mount, kind string
+		ok                    bool
+	}{
+		{nfs, "276", "/mnt/remote", "nfs", true},
+		{nfs, "1", "/mnt/remote", "nfs", false},
+		{nfs, "276", "/mnt/remote/subdir", "nfs", false},
+		{nfs, "276", "/mnt/remote", "s3", false},
+		{"276 1 0:5 / /mnt/remote rw - nfs4 server:/ rw,local_lock=all", "276", "/mnt/remote", "nfs", false},
+		{"276 1 0:5 / /mnt/remote rw - ext4 /dev/sda rw", "276", "/mnt/remote", "nfs", false},
+		{"277 1 0:5 / /mnt/jfs rw - fuse.juicefs JuiceFS:vol rw", "277", "/mnt/jfs", "s3", true},
+	} {
+		if got := ConfiguredMount(tc.info, tc.id, tc.mount, tc.kind) == nil; got != tc.ok {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+func TestWriterLockAndDurableOwnership(t *testing.T) {
+	const id = "123456789abcdef012345678"
+	s := Store{path: t.TempDir()}
+	d := s.task(id)
+	if e := os.Mkdir(d, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(d, "writer.lock"), nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	task := Task{ID: id, State: "stopped"}
+	if e := save(d, task); e != nil {
+		t.Fatal(e)
+	}
+	_, lock, e := s.claim(id)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer lock.Close()
+	if _, second, e := s.claim(id); e == nil {
+		second.Close()
+		t.Fatal("second writer acquired lock")
+	}
+	task.State = "running"
+	task.Host = "node-a"
+	if e = save(d, task); e != nil {
+		t.Fatal(e)
+	}
+	lock.Close()
+	if _, next, e := s.claim(id); e == nil {
+		next.Close()
+		t.Fatal("an unclean owner's disk was acquired")
+	}
+}
+func TestMissingMountFailsClosed(t *testing.T) {
+	for _, kind := range []string{"nfs", "s3"} {
+		dir := t.TempDir()
+		cfg := Config{Profiles: map[string]Profile{kind: {Kind: kind, Mount: dir}}}
+		if _, e := cfg.Create(kind, 1, 512, 3); e == nil {
+			t.Fatalf("%s accepted a local directory as remote storage", kind)
+		}
+		entries, e := os.ReadDir(dir)
+		if e != nil || len(entries) != 0 {
+			t.Fatalf("unexpected local files: %v %v", entries, e)
+		}
+	}
+}
+
+func TestFlushFailureKeepsRemoteOwner(t *testing.T) {
+	testFlushFailure(t, t.TempDir())
+}
+
+func TestMountedStorageFlushFailure(t *testing.T) {
+	profile := os.Getenv("LIKEDOCKER_TEST_STORAGE")
+	if profile == "" {
+		t.Skip("set LIKEDOCKER_TEST_STORAGE to a mounted test profile")
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount, err := cfg.Open(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mount.Close()
+	dir, err := os.MkdirTemp(mount.path, ".flush-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	testFlushFailure(t, dir)
+}
+
+func testFlushFailure(t *testing.T, parent string) {
+	t.Helper()
+	const id = "123456789abcdef012345678"
+	store := Store{path: parent}
+	dir := store.task(id)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := os.Create(filepath.Join(dir, "root.ext4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = disk.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "writer.lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	task := Task{ID: id, Host: "node-a", State: "running"}
+	if err = store.finish(task, disk, nil); err == nil {
+		t.Fatal("failed sync was reported as a clean stop")
+	}
+	record, err := store.load(id)
+	if err != nil || record.State != "faulted" || record.Host != "node-a" || record.Failure == "" {
+		t.Fatalf("lost failed ownership: %+v, %v", record, err)
+	}
+	if _, lock, err := store.claim(id); err == nil {
+		lock.Close()
+		t.Fatal("a failed disk allowed another writer")
+	}
+}

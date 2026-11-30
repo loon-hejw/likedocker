@@ -12,6 +12,10 @@ dependency on Docker or containerd at runtime.
 > (Alpine, golang, kaniko, …), builds container images in a pipeline, and even
 > runs **inside** Docker.
 
+For LLM tools, the Linux ARM64 and AMD64 offline bundles ship both KVM-free process isolation and Firecracker microVMs with remote system disks. Apple Silicon also has a native offline bundle. Native tasks include per-task Python environments, Node.js, and optional filesystem or S3 workspace snapshots. A user's sessions can publish and sync project files with file-level conflict detection while keeping their installed dependencies private. [Sandbox setup and MCP integration](sandbox/README.md)
+
+For multi-user deployments, the same sandbox binary runs the control service and Linux/KVM workers. Sessions and short jobs share a tenant-scoped HTTPS and MCP entry point. [Multi-node deployment](sandbox/README.md#cluster)
+
 ## Highlights
 
 - **Isolation** — PID / UTS / mount / network namespaces via a `/proc/self/exe`
@@ -44,9 +48,8 @@ networking uses `vishvananda/netlink` plus `iptables` for NAT.
 
 ## Requirements
 
-- Linux with **cgroup v2** (`/sys/fs/cgroup/cgroup.controllers` present)
-- **root** (namespaces, mounts, cgroups, iptables)
-- **Go 1.22+** to build
+- **Go 1.22+** for native builds and portable tests on macOS or Linux
+- **Linux with cgroup v2** and **root** for container operations (namespaces, mounts, cgroups, iptables)
 
 State lives under `/var/lib/likedocker` (images, layers, containers, volumes,
 pipeline runs).
@@ -54,12 +57,20 @@ pipeline runs).
 ## Build
 
 ```sh
-go build -o likedocker .
-# static binary (for packaging likedocker into a container image):
-CGO_ENABLED=0 go build -o likedocker .
+mkdir -p bin/native
+go build -o bin/native/likedocker .
+./bin/native/likedocker --help
+go test ./...
 ```
 
-Most operations require root, e.g. `sudo ./likedocker run ...`.
+To cross-compile a static binary for an ARM64 Linux host, use the command below. Choose `GOARCH=amd64` for an x86-64 host.
+
+```sh
+mkdir -p bin/linux-arm64
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/linux-arm64/likedocker .
+```
+
+The examples below use `./likedocker` on the Linux host that owns the container state. On that host, build it with `go build -o likedocker .` or copy in the matching Linux binary. From macOS, use SSH to reach the host or open a local Lima Linux VM. Mac builds, portable tests, CLI help and shell completion run locally.
 
 ## Quick start
 
@@ -169,7 +180,7 @@ ENTRYPOINT ["/usr/local/bin/likedocker"]
 ```
 
 ```sh
-CGO_ENABLED=0 go build -o likedocker .
+CGO_ENABLED=0 GOOS=linux go build -o likedocker .
 docker build -t likedocker:latest .
 docker run --rm --privileged \
   -v /var/lib/likedocker:/var/lib/likedocker \

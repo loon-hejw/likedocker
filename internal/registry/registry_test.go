@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -36,14 +35,21 @@ func tarLayer(t *testing.T, files map[string]string) v1.Layer {
 	return l
 }
 
-func TestPullExtractsLayers(t *testing.T) {
-	srv := httptest.NewServer(registry.New())
-	defer srv.Close()
-	u, err := url.Parse(srv.URL)
-	if err != nil {
+func newTestRegistry(t *testing.T) string {
+	t.Helper()
+	// Exercise anonymous pulls independently of the developer's credential helper.
+	configDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte("{}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	host := u.Host
+	t.Setenv("DOCKER_CONFIG", configDir)
+	srv := httptest.NewServer(registry.New())
+	t.Cleanup(srv.Close)
+	return srv.Listener.Addr().String()
+}
+
+func TestPullExtractsLayers(t *testing.T) {
+	host := newTestRegistry(t)
 
 	img, err := mutate.AppendLayers(empty.Image,
 		tarLayer(t, map[string]string{"a.txt": "base\n"}),
@@ -92,13 +98,7 @@ func TestPullExtractsLayers(t *testing.T) {
 }
 
 func TestPullCapturesConfig(t *testing.T) {
-	srv := httptest.NewServer(registry.New())
-	defer srv.Close()
-	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := u.Host
+	host := newTestRegistry(t)
 
 	base, err := mutate.AppendLayers(empty.Image, tarLayer(t, map[string]string{"a.txt": "x\n"}))
 	if err != nil {
@@ -154,13 +154,7 @@ func TestPullCapturesConfig(t *testing.T) {
 // Pull extracts it into a temp store, then ReadImageManifest must return 2
 // layers and each LayerPath(diffID) dir must exist holding that layer's file.
 func TestPullThenManifestReadable(t *testing.T) {
-	srv := httptest.NewServer(registry.New())
-	defer srv.Close()
-	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := u.Host
+	host := newTestRegistry(t)
 
 	// Each layer carries a distinct file so we can assert per-layer placement.
 	img, err := mutate.AppendLayers(empty.Image,

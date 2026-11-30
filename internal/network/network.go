@@ -1,3 +1,5 @@
+//go:build linux
+
 package network
 
 import (
@@ -17,12 +19,6 @@ type Request struct {
 	PID         int
 	Mode        string        // ModeBridge (default) or ModeNone
 	Ports       []PortMapping // host->container port forwards (bridge mode only)
-}
-
-// PortMapping is a host:container TCP port forward.
-type PortMapping struct {
-	Host      int
-	Container int
 }
 
 // Result reports what was set up, for persisting to container state and for

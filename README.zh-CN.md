@@ -10,6 +10,10 @@ cgroup v2 资源限制、桥接网络、卷、OCI 镜像拉取、一个小型 CI
 > 定位是教学,但能干真活:它能拉取并运行真实的 OCI 镜像(Alpine、golang、
 > kaniko 等),用流水线构建容器镜像,甚至能跑在 **Docker 里面**。
 
+大模型工具使用独立的 `likedocker-sandbox` 命令。Linux ARM64 和 AMD64 离线包同时提供免 KVM 的原生进程沙箱和使用远程系统盘的 Firecracker 微虚拟机。Apple Silicon Mac 也提供原生离线包。原生任务自带 Python 虚拟环境和 Node.js，支持文件系统或 S3 工作区快照。同一用户的多个会话还可以按项目保存和同步文件，发生写入冲突时保留各自的草稿。[沙箱运行、存储与 MCP 接入](sandbox/README.md)
+
+企业部署可使用统一 HTTPS 和 MCP 入口，在多个 Linux/KVM 节点上运行按租户隔离的会话和短作业。[多节点沙箱部署](sandbox/README.md#cluster)
+
 ## 特性一览
 
 - **隔离** —— 通过 `/proc/self/exe` 自举 re-exec 实现 PID / UTS / mount / network
@@ -38,9 +42,8 @@ likedocker 用新的命名空间 clone flags 重新执行自己的二进制(`/pr
 
 ## 环境要求
 
-- Linux,**cgroup v2**(存在 `/sys/fs/cgroup/cgroup.controllers`)
-- **root**(命名空间、挂载、cgroup、iptables)
-- 构建需 **Go 1.22+**
+- 在 macOS 和 Linux 上原生构建、运行通用测试需要 **Go 1.22+**。
+- 运行容器需要支持 **cgroup v2** 的 **Linux** 主机，以及管理命名空间、挂载和 iptables 的 **root** 权限。
 
 状态数据在 `/var/lib/likedocker`(images / layers / containers / volumes /
 pipelines)。
@@ -48,12 +51,20 @@ pipelines)。
 ## 构建
 
 ```sh
-go build -o likedocker .
-# 静态二进制(把 likedocker 打进容器镜像时用):
-CGO_ENABLED=0 go build -o likedocker .
+mkdir -p bin/native
+go build -o bin/native/likedocker .
+./bin/native/likedocker --help
+go test ./...
 ```
 
-大部分操作需要 root,例如 `sudo ./likedocker run ...`。
+从 Mac 为 ARM64 Linux 主机构建静态二进制可执行以下命令。目标为 x86-64 时使用 `GOARCH=amd64` 和对应的输出目录。
+
+```sh
+mkdir -p bin/linux-arm64
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/linux-arm64/likedocker .
+```
+
+以下示例在保存容器状态的 Linux 主机上执行 `./likedocker`。可在该主机运行 `go build -o likedocker .`，也可以把对应架构的 Linux 产物复制过去。Mac 可以通过 SSH 连接该主机，也可以使用本地 Lima Linux 虚拟机。原生编译、通用测试、命令帮助和 Shell 补全都可直接在 Mac 上运行。
 
 ## 快速开始
 
@@ -158,7 +169,7 @@ ENTRYPOINT ["/usr/local/bin/likedocker"]
 ```
 
 ```sh
-CGO_ENABLED=0 go build -o likedocker .
+CGO_ENABLED=0 GOOS=linux go build -o likedocker .
 docker build -t likedocker:latest .
 docker run --rm --privileged \
   -v /var/lib/likedocker:/var/lib/likedocker \

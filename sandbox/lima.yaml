@@ -1,0 +1,22 @@
+# Trusted Linux compute node for Firecracker on Apple Silicon (M3 or newer).
+vmType: vz
+nestedVirtualization: true
+cpus: 3
+memory: 4GiB
+disk: 20GiB
+images:
+  - location: https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img
+    arch: aarch64
+plain: true
+mounts: []
+propagateProxyEnv: false
+ssh:
+  forwardAgent: false
+  loadDotSSHPubKeys: false
+provision:
+  - mode: system
+    script: |
+      #!/bin/sh
+      set -eu
+      modprobe kvm 2>/dev/null || true
+      test -c /dev/kvm
