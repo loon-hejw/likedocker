@@ -37,8 +37,11 @@ func StreamTool(ctx context.Context, w http.ResponseWriter, run func(context.Con
 	w.Header().Set("Content-Type", ExecStreamType)
 	out := &output{w: w, cancel: cancel}
 	res, err := run(ctx, channel{out, "stdout"}, channel{out, "stderr"})
+	out.mu.Lock()
+	defer out.mu.Unlock()
 	if err != nil {
 		if !out.sent {
+			out.closed = true
 			return err
 		}
 		res.Error = err.Error()
@@ -48,7 +51,11 @@ func StreamTool(ctx context.Context, w http.ResponseWriter, run func(context.Con
 	if err != nil {
 		return err
 	}
-	return out.send(frame{Channel: "result", Result: b})
+	if err = out.sendLocked(frame{Channel: "result", Result: b}); err != nil {
+		// A partial write may already have committed the HTTP status and bytes.
+		panic(http.ErrAbortHandler)
+	}
+	return nil
 }
 
 func ReadExecStream(r io.Reader, stdout, stderr io.Writer, result any) error {

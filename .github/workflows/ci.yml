@@ -1,10 +1,14 @@
 name: CI
 on: [push, pull_request]
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 
 jobs:
   test:
+    timeout-minutes: 25
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -14,17 +18,19 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - run: go vet ./...
       - run: go test -race ./...
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install --ignore-scripts --no-package-lock && npm run build
+      - run: npm ci --ignore-scripts && npm run build
         working-directory: sdk/typescript
       - run: node --test sdk/tests/client.test.mjs
       - run: python3 -m unittest discover -s sdk/tests -p 'test_*.py'
       - run: cmp LICENSE sdk/typescript/LICENSE && cmp LICENSE sdk/python/LICENSE
 
   linux-build:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -41,6 +47,7 @@ jobs:
           GOARCH: ${{ matrix.arch }}
 
   database:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,9 +57,10 @@ jobs:
       - name: Test PostgreSQL transactions
         shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           instance=$(docker run --rm -d --label io.local-pg.scope=ephemeral-test --tmpfs /var/lib/postgresql/data -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=ci postgres:16)
           trap 'docker stop "$instance" >/dev/null' EXIT
           for i in {1..60}; do docker exec "$instance" pg_isready -U postgres && break; sleep 1; done
+          docker exec "$instance" pg_isready -U postgres
           port=$(docker port "$instance" 5432/tcp)
           LIKEDOCKER_TEST_DATABASE_URL="postgres://postgres:ci@${port}/postgres?sslmode=disable" go test -race -count=1 ./internal/cluster

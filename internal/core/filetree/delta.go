@@ -18,6 +18,9 @@ const MaxManifestBytes = 12 << 20
 var ErrManifestSize = errors.New("stage manifest exceeds metadata limit")
 
 func (m Manifest) Encode() ([]byte, error) {
+	if err := m.Validate(0); err != nil {
+		return nil, err
+	}
 	b, err := json.Marshal(m)
 	if err == nil && len(b) > MaxManifestBytes {
 		return nil, ErrManifestSize
@@ -33,9 +36,27 @@ func ReadManifest(r io.Reader, limit int64) (Manifest, error) {
 	if len(b) > MaxManifestBytes {
 		return nil, ErrManifestSize
 	}
-	var m Manifest
-	if err = json.Unmarshal(b, &m); err != nil || m == nil {
+	d := json.NewDecoder(bytes.NewReader(b))
+	open, err := d.Token()
+	if err != nil || open != json.Delim('[') {
 		return nil, errors.New("invalid stage manifest")
+	}
+	m := Manifest{}
+	for d.More() {
+		if len(m) >= MaxArchiveEntries {
+			return nil, ErrArchiveLimit
+		}
+		var e ManifestEntry
+		if err = d.Decode(&e); err != nil {
+			return nil, err
+		}
+		m = append(m, e)
+	}
+	if _, err = d.Token(); err != nil {
+		return nil, err
+	}
+	if _, err = d.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("invalid trailing manifest data")
 	}
 	return m, m.Validate(limit)
 }

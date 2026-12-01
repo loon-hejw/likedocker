@@ -29,7 +29,7 @@ finally:
 
 ## TypeScript
 
-在 `sdk/typescript` 目录执行 `npm install` 和 `npm pack`，然后在应用目录执行 `npm install /path/to/likedocker-0.1.0.tgz`。私有 CA 可在启动 Node.js 前通过 `NODE_EXTRA_CA_CERTS` 指定。
+在 `sdk/typescript` 目录执行 `npm ci` 和 `npm pack`，然后在应用目录执行 `npm install /path/to/likedocker-0.1.0.tgz`。私有 CA 可在启动 Node.js 前通过 `NODE_EXTRA_CA_CERTS` 指定。
 
 ```ts
 import { Client } from "likedocker";
@@ -52,6 +52,17 @@ try {
 `install` 调用管理端的软件包安装接口，需要在创建 microVM 时启用 `writable_root` 与 `allow_package_install`。普通命令以参数数组传给 `exec`。命令退出码、超时和输出截断状态见响应。控制面报告执行结果未知时，`APIError.outcome_unknown`（Python）或 `APIError.outcomeUnknown`（TypeScript）为真。SDK 对有副作用的工具调用只发送一次请求。
 
 两个 SDK 都提供 `fork` 和 `merge`，Fork 的幂等键用于关联同一批子沙箱。Python 通过 `workspace_save`、`workspace_sync` 和 `exec_stream` 操作工作区与输出流。TypeScript 对应 `workspaceSave`、`workspaceSync` 和 `execStream`。输出回调收到通道名称和字节，最终结果含退出码。提前断开的命令流按执行结果未知处理。默认请求超时为 660 秒，可通过 Python 构造参数 `timeout`（秒）或 TypeScript 构造参数 `timeoutMs`（毫秒）调整。
+
+Python 的 `exec` 和 `exec_stream` 接受 `env=["LANG=C"]`、`working_dir="/workspace"` 和 `timeout_seconds`。TypeScript 的两个执行方法支持 `{ env: ["LANG=C"], workingDir: "/workspace", timeoutSeconds: 30 }`，也兼容原先的数字超时参数。
+
+| 操作 | Python | TypeScript |
+| --- | --- | --- |
+| 读取工作区目录页 | `workspace_tree` | `workspaceTree` |
+| 读取执行记录列表和单条记录 | `execution_logs`、`execution_log` | `executionLogs`、`executionLog` |
+| 列出可见工作节点 | `list_nodes` | `listNodes` |
+| 认领并读取来源 | `claim_with_info` | `claimWithInfo` |
+
+目录页和日志页的 `next` 可作为下一页的 `cursor`。认领结果包含 `task` 和 `source`，支持该响应头的控制器返回 `warm` 或 `cold`。错误响应附带的 `Retry-After` 保存在 Python 的 `APIError.retry_after` 或 TypeScript 的 `APIError.retryAfter` 中。
 
 ## 端到端验证
 

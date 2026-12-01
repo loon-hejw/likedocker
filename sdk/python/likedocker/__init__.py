@@ -1,5 +1,6 @@
 """Client for a likedocker controller's HTTPS v1 API."""
 import base64
+import binascii
 import json
 from http.client import HTTPException
 import re
@@ -10,9 +11,10 @@ from urllib import error, parse, request
 
 
 class APIError(RuntimeError):
-    def __init__(self, status, message, outcome_unknown=False):
+    def __init__(self, status, message, outcome_unknown=False, retry_after=None):
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
         self.outcome_unknown = outcome_unknown
 
 
@@ -31,7 +33,7 @@ class Client:
         self._timeout = timeout
         self._http = request.build_opener(_NoRedirect(), request.HTTPSHandler(context=tls))
 
-    def _request(self, method, path, body=None, key=None, *, timeout=None, on_output=None):
+    def _request(self, method, path, body=None, key=None, *, timeout=None, on_output=None, claim_info=False):
         headers = {"Authorization": "Bearer " + self._token, "Accept": "application/json"}
         if on_output is not None:
             headers["Accept"] = "application/vnd.likedocker.exec-ndjson"
@@ -46,7 +48,10 @@ class Client:
             with self._http.open(req, timeout=self._timeout if timeout is None else timeout) as response:
                 if on_output is not None:
                     return self._frames(response, on_output)
-                return json.load(response)
+                result = json.load(response)
+                if claim_info:
+                    return {"task": result, "source": response.headers.get("X-Likedocker-Claim")}
+                return result
         except error.HTTPError as exc:
             with exc:
                 raw = exc.read(65536)
@@ -58,7 +63,7 @@ class Client:
                 result = {}
             if path.endswith("/merge") and exc.code == 409 and result.get("status") == "conflict":
                 return result
-            raise APIError(exc.code, result.get("error", str(exc)), result.get("outcome_unknown", False)) from exc
+            raise APIError(exc.code, result.get("error", str(exc)), result.get("outcome_unknown", False), exc.headers.get("Retry-After")) from exc
         except (OSError, HTTPException) as exc:
             if on_output is not None:
                 raise APIError(502, "exec outcome unknown after disconnect", True) from exc
@@ -77,10 +82,13 @@ class Client:
         return self._request("POST", "/sandboxes", spec, idempotency_key or uuid.uuid4().hex)
 
     def claim(self, template: str, *, workspace=None, idempotency_key=None):
+        return self.claim_with_info(template, workspace=workspace, idempotency_key=idempotency_key)["task"]
+
+    def claim_with_info(self, template: str, *, workspace=None, idempotency_key=None):
         body = {"template": template}
         if workspace:
             body["workspace_id"] = workspace
-        return self._request("POST", "/sandboxclaims", body, idempotency_key or uuid.uuid4().hex)
+        return self._request("POST", "/sandboxclaims", body, idempotency_key or uuid.uuid4().hex, claim_info=True)
 
     def release(self, sandbox_id: str):
         return self._request("DELETE", "/sandboxclaims/" + self._id(sandbox_id))
@@ -105,11 +113,35 @@ class Client:
                 raise RuntimeError(task.get("error") or f"sandbox entered {task['state']}")
             time.sleep(min(0.25, max(0, deadline - time.monotonic())))
 
-    def exec(self, sandbox_id: str, args, *, timeout_seconds=0):
-        if isinstance(args, (str, bytes)):
-            raise TypeError("pass an argument vector")
-        return self._request("POST", self._task(sandbox_id) + "/call",
-                             {"op": "exec", "args": list(args), "timeout_seconds": timeout_seconds})
+    @staticmethod
+    def _command(args, timeout_seconds, env, working_dir):
+        if isinstance(args, (str, bytes)) or isinstance(env, (str, bytes)):
+            raise TypeError("pass argument and environment vectors")
+        cmd = {"op": "exec", "args": list(args), "timeout_seconds": timeout_seconds}
+        if env is not None:
+            cmd["env"] = list(env)
+        if working_dir is not None:
+            cmd["working_dir"] = working_dir
+        return cmd
+
+    def exec(self, sandbox_id: str, args, *, timeout_seconds=0, env=None, working_dir=None):
+        return self._request("POST", self._task(sandbox_id) + "/call", self._command(args, timeout_seconds, env, working_dir))
+
+    def list_nodes(self):
+        return self._request("GET", "/nodes")
+
+    def _resource(self, sandbox_id, op, **fields):
+        result = self._request("POST", self._task(sandbox_id) + "/call", {"op": op, **fields})
+        return json.loads(base64.b64decode(result["data"], validate=True))
+
+    def workspace_tree(self, sandbox_id, path=".", *, cursor=""):
+        return self._resource(sandbox_id, "workspace_tree", path=path, cursor=cursor)
+
+    def execution_logs(self, sandbox_id, *, cursor=""):
+        return self._resource(sandbox_id, "execution_logs", cursor=cursor)
+
+    def execution_log(self, sandbox_id, execution_id):
+        return self._resource(sandbox_id, "execution_log", path=self._id(execution_id))
 
     def fork(self, sandbox_id: str, count=1, *, idempotency_key=None):
         return self._request("POST", self._task(sandbox_id) + "/fork", {"count": count}, idempotency_key or uuid.uuid4().hex)
@@ -122,6 +154,8 @@ class Client:
         if revision is not None:
             body["revision"] = revision
         if resolve is not None:
+            if isinstance(resolve, (str, bytes)):
+                raise TypeError("pass a sequence of conflict paths")
             body["resolve"] = list(resolve)
         return self._request("POST", self._task(sandbox_id) + "/call", body)["workspace"]
 
@@ -157,13 +191,20 @@ class Client:
                 return result
             if channel not in ("stdout", "stderr"):
                 raise APIError(502, "invalid exec frame", True)
-            on_output(channel, base64.b64decode(frame.get("data", ""), validate=True))
+            try:
+                value = frame["data"]
+                if not isinstance(value, str):
+                    raise TypeError("expected base64 string")
+                data = base64.b64decode(value, validate=True)
+            except (KeyError, ValueError, TypeError, binascii.Error) as exc:
+                raise APIError(502, "invalid exec output frame", True) from exc
+            on_output(channel, data)
 
-    def exec_stream(self, sandbox_id: str, args, on_output, *, timeout_seconds=0):
+    def exec_stream(self, sandbox_id: str, args, on_output, *, timeout_seconds=0, env=None, working_dir=None):
         if isinstance(args, (str, bytes)) or not callable(on_output):
             raise TypeError("pass an argument vector and an output callback")
         return self._request("POST", self._task(sandbox_id) + "/call",
-                             {"op": "exec", "args": list(args), "timeout_seconds": timeout_seconds}, on_output=on_output)
+                             self._command(args, timeout_seconds, env, working_dir), on_output=on_output)
 
     def put(self, sandbox_id: str, path: str, data: bytes):
         self._request("POST", self._task(sandbox_id) + "/call",

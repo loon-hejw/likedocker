@@ -37,3 +37,67 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(APIError) as exc:
             self.client._frames(stream, Mock())
         self.assertTrue(exc.exception.outcome_unknown)
+
+    def test_output_encoding_errors_preserve_unknown_outcome(self):
+        for data in (None, "%", 42):
+            with self.subTest(data=data), self.assertRaises(APIError) as caught:
+                self.client._frames(io.BytesIO(json.dumps({"channel": "stderr", "data": data}).encode()), Mock())
+            self.assertTrue(caught.exception.outcome_unknown)
+
+    def test_claim_metadata_and_request(self):
+        response = io.BytesIO(json.dumps({"id": self.key}).encode())
+        response.headers = {"X-Likedocker-Claim": "warm"}
+        self.client._http.open = Mock(return_value=response)
+        got = self.client.claim_with_info("python", workspace="project", idempotency_key="batch")
+        self.assertEqual(got, {"task": {"id": self.key}, "source": "warm"})
+        req = self.client._http.open.call_args.args[0]
+        self.assertEqual(req.full_url, "https://controller.test/v1/sandboxclaims")
+        self.assertEqual(req.method, "POST")
+        self.assertEqual(req.get_header("Authorization"), "Bearer test")
+        self.assertEqual(req.get_header("Idempotency-key"), "batch")
+        self.assertEqual(json.loads(req.data), {"template": "python", "workspace_id": "project"})
+
+    def test_merge_conflict_and_retry_after(self):
+        from urllib.error import HTTPError
+
+        def failure(code, value):
+            return HTTPError("https://controller.test", code, "", {"Retry-After": "3"}, io.BytesIO(value))
+
+        self.client._http.open = Mock(side_effect=[failure(409, b'{"status":"conflict"}'), failure(503, b"Unavailable")])
+        self.assertEqual(self.client.merge(self.key), {"status": "conflict"})
+        with self.assertRaises(APIError) as caught:
+            self.client.get(self.key)
+        self.assertEqual(caught.exception.status, 503)
+        self.assertEqual(caught.exception.retry_after, "3")
+        self.assertEqual(self.client._http.open.call_count, 2)
+
+    def test_command_options_resources_and_node_list(self):
+        import base64
+
+        sent = []
+        def transport(req, *, timeout):
+            body = json.loads(req.data) if req.data else {}
+            sent.append((req.full_url, body, req.get_header("Accept")))
+            data = {"entries": [], "next": "more"} if body.get("op") != "execution_log" else {"exit_code": 2}
+            if body.get("op") == "exec":
+                if req.get_header("Accept").endswith("ndjson"):
+                    return io.BytesIO(b'{"channel":"result","result":{"exit_code":0}}\n')
+                return io.BytesIO(b'{"exit_code":0}')
+            if req.method == "GET":
+                return io.BytesIO(b'[{"id":"node-a"}]')
+            return io.BytesIO(json.dumps({"data": base64.b64encode(json.dumps(data).encode()).decode()}).encode())
+
+        self.client._http.open = transport
+        opts = {"env": ["A=1"], "working_dir": "/workspace", "timeout_seconds": 2}
+        self.client.exec(self.key, ["tool"], **opts)
+        self.client.exec_stream(self.key, ["tool"], lambda *_: None, **opts)
+        for _, cmd, _ in sent:
+            self.assertEqual(cmd, {"op": "exec", "args": ["tool"], **opts})
+        self.assertEqual(self.client.workspace_tree(self.key, "src", cursor="a")["next"], "more")
+        self.assertEqual(sent[-1][1], {"op": "workspace_tree", "path": "src", "cursor": "a"})
+        self.assertEqual(self.client.execution_logs(self.key)["entries"], [])
+        self.assertEqual(self.client.execution_log(self.key, self.key)["exit_code"], 2)
+        self.assertEqual(self.client.list_nodes(), [{"id": "node-a"}])
+        self.assertTrue(sent[-1][0].endswith("/v1/nodes"))
+        with self.assertRaises(TypeError):
+            self.client.workspace_save(self.key, resolve="file")

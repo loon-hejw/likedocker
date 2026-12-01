@@ -26,6 +26,12 @@ const (
 	stageSyncVersion = "manifest-v1"
 )
 
+func fullStage(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusUnprocessableEntity && resp.Header.Get(StageSyncHeader) == "full"
+}
+
+var errStageFull = errors.New("worker requested full stage transfer")
+
 var errStageCacheChanged = errors.New("worker stage content changed during upload")
 
 func (c StageClient) deltaAction(action string) StageClient {
@@ -50,6 +56,9 @@ func (c StageClient) offerDelta(ctx context.Context, workspace string) (*stageTr
 		return nil, err
 	}
 	res.Body.Close()
+	if fullStage(res) {
+		return nil, nil
+	}
 	switch res.StatusCode {
 	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
 		return nil, nil
@@ -81,7 +90,7 @@ func (c StageClient) offerDelta(ctx context.Context, workspace string) (*stageTr
 	t := &stageTransfer{c, root, m}
 	if err = t.upload(ctx, b); err != nil {
 		root.Close()
-		if errors.Is(err, errStageCacheChanged) {
+		if errors.Is(err, errStageCacheChanged) || errors.Is(err, errStageFull) {
 			return nil, nil // A full PUT can still safely precede the single command POST.
 		}
 		return nil, err
@@ -92,9 +101,17 @@ func (c StageClient) offerDelta(ctx context.Context, workspace string) (*stageTr
 func (t *stageTransfer) upload(ctx context.Context, manifest []byte) error {
 	for attempt := 0; attempt < 2; attempt++ {
 		offer := t.client.deltaAction("offer")
-		resp, err := offer.request(ctx, http.MethodPut, bytes.NewReader(manifest))
+		resp, err := offer.send(ctx, http.MethodPut, bytes.NewReader(manifest))
 		if err != nil {
 			return err
+		}
+		if fullStage(resp) {
+			resp.Body.Close()
+			return errStageFull
+		}
+		if resp.StatusCode/100 != 2 {
+			resp.Body.Close()
+			return fmt.Errorf("stage offer: %s", resp.Status)
 		}
 		missing, err := filetree.DecodeDigests(resp.Body)
 		resp.Body.Close()
@@ -116,6 +133,9 @@ func (t *stageTransfer) upload(ctx context.Context, manifest []byte) error {
 			return errors.Join(err, produce)
 		}
 		resp.Body.Close()
+		if fullStage(resp) {
+			return errStageFull
+		}
 		if resp.StatusCode == http.StatusConflict {
 			continue
 		}
@@ -142,7 +162,7 @@ func (t *stageTransfer) download(ctx context.Context, workspace string) (bool, e
 		return true, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnprocessableEntity && resp.Header.Get(StageSyncHeader) == "full" {
+	if fullStage(resp) {
 		return false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -253,17 +273,19 @@ func ServeStageDelta(w http.ResponseWriter, r *http.Request, store filetree.Blob
 			}
 		}
 	case "apply", "download":
-		err = exchangeStage(w, r, store, limit, workspace, legacy, action)
-		release()
-		release = nil
-		if exclusive, ok := stageScopes.Enter(r.Context(), name, true); ok {
-			defer exclusive()
-			// The response may already be streaming. The node budget still
-			// covers new bytes if trimming encounters a filesystem error.
-			if trimErr := store.Trim(limit, nil); trimErr != nil {
-				slog.Warn("trim stage cache", "error", trimErr)
+		defer func() {
+			release()
+			release = nil
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			if exclusive, ok := stageScopes.Enter(ctx, name, true); ok {
+				defer exclusive()
+				if e := store.Trim(limit, nil); e != nil {
+					slog.Warn("trim stage cache", "error", e)
+				}
 			}
-		}
+		}()
+		err = exchangeStage(w, r, store, limit, workspace, legacy, action)
 	default:
 		err = errors.New("unknown stage sync action")
 	}

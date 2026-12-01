@@ -105,11 +105,20 @@ type output struct {
 	w      http.ResponseWriter
 	cancel context.CancelFunc
 	sent   bool
+	closed bool
 }
 
 func (o *output) send(f frame) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	return o.sendLocked(f)
+}
+
+func (o *output) sendLocked(f frame) error {
+	if o.closed {
+		return io.ErrClosedPipe
+	}
+	o.closed = f.Channel == "result" || f.Channel == "exit"
 	o.sent = true
 	err := json.NewEncoder(o.w).Encode(f)
 	if err == nil {

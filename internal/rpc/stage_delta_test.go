@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -174,6 +175,60 @@ func TestManifestRejectsDescendantOfLinkAndOverBudget(t *testing.T) {
 	m = filetree.Manifest{{Path: "big", Kind: "file", Size: 101, Digest: strings.Repeat("a", 64)}}
 	b, _ := json.Marshal(m)
 	if _, err := filetree.ReadManifest(bytes.NewReader(b), 100); err != filetree.ErrArchiveLimit {
+		t.Fatal(err)
+	}
+}
+
+func TestStageCapacityFallbackRunsOnce(t *testing.T) {
+	for _, action := range []string{stageSyncVersion, "offer", "apply", "download"} {
+		t.Run(action, func(t *testing.T) {
+			work, remote := t.TempDir(), t.TempDir()
+			store := filetree.BlobStore(t.TempDir())
+			const limit = 1 << 20
+			var runs, gets atomic.Int32
+			stage := StageHandler{MaxBytes: limit,
+				Import: func(ctx context.Context, r io.Reader, n int64) error { return ReplaceStageLimited(remote, r, n) },
+				Export: func(ctx context.Context, w io.Writer) error {
+					gets.Add(1)
+					return filetree.Pack(w, remote, StageFormat)
+				},
+				Run: func(ctx context.Context, c StageCommand, stdout, stderr io.Writer) (int, error) {
+					runs.Add(1)
+					return 0, os.WriteFile(filepath.Join(remote, "artifact"), []byte("result"), 0600)
+				},
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Header.Get(StageSyncHeader) {
+				case action:
+					w.Header().Set(StageSyncHeader, "full")
+					w.WriteHeader(http.StatusUnprocessableEntity)
+				case "":
+					stage.ServeHTTP(w, r)
+				default:
+					ServeStageDelta(w, r, store, limit, remote, nil)
+				}
+			}))
+			defer srv.Close()
+			client := StageClient{HTTP: srv.Client(), URL: srv.URL, Delta: true, MaxBytes: limit}
+			code, err := client.Run(t.Context(), StageCommand{Args: []string{"build"}, WorkingDir: Workspace}, work, io.Discard, io.Discard)
+			data, readErr := os.ReadFile(filepath.Join(work, "artifact"))
+			if err != nil || code != 0 || readErr != nil || string(data) != "result" || runs.Load() != 1 || gets.Load() != 1 {
+				t.Fatalf("code=%d runs=%d exports=%d artifact=%q: %v, %v", code, runs.Load(), gets.Load(), data, err, readErr)
+			}
+		})
+	}
+}
+
+func TestManifestPathAndEntryLimits(t *testing.T) {
+	tooMany := make(filetree.Manifest, filetree.MaxArchiveEntries+1)
+	long := filetree.Manifest{{Path: strings.Repeat("d", 4096), Kind: "dir"}}
+	for _, m := range []filetree.Manifest{tooMany, long} {
+		if err := m.Validate(0); !errors.Is(err, filetree.ErrArchiveLimit) {
+			t.Fatal(err)
+		}
+	}
+	raw := "[" + strings.Repeat("{},", filetree.MaxArchiveEntries) + "{}]"
+	if _, err := filetree.ReadManifest(strings.NewReader(raw), 0); !errors.Is(err, filetree.ErrArchiveLimit) {
 		t.Fatal(err)
 	}
 }

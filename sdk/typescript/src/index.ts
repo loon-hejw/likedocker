@@ -62,8 +62,24 @@ export interface ExecResult {
   outcome_unknown?: boolean;
 }
 
+export interface ExecOptions {
+  timeoutSeconds?: number;
+  env?: string[];
+  workingDir?: string;
+  signal?: AbortSignal;
+}
+export interface Page<T> { entries: T[]; next?: string }
+export interface TreeEntry { name: string; kind: string }
+export interface LogEntry { id: string; finished_at: string }
+export interface WorkerNode { id: string; last_seen: string; arch: string; drivers: string[]; [key: string]: unknown }
+
+function command(args: string[], options: number | ExecOptions) {
+  const o = typeof options === "number" ? {timeoutSeconds: options} : options;
+  return {op: "exec", args, timeout_seconds: o.timeoutSeconds ?? 0, env: o.env, working_dir: o.workingDir};
+}
+
 export class APIError extends Error {
-  constructor(readonly status: number, message: string, readonly outcomeUnknown = false) {
+  constructor(readonly status: number, message: string, readonly outcomeUnknown = false, readonly retryAfter: string | null = null) {
     super(message);
   }
 }
@@ -91,15 +107,16 @@ export class Client {
     const headers = new Headers({ Authorization: "Bearer " + this.token, Accept: accept });
     if (key) headers.set("Idempotency-Key", key);
     if (body !== undefined) headers.set("Content-Type", "application/json");
+    const deadline = AbortSignal.timeout(this.timeoutMs);
     const response = await this.transport(this.base + path, {
-      method, headers, body: JSON.stringify(body), redirect: "error", signal: signal ?? AbortSignal.timeout(this.timeoutMs),
+      method, headers, body: JSON.stringify(body), redirect: "error", signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
     });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       if (path.endsWith("/merge") && response.status === 409 && problem?.status === "conflict") {
         return Response.json(problem);
       }
-      throw new APIError(response.status, problem?.error || response.statusText, Boolean(problem?.outcome_unknown));
+      throw new APIError(response.status, problem?.error || response.statusText || `HTTP ${response.status}`, Boolean(problem?.outcome_unknown), response.headers.get("Retry-After"));
     }
     return response;
   }
@@ -114,7 +131,12 @@ export class Client {
   }
 
   claim(template: string, workspace?: string, key: string = crypto.randomUUID()) {
-    return this.request<Task>("POST", "/sandboxclaims", { template, workspace_id: workspace }, key);
+    return this.claimWithInfo(template, workspace, key).then(result => result.task);
+  }
+
+  async claimWithInfo(template: string, workspace?: string, key: string = crypto.randomUUID()) {
+    const response = await this.send("POST", "/sandboxclaims", { template, workspace_id: workspace }, key);
+    return {task: await response.json() as Task, source: response.headers.get("X-Likedocker-Claim")};
   }
 
   release(id: string) { return this.request<Task>("DELETE", "/sandboxclaims/" + this.id(id)); }
@@ -140,8 +162,9 @@ export class Client {
     throw new Error(`sandbox ${id} did not reach ${state}`);
   }
 
-  exec(id: string, args: string[], timeoutSeconds = 0) {
-    return this.request<ExecResult>("POST", this.task(id) + "/call", { op: "exec", args, timeout_seconds: timeoutSeconds });
+  exec(id: string, args: string[], options: number | ExecOptions = 0) {
+    const signal = typeof options === "number" ? undefined : options.signal;
+    return this.request<ExecResult>("POST", this.task(id) + "/call", command(args, options), undefined, signal);
   }
 
   fork(id: string, count = 1, key: string = crypto.randomUUID()) {
@@ -160,10 +183,10 @@ export class Client {
     return result.workspace;
   }
 
-  async execStream(id: string, args: string[], onOutput: (channel: "stdout" | "stderr", bytes: Uint8Array) => void, timeoutSeconds = 0, signal?: AbortSignal): Promise<ExecResult> {
-    const deadline = AbortSignal.timeout(this.timeoutMs);
-    const response = await this.send("POST", this.task(id) + "/call", {op: "exec", args, timeout_seconds: timeoutSeconds}, undefined,
-      signal ? AbortSignal.any([signal, deadline]) : deadline, "application/vnd.likedocker.exec-ndjson").catch(err => {
+  async execStream(id: string, args: string[], onOutput: (channel: "stdout" | "stderr", bytes: Uint8Array) => void, options: number | ExecOptions = 0, signal?: AbortSignal): Promise<ExecResult> {
+    if (typeof options === "object") signal = options.signal ?? signal;
+    const response = await this.send("POST", this.task(id) + "/call", command(args, options), undefined,
+      signal, "application/vnd.likedocker.exec-ndjson").catch(err => {
         if (err instanceof APIError) throw err;
         throw new APIError(502, "exec outcome unknown after disconnect", true);
       });
@@ -193,7 +216,16 @@ export class Client {
             return frame.result as ExecResult;
           }
           if (frame.channel !== "stdout" && frame.channel !== "stderr") throw new APIError(502, "invalid exec frame", true);
-          onOutput(frame.channel, Uint8Array.from(atob(frame.data ?? ""), c => c.charCodeAt(0)));
+          let data: Uint8Array;
+          try {
+            if (typeof frame.data !== "string") throw new TypeError("expected base64 string");
+            const decoded = atob(frame.data);
+            if (btoa(decoded) !== frame.data) throw new TypeError("invalid base64 encoding");
+            data = Uint8Array.from(decoded, c => c.charCodeAt(0));
+          } catch {
+            throw new APIError(502, "invalid exec output frame", true);
+          }
+          onOutput(frame.channel, data);
         }
         if (pending.length > 12 * 1024 * 1024) throw new APIError(502, "exec record too large", true);
       }
@@ -201,6 +233,26 @@ export class Client {
       await reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
+  }
+
+  listNodes() { return this.request<WorkerNode[]>("GET", "/nodes"); }
+
+  private async resource<T>(id: string, op: string, fields: Record<string, string>) {
+    const result = await this.request<{data: string}>("POST", this.task(id) + "/call", {op, ...fields});
+    const bytes = Uint8Array.from(atob(result.data), c => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes)) as T;
+  }
+
+  workspaceTree(id: string, path = ".", cursor = "") {
+    return this.resource<Page<TreeEntry>>(id, "workspace_tree", {path, cursor});
+  }
+
+  executionLogs(id: string, cursor = "") {
+    return this.resource<Page<LogEntry>>(id, "execution_logs", {cursor});
+  }
+
+  executionLog(id: string, executionId: string) {
+    return this.resource<ExecResult>(id, "execution_log", {path: this.id(executionId)});
   }
 
   async put(id: string, path: string, bytes: Uint8Array) {

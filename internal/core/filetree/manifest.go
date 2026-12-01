@@ -57,9 +57,12 @@ func HashRegular(root *os.Root, name string) (digest [sha256.Size]byte, size int
 
 func ScanManifest(root *os.Root) (Manifest, error) {
 	m := Manifest{}
-	err := fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(&archiveFS{FS: root.FS(), remaining: MaxArchiveEntries}, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil || name == "." {
 			return err
+		}
+		if len(m) >= MaxArchiveEntries || len(name) > 4095 {
+			return ErrArchiveLimit
 		}
 		st, err := d.Info()
 		if err != nil {
@@ -95,10 +98,16 @@ func ScanManifest(root *os.Root) (Manifest, error) {
 }
 
 func (m Manifest) Validate(limit int64) error {
+	if len(m) > MaxArchiveEntries {
+		return ErrArchiveLimit
+	}
 	kinds := map[string]string{".": "dir"}
 	sizes := map[string]int64{}
 	left := limit
 	for _, e := range m {
+		if len(e.Path) > 4095 {
+			return ErrArchiveLimit
+		}
 		if e.Path == "." || !fs.ValidPath(e.Path) || kinds[e.Path] != "" || kinds[path.Dir(e.Path)] != "dir" || e.Mode != e.Mode.Perm() {
 			return fmt.Errorf("invalid manifest path or mode %q", e.Path)
 		}
