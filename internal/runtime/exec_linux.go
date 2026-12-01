@@ -2,15 +2,18 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"syscall"
 
 	"github.com/hejw/likedocker/internal/cgroups"
 	"github.com/hejw/likedocker/internal/state"
+	"golang.org/x/sys/unix"
 )
 
 // ExecInContainer runs a command inside a running container's namespaces by
@@ -67,7 +70,7 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 		cmd.ExtraFiles = []*os.File{exe, proc}
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{}}, UseCgroupFD: true, CgroupFD: int(group.Fd())}
-		return cmd.Run()
+		return runForegroundExec(cmd)
 	}
 	// nsenter -t <pid> -m -u -i -n -p -- <cmd...>
 	nsenterArgs := []string{
@@ -82,4 +85,42 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	return cmd.Run()
+}
+
+// Wait without reaping the session leader until signal forwarding has stopped,
+// so its group ID cannot be recycled underneath the forwarder.
+func runForegroundExec(cmd *exec.Cmd) error {
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(signals)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pid := cmd.Process.Pid
+	done := make(chan struct{})
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		for {
+			select {
+			case s := <-signals:
+				_ = unix.Kill(-pid, s.(syscall.Signal))
+			case <-done:
+				return
+			}
+		}
+	}()
+	var err error
+	for {
+		err = unix.Waitid(unix.P_PID, pid, nil, unix.WEXITED|unix.WNOWAIT, nil)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	close(done)
+	<-joined
+	if e := cmd.Wait(); e != nil {
+		return e
+	}
+	return err
 }

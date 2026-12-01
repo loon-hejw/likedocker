@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 type Policy struct {
@@ -32,6 +34,8 @@ type Policy struct {
 var envName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 var label = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
+var alphabeticTLD = regexp.MustCompile(`^[a-z]{2,63}$`)
+
 func Domain(name string) (string, error) {
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
 	if len(name) > 253 || !strings.Contains(name, ".") {
@@ -43,6 +47,17 @@ func Domain(name string) (string, error) {
 	for _, s := range strings.Split(name, ".") {
 		if !label.MatchString(s) {
 			return "", fmt.Errorf("invalid DNS name %q", name)
+		}
+	}
+	tld := name[strings.LastIndexByte(name, '.')+1:]
+	if !alphabeticTLD.MatchString(tld) {
+		if !strings.HasPrefix(tld, "xn--") {
+			return "", fmt.Errorf("invalid DNS suffix %q", tld)
+		}
+		decoded, err := idna.Lookup.ToUnicode(tld)
+		encoded, e := idna.Lookup.ToASCII(decoded)
+		if err != nil || e != nil || encoded != tld || decoded == tld {
+			return "", fmt.Errorf("invalid IDNA suffix %q", tld)
 		}
 	}
 	return name, nil
@@ -57,6 +72,9 @@ func (p *Policy) Normalize() error {
 	}
 	if p.Network != "" && p.Network != "none" && p.Network != "egress" {
 		return errors.New("policy network must be none or egress")
+	}
+	if p.CPUs > 32 || p.MemoryMiB > 131072 || p.DiskGiB > 1024 || p.PidsMax > 65536 {
+		return errors.New("policy exceeds CPU, memory, disk or process maximum")
 	}
 	if math.IsNaN(p.CPUs) || math.IsInf(p.CPUs, 0) || p.CPUs < 0 || p.MemoryMiB < 0 || p.DiskGiB < 0 || p.PidsMax < 0 || p.TimeoutSeconds < 0 || p.TimeoutSeconds > 600 || p.MaxOutputBytes < 0 || p.MaxOutputBytes > 65536 {
 		return errors.New("invalid policy limit (timeout up to 600 seconds, output up to 65536 bytes per stream)")
@@ -105,7 +123,7 @@ func (p *Policy) ValidateMasks(writableRoot bool, workspaceAt string, caches []s
 		roots = append(roots, "/")
 	}
 	for _, name := range p.DenyRead {
-		for _, reserved := range []string{"/dev/null", "/proc/self/fd"} {
+		for _, reserved := range []string{"/dev/null", "/proc/self/fd", "/proc/1/fd"} {
 			if name == "/" || name == reserved || strings.HasPrefix(reserved, name+"/") {
 				return fmt.Errorf("deny_read %q covers a required mount helper path", name)
 			}

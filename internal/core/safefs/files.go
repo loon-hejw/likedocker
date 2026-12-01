@@ -84,7 +84,7 @@ func write(root *os.Root, path string, data []byte, mode os.FileMode, preserveMo
 
 	old, err := root.Lstat(path)
 	if err == nil {
-		if !old.Mode().IsRegular() {
+		if !old.Mode().IsRegular() && (preserveMode || old.Mode()&os.ModeSymlink == 0) {
 			return errors.New("expected a regular file")
 		}
 		if preserveMode {

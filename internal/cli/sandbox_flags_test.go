@@ -23,3 +23,17 @@ func TestSandboxFlagsBeforeOpeningBackend(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxStartWithOneFlag(t *testing.T) {
+	for _, flag := range []string{"-h", "--help", "--storage=nfs", "--network=egress"} {
+		var out bytes.Buffer
+		err := sandboxDispatch(t.Context(), []string{"--driver", "microvm", "start", flag}, local.Options{VMConfig: filepath.Join(t.TempDir(), "missing")}, driver.JobIO{Stderr: &out})
+		if flag == "-h" || flag == "--help" {
+			if err != nil || !strings.Contains(out.String(), "-network") {
+				t.Fatal(flag, out.String(), err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "one task ID") {
+			t.Fatal(flag, err)
+		}
+	}
+}

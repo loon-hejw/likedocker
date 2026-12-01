@@ -52,7 +52,14 @@ func TestIndependentXFSProjects(t *testing.T) {
 	if err := os.Mkdir(subdir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := Remove(subdir, func() error { return os.Remove(subdir) }); err != nil {
+	link := filepath.Join(mount, filepath.Base(first)+"-link")
+	if err := os.Symlink(subdir, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(link, func() error { return os.Remove(link) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(subdir+"/", func() error { return os.Remove(subdir) }); err != nil {
 		t.Fatal(err)
 	}
 	failure := errors.New("cleanup interrupted")
@@ -66,6 +73,25 @@ func TestIndependentXFSProjects(t *testing.T) {
 	if limits.InodeHard != 65536 || limits.Hard != 1<<21 {
 		t.Fatalf("unexpected XFS block/inode limits: %d/%d", limits.Hard, limits.InodeHard)
 	}
+	other, err := os.Open(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attrs2 attributes
+	err = ioctl(int(other.Fd()), fsGetXAttr, &attrs2)
+	other.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Remove(second+"/", func() error { return os.Remove(second) }); err != nil {
+		t.Fatal(err)
+	}
+	var released diskQuota
+	err = quota(int(f.Fd()), getQuota, uintptr(attrs2.Project), unsafe.Pointer(&released))
+	if !errors.Is(err, unix.ENOENT) && (err != nil || released.Hard != 0 || released.InodeHard != 0) {
+		t.Fatalf("quota retained: %+v %v", released, err)
+	}
+	second = project()
 	err = unix.Fallocate(int(f.Fd()), 0, 0, 1100<<20)
 	if !errors.Is(err, unix.EDQUOT) && !errors.Is(err, unix.ENOSPC) {
 		t.Fatalf("allocation beyond 1 GiB: %v", err)

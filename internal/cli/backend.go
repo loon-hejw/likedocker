@@ -16,7 +16,6 @@ import (
 	"github.com/hejw/likedocker/internal/cachemount"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/driver/local"
-	"github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/policyfile"
 	"github.com/hejw/likedocker/internal/rpc"
 	"github.com/hejw/likedocker/internal/workspace"
@@ -109,6 +108,9 @@ func sandboxDispatch(ctx context.Context, args []string, opts local.Options, str
 			return taskTools(ctx, streams, append([]string{op}, rest...), call, enabled, driverUsage)
 		}
 	}
+	if op == "start" {
+		return startSandbox(ctx, name, opts, rest, streams)
+	}
 	b, err := local.Open(name, opts)
 	if err != nil {
 		return err
@@ -179,94 +181,7 @@ func sandboxDispatch(ctx context.Context, args []string, opts local.Options, str
 		}
 		return b.Remove(ctx, flags.Arg(0), force)
 	}
-	if op == "start" && len(rest) > 1 {
-		flags := flag.NewFlagSet("start", flag.ContinueOnError)
-		flags.SetOutput(streams.Stderr)
-		restorePolicy := flags.String("policy", "", "policy used to create this snapshot")
-		profile := flags.String("storage", "", "snapshot storage profile")
-		image := flags.String("image", "", "original OCI image for cold restore")
-		writable := flags.Bool("writable-root", false, "restore the private OCI layer")
-		disk := flags.Int("disk", 0, "original hard disk limit in GiB")
-		var ref workspace.Ref
-		workspaceFlags(flags, &ref)
-		if err := flags.Parse(rest); err != nil {
-			return err
-		}
-		if flags.NArg() != 1 {
-			return errors.New("start requires one task ID")
-		}
-		uid, err := operatorUID(name)
-		if err != nil {
-			return err
-		}
-		r, err := ref.Bind(uid)
-		if err != nil {
-			return err
-		}
-		if *image != "" || *writable || *disk != 0 {
-			if name != driver.Container {
-				return errors.New("OCI archive restore requires the container driver")
-			}
-			assignment := driver.Spec{Driver: name, ID: flags.Arg(0), Mode: driver.ModeSession, Image: *image, WritableRoot: *writable, DiskGiB: *disk, Storage: *profile, Workspace: r}
-			if *restorePolicy != "" {
-				assignment.Policy, err = policyfile.Load(*restorePolicy)
-				if err != nil {
-					return err
-				}
-			}
-			if err := driver.ApplyPolicy(&assignment); err != nil {
-				return err
-			}
-			current, err := b.Inspect(ctx, assignment.ID)
-			if errors.Is(err, os.ErrNotExist) {
-				if *profile == "" {
-					return errors.New("cold restore requires --storage PROFILE")
-				}
-				restore, ok := b.(interface {
-					Restore(context.Context, driver.Spec) (driver.Instance, error)
-				})
-				if !ok {
-					return errors.New("driver cannot restore an OCI archive")
-				}
-				_, err = restore.Restore(ctx, assignment)
-				return err
-			}
-			if err != nil {
-				return err
-			}
-			given := map[string]bool{}
-			flags.Visit(func(f *flag.Flag) { given[f.Name] = true })
-			if given["image"] && current.Spec.Image != assignment.Image || given["writable-root"] && current.Spec.WritableRoot != assignment.WritableRoot || given["disk"] && current.Spec.DiskGiB != assignment.DiskGiB || given["policy"] && current.Spec.PolicyDigest != assignment.PolicyDigest {
-				return errors.New("restore configuration differs from the existing session")
-			}
-			if *profile != "" && current.Spec.Storage != assignment.Storage || r != nil && !reflect.DeepEqual(current.Spec.Workspace, assignment.Workspace) {
-				return errors.New("restore storage or workspace differs from the existing session")
-			}
-			return b.Start(ctx, assignment.ID)
-		}
-		if *profile == "" {
-			return errors.New("cold restore requires --storage PROFILE")
-		}
-		if *restorePolicy != "" {
-			p, err := policyfile.Load(*restorePolicy)
-			if err != nil {
-				return err
-			}
-			restorer, ok := b.(interface {
-				ResumePolicy(context.Context, string, string, *workspace.Ref, *policy.Policy) error
-			})
-			if !ok {
-				return errors.New("this driver restores policy from its instance disk")
-			}
-			return restorer.ResumePolicy(ctx, flags.Arg(0), *profile, r, p)
-		}
-		if resume, ok := b.(interface {
-			Resume(context.Context, string, string, *workspace.Ref) error
-		}); ok {
-			return resume.Resume(ctx, flags.Arg(0), *profile, r)
-		}
-		return errors.New("this driver restores from its instance disk")
-	}
+
 	if len(rest) == 0 {
 		return errors.New("task ID required")
 	}
@@ -287,8 +202,6 @@ func sandboxDispatch(ctx context.Context, args []string, opts local.Options, str
 		return errors.New(driverUsage)
 	}
 	switch op {
-	case "start":
-		return b.Start(ctx, key)
 	case "stop":
 		return b.Stop(ctx, key)
 	case "sync":
@@ -411,4 +324,101 @@ func sandboxWorkload(ctx context.Context, name, op string, rest []string, opts l
 	}
 	fmt.Fprintln(streams.Stdout, inst.ID)
 	return nil
+}
+
+func startSandbox(ctx context.Context, name string, opts local.Options, args []string, streams driver.JobIO) error {
+	flags := flag.NewFlagSet("start", flag.ContinueOnError)
+	flags.SetOutput(streams.Stderr)
+	policyPath := flags.String("policy", "", "policy used to create this snapshot")
+	profile := flags.String("storage", "", "snapshot storage profile")
+	image := flags.String("image", "", "original OCI image for cold restore")
+	writable := flags.Bool("writable-root", false, "restore the private OCI layer")
+	disk := flags.Int("disk", 0, "original hard disk limit in GiB")
+	network := flags.String("network", "", "original network mode (none or egress)")
+	var ref workspace.Ref
+	workspaceFlags(flags, &ref)
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if flags.NArg() != 1 {
+		return errors.New("start requires one task ID")
+	}
+	if *network != "" && *network != "none" && *network != "egress" {
+		return errors.New("network must be none or egress")
+	}
+	id := flags.Arg(0)
+	b, err := local.Open(name, opts)
+	if err != nil {
+		return err
+	}
+	if flags.NFlag() == 0 {
+		return b.Start(ctx, id)
+	}
+	uid, err := operatorUID(name)
+	if err != nil {
+		return err
+	}
+	r, err := ref.Bind(uid)
+	if err != nil {
+		return err
+	}
+	s := driver.Spec{Driver: name, ID: id, Mode: driver.ModeSession, Image: *image, WritableRoot: *writable, DiskGiB: *disk, Storage: *profile, Workspace: r, Network: driver.NetworkPolicy(*network)}
+	if *policyPath != "" {
+		s.Policy, err = policyfile.Load(*policyPath)
+		if err != nil {
+			return err
+		}
+	}
+	given := map[string]bool{}
+	flags.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	oci := given["image"] || given["writable-root"] || given["disk"]
+	if oci && name != driver.Container {
+		return errors.New("OCI archive restore requires the container driver")
+	}
+	current, err := b.Inspect(ctx, id)
+	if err == nil {
+		stored := current.Spec
+		if given["image"] && stored.Image != s.Image || given["writable-root"] && stored.WritableRoot != s.WritableRoot || given["disk"] && stored.DiskGiB != s.DiskGiB || given["network"] && stored.Network != s.Network {
+			return errors.New("restore configuration differs from the existing session")
+		}
+		if *profile != "" && stored.Storage != *profile || r != nil && !reflect.DeepEqual(stored.Workspace, r) {
+			return errors.New("restore storage or workspace differs from the existing session")
+		}
+		if given["policy"] {
+			stored.Policy = s.Policy
+			if err = driver.ApplyPolicy(&stored); err != nil {
+				return err
+			}
+			if stored.PolicyDigest != current.Spec.PolicyDigest {
+				return errors.New("restore policy differs from existing session")
+			}
+		}
+		return b.Start(ctx, id)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if *profile == "" {
+		return errors.New("cold restore requires --storage PROFILE")
+	}
+	if !oci && !given["network"] && !given["policy"] {
+		if resume, ok := b.(interface {
+			Resume(context.Context, string, string, *workspace.Ref) error
+		}); ok {
+			return resume.Resume(ctx, id, *profile, r)
+		}
+	}
+	restore, ok := b.(interface {
+		Restore(context.Context, driver.Spec) (driver.Instance, error)
+	})
+	if !ok {
+		return errors.New("this driver restores from its instance disk")
+	}
+	if err = driver.ApplyPolicy(&s); err != nil {
+		return err
+	}
+	_, err = restore.Restore(ctx, s)
+	return err
 }

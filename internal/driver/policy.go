@@ -17,15 +17,19 @@ func ApplyPolicy(s *Spec) error {
 		return err
 	}
 	if s.Driver == Container || s.Driver == MicroVM {
-		var caches []string
+		var writableDirs []string
+		bootRoot := s.Driver == MicroVM && s.Image == ""
+		if bootRoot {
+			writableDirs = append(writableDirs, "/var/tmp")
+		}
 		for _, c := range s.CacheMounts {
-			caches = append(caches, c.Target())
+			writableDirs = append(writableDirs, c.Target())
 		}
 		alias := ""
 		if s.Mode == ModeJob {
 			alias = s.WorkingDir
 		}
-		if err := p.ValidateMasks(s.WritableRoot, alias, caches); err != nil {
+		if err := p.ValidateMasks(s.WritableRoot || bootRoot, alias, writableDirs); err != nil {
 			return err
 		}
 	}

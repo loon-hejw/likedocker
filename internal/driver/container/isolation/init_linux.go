@@ -54,7 +54,7 @@ func Init() error {
 		return fmt.Errorf("drop sandbox privileges: %w", err)
 	}
 	if c.StackLandlock && LandlockABI() >= 3 {
-		grants := []grant{{"/", c.WritableLayer != ""}, {"/workspace", true}, {"/home/sandbox", true}, {"/tmp", true}, {"/dev/shm", true}, {"/dev/null", true}, {"/dev/zero", true}}
+		grants := []grant{{"/", c.WritableLayer != ""}, {"/workspace", true}, {"/home/sandbox", true}, {"/tmp", true}, {"/dev/shm", true}, {"/dev/null", true}, {"/dev/zero", true}, {"/dev/tty", true}, {"/dev/full", true}}
 		if c.WorkspaceTarget != "" && c.WorkspaceTarget != "/workspace" {
 			grants = append(grants, grant{c.WorkspaceTarget, true})
 		}

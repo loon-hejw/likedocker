@@ -112,11 +112,9 @@ func Assign(dir string, gib int) error {
 	if err = ioctl(fd, fsGetXAttr, &a); err != nil {
 		return err
 	}
-	id := uint32(st.Ino)
+	id := max(uint32(st.Ino), 1)
+	start := id
 	for {
-		if id == 0 {
-			id = 1
-		}
 		var old diskQuota
 		err = quota(fd, getQuota, uintptr(id), unsafe.Pointer(&old))
 		if errors.Is(err, unix.ENOENT) {
@@ -128,7 +126,10 @@ func Assign(dir string, gib int) error {
 		if old.Hard == 0 && old.Soft == 0 && old.InodeHard == 0 && old.InodeSoft == 0 && old.Blocks == 0 && old.Inodes == 0 {
 			break
 		}
-		id++
+		id = max(id+1, 1)
+		if id == start {
+			return errors.New("XFS project IDs exhausted")
+		}
 	}
 	if err := setLimit(fd, id, gib); err != nil {
 		return err
@@ -164,14 +165,27 @@ func Supported(dir string) bool {
 
 // Remove serializes teardown with allocation, retaining the project ID until a failed quota reset can be retried.
 func Remove(dir string, remove func() error) error {
-	f, err := os.Open(dir)
+	dir = filepath.Clean(dir)
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_DIRECTORY, 0)
+	if errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+		if st, e := os.Lstat(dir); e == nil && st.Mode()&os.ModeSymlink != 0 {
+			return remove()
+		}
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return remove()
 	}
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	f := os.NewFile(uintptr(fd), dir)
+	var lock *os.File
+	defer func() {
+		f.Close()
+		if lock != nil {
+			lock.Close()
+		}
+	}()
 	var fs unix.Statfs_t
 	if err = unix.Fstatfs(int(f.Fd()), &fs); err != nil {
 		return err
@@ -183,6 +197,10 @@ func Remove(dir string, remove func() error) error {
 	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
 		return err
 	}
+	lock, err = quotaLock(st.Dev)
+	if err != nil {
+		return err
+	}
 	var a attributes
 	if err = ioctl(int(f.Fd()), fsGetXAttr, &a); err != nil {
 		return err
@@ -191,10 +209,11 @@ func Remove(dir string, remove func() error) error {
 		return remove()
 	}
 	// Removing an ordinary child of another project must preserve the ancestor's limits.
-	parent, err := os.Open(filepath.Dir(dir))
+	parentfd, err := unix.Openat(fd, "..", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
+	parent := os.NewFile(uintptr(parentfd), "quota parent")
 	defer parent.Close()
 	var parentStat unix.Stat_t
 	if err := unix.Fstat(int(parent.Fd()), &parentStat); err != nil {
@@ -209,13 +228,9 @@ func Remove(dir string, remove func() error) error {
 			return remove()
 		}
 	}
-	lock, err := quotaLock(st.Dev)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
+
 	// Keep the charged inode discoverable until its limit can be reset successfully.
-	fd := int(f.Fd())
+
 	var prior diskQuota
 	if err := quota(fd, getQuota, uintptr(a.Project), unsafe.Pointer(&prior)); err != nil {
 		return err
