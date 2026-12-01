@@ -2,6 +2,7 @@
 package microvm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -189,26 +190,30 @@ func (c Config) DiscardConsumed(profile string, expected driver.Spec) error {
 	if !taskid.Valid(expected.ID) {
 		return errors.New("invalid task ID")
 	}
-	f, err := os.OpenFile(filepath.Join(s.task(expected.ID), "writer.lock"), os.O_RDWR, 0)
+	branch, err := branchLock(context.Background(), s.task(expected.ID), false)
 	if err != nil {
 		return err
 	}
+	f, err := os.OpenFile(filepath.Join(s.task(expected.ID), "writer.lock"), os.O_RDWR, 0)
+	if err != nil {
+		return errors.Join(err, branch.Close())
+	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return errors.Join(err, f.Close())
+		return errors.Join(err, f.Close(), branch.Close())
 	}
 	t, err := s.load(expected.ID)
 	if err != nil {
-		return errors.Join(err, f.Close())
+		return errors.Join(err, f.Close(), branch.Close())
 	}
 	if !t.ClusterManaged || t.Spec == nil {
-		return errors.Join(errors.New("disk does not belong to a cluster assignment"), f.Close())
+		return errors.Join(errors.New("disk does not belong to a cluster assignment"), f.Close(), branch.Close())
 	}
 	consumed := (t.Binding || t.State == taskstate.Faulted) && reflect.DeepEqual(*t.Spec, expected)
 	failedSource := t.State == taskstate.Faulted && reflect.DeepEqual(*t.Spec, expected.WarmSource())
 	if !consumed && !failedSource {
-		return errors.Join(errors.New("consumed disk assignment changed"), f.Close())
+		return errors.Join(errors.New("consumed disk assignment changed"), f.Close(), branch.Close())
 	}
-	return s.retire(expected.ID, f)
+	return s.retire(expected.ID, f, branch)
 }
 
 func (c Config) Remove(id string) error {
@@ -217,22 +222,26 @@ func (c Config) Remove(id string) error {
 		return err
 	}
 	defer s.Close()
-	_, lock, err := s.claim(id)
+	branch, err := branchLock(context.Background(), s.task(id), false)
 	if err != nil {
 		return err
 	}
-	return s.retire(id, lock)
+	_, lock, err := s.claim(id)
+	if err != nil {
+		return errors.Join(err, branch.Close())
+	}
+	return s.retire(id, lock, branch)
 }
 
 // retire drops the public name under the writer lease, then closes the lease
 // before unlink so an NFS client cannot leave a silly-renamed open lock file.
-func (s *Store) retire(id string, lock *os.File) error {
+func (s *Store) retire(id string, locks ...*os.File) error {
 	retired := filepath.Join(s.path, ".removed-"+id)
-	if err := os.Rename(s.task(id), retired); err != nil {
-		return errors.Join(err, lock.Close())
+	err := os.Rename(s.task(id), retired)
+	for _, lock := range locks {
+		err = errors.Join(err, lock.Close())
 	}
-	// The task name is gone. Release the lock before unlinking its inode on NFS.
-	if err := lock.Close(); err != nil {
+	if err != nil {
 		return err
 	}
 	if err := os.RemoveAll(retired); err != nil {

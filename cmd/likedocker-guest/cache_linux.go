@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -128,30 +127,61 @@ func mountGuestCaches(root string, image bool, workspaceAt string) error {
 		if !c.Valid() {
 			return errors.New("invalid guest cache mount")
 		}
-		target := root
-		for _, part := range []string{"cache", c.Tool} {
-			target = filepath.Join(target, part)
-			st, err := os.Lstat(target)
-			if errors.Is(err, os.ErrNotExist) && !image {
-				err = physicalDirectory(target)
-			} else if err == nil && !st.IsDir() {
-				return fmt.Errorf("cache target %s must be a directory", target)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		source := filepath.Join(guestCacheBase, c.Lease, c.Tool)
-		if err := unix.Mount(source, target, "", unix.MS_BIND, ""); err != nil {
-			return err
-		}
-		flags := uintptr(unix.MS_REMOUNT | unix.MS_BIND | unix.MS_NOSUID | unix.MS_NODEV)
+		attr := uint64(unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV | unix.MOUNT_ATTR_NOEXEC)
 		if c.ReadOnly {
-			flags |= unix.MS_RDONLY
+			attr |= unix.MOUNT_ATTR_RDONLY
 		}
-		if err := unix.Mount("", target, "", flags, ""); err != nil {
+		if err := bindGuestDir(root, "/cache/"+c.Tool, guestCacheBase, c.Lease+"/"+c.Tool, !image, attr); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Resolve and pin every directory on both sides before publishing the mount.
+func bindGuestDir(root, target, base, source string, create bool, attrs uint64) error {
+	const flags = unix.O_PATH | unix.O_NOFOLLOW | unix.O_DIRECTORY | unix.O_CLOEXEC
+	dest, err := unix.Open(root, flags, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { unix.Close(dest) }()
+	for _, part := range strings.Split(strings.TrimPrefix(target, "/"), "/") {
+		if part == "" || part == "." || part == ".." {
+			return errors.New("invalid guest mount path")
+		}
+		next, e := unix.Openat(dest, part, flags, 0)
+		if errors.Is(e, unix.ENOENT) && create {
+			if e = unix.Mkdirat(dest, part, 0755); e != nil && !errors.Is(e, unix.EEXIST) {
+				return e
+			}
+			next, e = unix.Openat(dest, part, flags, 0)
+		}
+		if e != nil {
+			return e
+		}
+		unix.Close(dest)
+		dest = next
+	}
+	parent, err := unix.Open(base, flags, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(parent)
+	src, err := unix.Openat2(parent, source, &unix.OpenHow{Flags: flags, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return err
+	}
+	defer unix.Close(src)
+	tree, err := unix.OpenTree(src, "", unix.AT_EMPTY_PATH|unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(tree)
+	if attrs != 0 {
+		if err = unix.MountSetattr(tree, "", unix.AT_EMPTY_PATH, &unix.MountAttr{Attr_set: attrs}); err != nil {
+			return err
+		}
+	}
+	return unix.MoveMount(tree, "", dest, "", unix.MOVE_MOUNT_F_EMPTY_PATH|unix.MOVE_MOUNT_T_EMPTY_PATH)
 }

@@ -103,7 +103,10 @@ func (s *supervisor) bindTools(req bindingRequest, old *toolServer, stops <-chan
 		err       error
 	}
 	ready := make(chan imported, 1)
+	finished := make(chan struct{})
+	defer func() { cancel(); <-finished }()
 	go func() {
+		defer close(finished)
 		if err := old.drainContext(ctx); err != nil {
 			ready <- imported{err: err}
 			return

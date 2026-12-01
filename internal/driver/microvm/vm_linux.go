@@ -197,15 +197,19 @@ func (m *machine) prepare(c Config, s *Store, t Task) error {
 		bootArgs += " likedocker.package-install=1"
 	}
 	if t.Spec != nil && len(t.Spec.CacheMounts) > 0 {
+		plan, err := cachemount.Plan(t.Spec.CacheMounts)
+		if err != nil {
+			return err
+		}
 		cacheDisk := filepath.Join(m.jail, "cache.ext4")
 		f, err := os.OpenFile(cacheDisk, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return err
 		}
-		if err = errors.Join(f.Truncate(min(int64(t.Disk)<<30, cachemount.MaxEntryBytes)), f.Close()); err != nil {
+		if err = errors.Join(f.Truncate(plan.ImageBytes), f.Close()); err != nil {
 			return err
 		}
-		if err = c.runTool("mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", cacheDisk); err != nil {
+		if err = c.runTool("mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-b", "4096", "-N", strconv.FormatInt(plan.Inodes, 10), cacheDisk); err != nil {
 			return err
 		}
 		if err = os.Chown(cacheDisk, vmmUID, vmmUID); err != nil {
@@ -215,7 +219,7 @@ func (m *machine) prepare(c Config, s *Store, t Task) error {
 		if m.image {
 			device = "vdc"
 		}
-		bootArgs += " likedocker.cache=" + device
+		bootArgs += fmt.Sprintf(" likedocker.cache=%s likedocker.cache-bytes=%d likedocker.cache-inodes=%d", device, plan.DataBytes, plan.Inodes-32)
 		drives = append(drives, map[string]any{"drive_id": "dependencies", "path_on_host": "/cache.ext4", "is_root_device": false, "is_read_only": false})
 	}
 	if t.GuestInit {

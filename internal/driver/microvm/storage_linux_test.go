@@ -1,9 +1,13 @@
 package microvm
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/hejw/likedocker/internal/core/id"
 )
 
 func TestConfiguredRemoteMount(t *testing.T) {
@@ -140,5 +144,61 @@ func testFlushFailure(t *testing.T, parent string) {
 	if _, lock, err := store.claim(id); err == nil {
 		lock.Close()
 		t.Fatal("a failed disk allowed another writer")
+	}
+}
+
+func TestRemoveWaitsForBranchOnNFS(t *testing.T) {
+	mount := os.Getenv("LIKEDOCKER_TEST_FORK_NFS")
+	if mount == "" {
+		t.Skip("requires a scratch NFS mount")
+	}
+	cfg := Config{Profiles: map[string]Profile{"nfs": {Kind: "nfs", Mount: mount}}}
+	s, err := cfg.Open("nfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	key, err := id.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := s.task(key)
+	if err = os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	if err = os.WriteFile(filepath.Join(dir, "writer.lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = save(dir, Task{ID: key, Storage: "nfs", State: "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := branchLock(t.Context(), dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cfg.Remove(key) }()
+	select {
+	case err := <-done:
+		guard.Close()
+		t.Fatalf("remove crossed held branch lock: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err = guard.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("remove did not finish after branch release")
+	}
+	for _, p := range []string{dir, filepath.Join(s.path, ".removed-"+key)} {
+		if _, err = os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("leftover %s: %v", p, err)
+		}
 	}
 }

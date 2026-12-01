@@ -22,26 +22,25 @@ import (
 )
 
 func branchLock(ctx context.Context, dir string, shared bool) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(dir, "branch.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
 	mode := unix.LOCK_EX
 	if shared {
 		mode = unix.LOCK_SH
 	}
 	for {
+		f, err := os.OpenFile(filepath.Join(dir, "branch.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
+		}
 		err = unix.Flock(int(f.Fd()), mode|unix.LOCK_NB)
 		if err == nil {
 			return f, nil
 		}
+		f.Close()
 		if shared || !errors.Is(err, unix.EWOULDBLOCK) {
-			f.Close()
 			return nil, fmt.Errorf("acquire fork lease: %w", err)
 		}
 		select {
 		case <-ctx.Done():
-			f.Close()
 			return nil, ctx.Err()
 		case <-time.After(40 * time.Millisecond):
 		}
@@ -249,7 +248,6 @@ func (b *Backend) Merge(ctx context.Context, child string) (report *workspace.Re
 	if err != nil {
 		return nil, err
 	}
-	defer base.Close()
 	return workspace.MergeFork(ctx, base, branchView(child), branchView(p.ID))
 }
 

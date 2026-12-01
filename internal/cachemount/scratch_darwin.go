@@ -16,10 +16,10 @@ func CheckScratch() error {
 	return err
 }
 
-func mountScratch(ctx context.Context, dir, target string, bytes int64) (func() error, error) {
+func mountScratch(ctx context.Context, dir, target string, plan DiskPlan) (func() error, error) {
 	image := filepath.Join(dir, "scratch.sparseimage")
 	hdi := "/usr/bin/hdiutil"
-	if out, err := exec.CommandContext(ctx, hdi, "create", "-size", strconv.FormatInt(bytes, 10)+"b", "-type", "SPARSE", "-fs", "HFSX", "-volname", "likedocker-cache", image).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, hdi, "create", "-size", strconv.FormatInt(plan.ImageBytes, 10)+"b", "-type", "SPARSE", "-fs", "HFSX", "-volname", "likedocker-cache", image).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("create bounded cache disk: %w: %s", err, out)
 	}
 	if out, err := exec.CommandContext(ctx, hdi, "attach", "-nobrowse", "-noautoopen", "-mountpoint", target, image).CombinedOutput(); err != nil {

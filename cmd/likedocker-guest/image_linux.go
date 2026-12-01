@@ -160,20 +160,7 @@ func runImageCommand(raw string, image bool) error {
 		}
 	}
 	if target := request.WorkspaceAt; !installing && target != "" && target != rpc.Workspace {
-		dir := root
-		for _, part := range strings.Split(strings.TrimPrefix(target, "/"), "/") {
-			dir = filepath.Join(dir, part)
-			st, err := os.Lstat(dir)
-			if errors.Is(err, os.ErrNotExist) && !image {
-				err = physicalDirectory(dir)
-			} else if err == nil && !st.IsDir() {
-				return errors.New("workspace mount requires physical directories")
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if err := unix.Mount(rpc.Workspace, dir, "", unix.MS_BIND, ""); err != nil {
+		if err := bindGuestDir(root, target, "/", strings.TrimPrefix(rpc.Workspace, "/"), !image, 0); err != nil {
 			return err
 		}
 	}
@@ -190,20 +177,34 @@ func runImageCommand(raw string, image bool) error {
 		return err
 	}
 	if p != nil {
-		var cachePaths []string
+		var writableDirs []string
+		if !image {
+			writableDirs = append(writableDirs, "/var/tmp")
+		}
 		var caches []rpc.GuestCache
 		if raw := os.Getenv("LIKEDOCKER_HELPER_CACHES"); raw != "" {
 			if err := json.Unmarshal([]byte(raw), &caches); err != nil {
 				return err
 			}
 			for _, c := range caches {
-				cachePaths = append(cachePaths, "/cache/"+c.Tool)
+				writableDirs = append(writableDirs, "/cache/"+c.Tool)
 			}
 		}
-		if err := p.ValidateMasks(os.Getenv("LIKEDOCKER_IMAGE_WRITABLE") == "1", request.WorkspaceAt, cachePaths); err != nil {
+		if err := p.ValidateMasks(!image || os.Getenv("LIKEDOCKER_IMAGE_WRITABLE") == "1", request.WorkspaceAt, writableDirs); err != nil {
 			return err
 		}
-		if err := policy.MaskReadPaths(p.DenyRead, request.WorkspaceAt); err != nil {
+		denied, alias := p.DenyRead, request.WorkspaceAt
+		if installing && image {
+			alias = ""
+			denied = nil
+			for _, name := range p.DenyRead {
+				if strings.HasPrefix(name, "/workspace/") || strings.HasPrefix(name, "/home/sandbox/") || strings.HasPrefix(name, "/tmp/") {
+					continue
+				}
+				denied = append(denied, name)
+			}
+		}
+		if err := policy.MaskReadPaths(denied, alias); err != nil {
 			return err
 		}
 	}

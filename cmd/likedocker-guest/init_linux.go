@@ -52,7 +52,14 @@ func guestInit() error {
 	shutdown := make(chan *os.File, 1)
 	go func() {
 		oob := make([]byte, unix.CmsgSpace(4))
-		_, n, _, _, e := unix.Recvmsg(pair[0], make([]byte, 1), oob, unix.MSG_CMSG_CLOEXEC)
+		var n int
+		var e error
+		for {
+			_, n, _, _, e = unix.Recvmsg(pair[0], make([]byte, 1), oob, unix.MSG_CMSG_CLOEXEC)
+			if !errors.Is(e, unix.EINTR) {
+				break
+			}
+		}
 		if e != nil || n == 0 {
 			return
 		}
@@ -225,7 +232,14 @@ func shutdownGuest(reply *os.File) error {
 		}
 		if err == nil {
 			// The client closes this one-shot connection after reading Content-Length.
-			_, _ = unix.Poll([]unix.PollFd{{Fd: int32(reply.Fd()), Events: unix.POLLIN | unix.POLLRDHUP}}, 2000)
+			deadline := time.Now().Add(2 * time.Second)
+			fds := []unix.PollFd{{Fd: int32(reply.Fd()), Events: unix.POLLRDHUP}}
+			for remaining := time.Until(deadline); remaining > 0; remaining = time.Until(deadline) {
+				_, e := unix.Poll(fds, int((remaining+time.Millisecond-1)/time.Millisecond))
+				if !errors.Is(e, unix.EINTR) {
+					break
+				}
+			}
 		}
 		reply.Close()
 	}

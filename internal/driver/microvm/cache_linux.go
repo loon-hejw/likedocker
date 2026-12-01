@@ -21,6 +21,13 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 	if spec == nil || len(spec.CacheMounts) == 0 {
 		return run(ctx)
 	}
+	// The guest has one disk sized for one complete set of checkouts.
+	select {
+	case s.cacheSlot <- struct{}{}:
+		defer func() { <-s.cacheSlot }()
+	case <-ctx.Done():
+		return result, ctx.Err()
+	}
 	guest := s.machine.guest
 	digest := func(path string) (string, error) {
 		r, err := guest.Call(ctx, rpc.Request{Op: rpc.OpCacheDigest, Path: path})
@@ -65,6 +72,9 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 	}
 	result, err = run(rpc.WithGuestCaches(ctx, mounts))
 	if err != nil || result.ExitCode != 0 || result.TimedOut {
+		return result, err
+	}
+	if err = cache.CheckLockfiles(); err != nil {
 		return result, err
 	}
 	for i, e := range cache.Entries {

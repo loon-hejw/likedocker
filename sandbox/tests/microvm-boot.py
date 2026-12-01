@@ -48,7 +48,7 @@ def measure(args, template, pid1):
         sock = directory / "guest.sock"
         boot_args = "console=ttyS0 reboot=k panic=1 pci=off quiet random.trust_cpu=on"
         if os.uname().machine == "aarch64":
-            boot_args = "keep_bootcon " + boot_args
+            boot_args = "keep_bootcon " + boot_args.replace("ttyS0", "ttyAMA0")
         if pid1:
             boot_args += " init=/usr/local/bin/likedocker-guest"
         config = {"boot-source": {"kernel_image_path": str(args.kernel.resolve()), "boot_args": boot_args},
@@ -69,7 +69,8 @@ def measure(args, template, pid1):
         config_file = directory / "vm.json"
         config_file.write_text(json.dumps(config))
         samples = []
-        for iteration in range(args.iterations):
+        boots = max(args.iterations, 2) if args.clone_after_stop else args.iterations
+        for iteration in range(boots):
             sock.unlink(missing_ok=True)
             with tempfile.TemporaryFile() as console:
                 started = time.monotonic()
@@ -85,7 +86,8 @@ def measure(args, template, pid1):
                                     console.seek(0)
                                     raise RuntimeError(console.read()[-4096:].decode(errors="replace"))
                                 time.sleep(0.01)
-                        samples.append(round((time.monotonic() - started) * 1000, 1))
+                        if iteration < args.iterations:
+                            samples.append(round((time.monotonic() - started) * 1000, 1))
                         if pid1:
                             program = """from pathlib import Path as P
 import os, sys, time

@@ -83,6 +83,7 @@ func (c Config) Start(id string) error {
 }
 
 type supervisor struct {
+	cacheSlot  chan struct{}
 	retireWarm bool
 	config     Config
 	store      *Store
@@ -269,7 +270,7 @@ func (s *supervisor) serve() error {
 			return install(ctx, r)
 		}
 		return control(ctx, r)
-	}, http.HandlerFunc(s.branchWorkspace))
+	}, adminOps.httpHandler(http.HandlerFunc(s.branchWorkspace)))
 	s.task.State = taskstate.Running
 	s.task.Binding = false
 	if err = save(s.store.task(s.task.ID), s.task); err != nil {
@@ -289,7 +290,17 @@ func (s *supervisor) serve() error {
 			req.reply <- err
 			if err != nil {
 				s.retireWarm = true
-				return errors.Join(err, m.stop())
+				var stopErr error
+				select {
+				case <-m.done:
+					stopErr = m.waitErr
+				default:
+					stopErr = m.stop()
+				}
+				if s.reply != nil {
+					return stopErr
+				}
+				return errors.Join(err, stopErr)
 			}
 			tools = fresh
 		case s.reply = <-stops:

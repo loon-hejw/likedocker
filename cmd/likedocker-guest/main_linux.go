@@ -44,6 +44,11 @@ func asUser(c *exec.Cmd) {
 
 type installContext struct{}
 
+type guestGate struct {
+	sync.RWMutex
+	closing bool
+}
+
 func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc.GuestImage, proxyAddress string, stdout, stderr io.Writer) (rpc.Result, error) {
 	p := activePolicy.Load()
 	if err := p.CheckEnv(req.Env); err != nil {
@@ -184,7 +189,7 @@ func workspaceFile(op, path string) error {
 		check = p.PermitsRead
 	}
 	if op == rpc.OpCacheDigest {
-		digest, err := cachemount.FileDigest(rpc.Workspace, check)(path)
+		digest, err := cachemount.FileDigest(context.Background(), rpc.Workspace, check)(path)
 		if err != nil {
 			return err
 		}
@@ -285,6 +290,25 @@ func serve() error {
 		if err = unix.Mount("/dev/"+cacheDevice, guestCacheBase, "ext4", unix.MS_NODEV|unix.MS_NOSUID|unix.MS_NOEXEC, ""); err != nil {
 			return fmt.Errorf("mount dependency cache disk: %w", err)
 		}
+		var bytes, inodes uint64
+		for _, arg := range fields {
+			key, v, _ := strings.Cut(arg, "=")
+			if key != "likedocker.cache-bytes" && key != "likedocker.cache-inodes" {
+				continue
+			}
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return err
+			}
+			if key == "likedocker.cache-bytes" {
+				bytes = n
+			} else {
+				inodes = n
+			}
+		}
+		if err := cachemount.CheckCapacity(guestCacheBase, bytes, inodes); err != nil {
+			return err
+		}
 		if err = os.Chmod(guestCacheBase, 0700); err != nil {
 			return err
 		}
@@ -298,9 +322,22 @@ func serve() error {
 	if image != nil {
 		image.Writable = writable
 	}
-	var toolsInFlight sync.RWMutex
+	var toolsInFlight guestGate
 	var writableExec sync.Mutex
 	server := rpc.NewServer(func(ctx context.Context, req rpc.Request) (rpc.Result, error) {
+		if req.Op == rpc.OpInstall || req.Op == rpc.OpShutdown {
+			toolsInFlight.Lock()
+			defer toolsInFlight.Unlock()
+		} else {
+			toolsInFlight.RLock()
+			defer toolsInFlight.RUnlock()
+		}
+		if toolsInFlight.closing {
+			return rpc.Result{}, errors.New("VM stopping")
+		}
+		if req.Op == rpc.OpShutdown {
+			toolsInFlight.closing = true
+		}
 		if req.Op == rpc.OpInstall {
 			if !install || image == nil {
 				return rpc.Result{}, errors.New("package installation is disabled")
@@ -308,12 +345,8 @@ func serve() error {
 			if err := rpc.ValidatePackages(req.Args); err != nil {
 				return rpc.Result{}, err
 			}
-			toolsInFlight.Lock()
-			defer toolsInFlight.Unlock()
 			return runTool(context.WithValue(ctx, installContext{}, true), rpc.StageCommand{Args: req.Args, WorkingDir: "/"}, cg, image, proxyAddress, nil, nil)
 		}
-		toolsInFlight.RLock()
-		defer toolsInFlight.RUnlock()
 		if writable && req.Op == rpc.OpExec {
 			writableExec.Lock()
 			defer writableExec.Unlock()
@@ -393,9 +426,33 @@ func serve() error {
 		// Also drain a cancelled vsock call until its guest process has exited.
 		toolsInFlight.Lock()
 		defer toolsInFlight.Unlock()
+		if toolsInFlight.closing {
+			http.Error(w, "VM stopping", 503)
+			return
+		}
 		projectFiles(w, r)
 	}), stageServer(&toolsInFlight, cg, image, proxyAddress))
-	server.Handler = rpc.WithGuestCacheRoutes(server.Handler, http.HandlerFunc(guestCacheTransfer))
+	server.Handler = rpc.WithGuestCacheRoutes(server.Handler, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			toolsInFlight.Lock()
+			defer toolsInFlight.Unlock()
+		} else {
+			toolsInFlight.RLock()
+			defer toolsInFlight.RUnlock()
+		}
+		if toolsInFlight.closing {
+			http.Error(w, "VM stopping", 503)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			events, e := os.ReadFile(filepath.Join(cg, "policy-workloads", "cgroup.events"))
+			if !errors.Is(e, os.ErrNotExist) && (e != nil || !strings.Contains(string(events), "populated 0\n")) {
+				http.Error(w, "workloads have not drained", 409)
+				return
+			}
+		}
+		guestCacheTransfer(w, r)
+	}))
 	return server.Serve(hostOnly{l})
 }
 

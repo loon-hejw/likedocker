@@ -95,7 +95,7 @@ type Set struct {
 	detach     func() error
 }
 
-func FileDigest(workspace string, permitted func(string) bool) func(string) (string, error) {
+func FileDigest(ctx context.Context, workspace string, permitted func(string) bool) func(string) (string, error) {
 	return func(path string) (string, error) {
 		root, err := os.OpenRoot(workspace)
 		if err != nil {
@@ -108,8 +108,34 @@ func FileDigest(workspace string, permitted func(string) bool) func(string) (str
 		}
 		defer f.Close()
 		h := sha256.New()
-		_, err = io.Copy(h, f)
-		return hex.EncodeToString(h.Sum(nil)), err
+		st, err := f.Stat()
+		if err != nil {
+			return "", err
+		}
+		if st.Size() > safefs.MaxFile {
+			return "", errors.New("dependency lockfile exceeds 8 MiB")
+		}
+		r := io.LimitReader(f, safefs.MaxFile+1)
+		var buf [32768]byte
+		var size int
+		for {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			n, err := r.Read(buf[:])
+			size += n
+			if size > safefs.MaxFile {
+				return "", errors.New("dependency lockfile exceeds 8 MiB")
+			}
+			h.Write(buf[:n])
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return "", err
+			}
+		}
+		return hex.EncodeToString(h.Sum(nil)), nil
 	}
 }
 
@@ -157,23 +183,11 @@ func acquire(ctx context.Context, base string, scope Scope, mounts []Mount, dige
 	if len(mounts) == 0 {
 		return s, nil
 	}
-	entryLimit, err := storage.ByteLimit("LIKEDOCKER_CACHE_ENTRY_BYTES", MaxEntryBytes)
+	plan, err := Plan(mounts)
 	if err != nil {
 		return nil, err
 	}
-	nodeLimit, err := storage.ByteLimit("LIKEDOCKER_CACHE_NODE_BYTES", 16<<30)
-	if err != nil {
-		return nil, err
-	}
-	tenantLimit, err := storage.ByteLimit("LIKEDOCKER_CACHE_TENANT_BYTES", 4<<30)
-	if err != nil {
-		return nil, err
-	}
-	// Reserve one checkout and one incoming or outgoing generation per tool.
-	s.EntryBytes = min(entryLimit, MaxEntryBytes, tenantLimit/(2*int64(len(mounts))+1), nodeLimit/(2*int64(len(mounts))+1))
-	if s.EntryBytes <= 0 {
-		return nil, errors.New("insufficient cache checkout budget")
-	}
+	s.EntryBytes = plan.EntryBytes
 	owner := fmt.Sprintf("%x", sha256.Sum256([]byte(scope.Tenant)))
 	var names []string
 	ordered := slices.Clone(mounts)
@@ -191,9 +205,9 @@ func acquire(ctx context.Context, base string, scope Scope, mounts []Mount, dige
 		names = append(names, name)
 		s.Entries = append(s.Entries, Lease{Mount: m, digest: sum, key: filepath.Join(base, name)})
 	}
-	budget := storage.CacheBudget{Root: base, Node: nodeLimit, Tenant: tenantLimit, Cleanup: recoverScratch}
+	budget := storage.CacheBudget{Root: base, Node: plan.Node, Tenant: plan.Tenant, EntryLimit: plan.EntryBytes, Cleanup: recoverScratch}
 	for {
-		s.hold, err = budget.Reserve(owner, names, 2*s.EntryBytes*int64(len(mounts)))
+		s.hold, err = budget.Reserve(owner, names, plan.ReserveBytes)
 		if !errors.Is(err, storage.ErrCacheBusy) {
 			break
 		}
@@ -218,7 +232,7 @@ func acquire(ctx context.Context, base string, scope Scope, mounts []Mount, dige
 		return nil, err
 	}
 	if mounted {
-		s.detach, err = mountScratch(ctx, hold.Dir, s.checkout, s.EntryBytes*int64(len(mounts)))
+		s.detach, err = mountScratch(ctx, hold.Dir, s.checkout, plan)
 		if err != nil {
 			return nil, err
 		}
@@ -276,9 +290,25 @@ func (e Lease) restore(limit int64) error {
 	if err != nil {
 		return err
 	}
+	st, err := obj.Stat()
+	if err != nil {
+		return errors.Join(err, obj.Close())
+	}
+	if st.Size() > limit {
+		return obj.Close()
+	}
 	h := sha256.New()
 	err = filetree.UnpackLimited(io.TeeReader(obj, h), e.Dir, Format, limit)
-	if err = errors.Join(err, obj.Close()); err != nil {
+	if closeErr := obj.Close(); closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	if errors.Is(err, filetree.ErrArchiveLimit) {
+		if err := filetree.RemoveTree(e.Dir); err != nil {
+			return err
+		}
+		return os.Mkdir(e.Dir, 0700)
+	}
+	if err != nil {
 		return err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != head {
@@ -307,16 +337,28 @@ func (s *Set) Close() error {
 	return err
 }
 
+func (s *Set) CheckLockfiles() error {
+	for _, entry := range s.Entries {
+		if entry.Mode != "locked" {
+			continue
+		}
+		sum, err := s.digest(entry.Lockfile)
+		if err != nil {
+			return err
+		}
+		if sum != entry.digest {
+			return fmt.Errorf("dependency lockfile %s changed during execution", entry.Lockfile)
+		}
+	}
+	return nil
+}
+
 func (s *Set) Publish() error {
+	if err := s.CheckLockfiles(); err != nil {
+		return err
+	}
 	for _, entry := range s.Entries {
 		if entry.Mode == "locked" {
-			sum, err := s.digest(entry.Lockfile)
-			if err != nil {
-				return err
-			}
-			if sum != entry.digest {
-				return fmt.Errorf("dependency lockfile %s changed during execution", entry.Lockfile)
-			}
 			if err := entry.publish(s.EntryBytes); err != nil {
 				return err
 			}
@@ -360,4 +402,46 @@ func (e Lease) publish(limit int64) error {
 		}
 	}
 	return nil
+}
+
+// DiskPlan covers both the on-disk heads and the peak temporary space needed
+// for a checkout and publication. ImageBytes includes ext4 formatting costs.
+type DiskPlan struct{ EntryBytes, DataBytes, ImageBytes, ReserveBytes, Inodes, Node, Tenant int64 }
+
+func Plan(mounts []Mount) (DiskPlan, error) {
+	var p DiskPlan
+	n := int64(len(mounts))
+	if n == 0 {
+		return p, errors.New("cache plan requires mounts")
+	}
+	entry, err := storage.ByteLimit("LIKEDOCKER_CACHE_ENTRY_BYTES", MaxEntryBytes)
+	if err != nil {
+		return p, err
+	}
+	p.Node, err = storage.ByteLimit("LIKEDOCKER_CACHE_NODE_BYTES", 16<<30)
+	if err != nil {
+		return p, err
+	}
+	p.Tenant, err = storage.ByteLimit("LIKEDOCKER_CACHE_TENANT_BYTES", 4<<30)
+	if err != nil {
+		return p, err
+	}
+	var writers int64
+	for _, m := range mounts {
+		if m.Mode == "locked" {
+			writers++
+		}
+	}
+	format := (128 + n*32) << 20
+	metadata := (n + 1) * 65536
+	room := min(p.Node, p.Tenant) - format - 2*metadata
+	p.EntryBytes = min(entry, MaxEntryBytes, room/(2*n+writers))
+	if p.EntryBytes < 1 {
+		return p, errors.New("insufficient cache checkout budget")
+	}
+	p.DataBytes = n * p.EntryBytes
+	p.ImageBytes = (p.DataBytes + format) &^ 4095
+	p.ReserveBytes = p.ImageBytes + writers*p.EntryBytes + metadata
+	p.Inodes = n*filetree.MaxArchiveEntries + 32
+	return p, nil
 }

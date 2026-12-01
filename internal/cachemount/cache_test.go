@@ -24,7 +24,7 @@ func TestGenerationsScopeAndWriterLock(t *testing.T) {
 	scope := Scope{Tenant: "red", Owner: "alice", Project: "sample", Runtime: "python3"}
 	mount := Mount{Tool: "pip", Mode: "locked", Lockfile: "requirements.txt"}
 	acquire := func(ctx context.Context, scope Scope, m Mount) (*Set, error) {
-		return Acquire(ctx, base, scope, []Mount{m}, FileDigest(ws, nil))
+		return Acquire(ctx, base, scope, []Mount{m}, FileDigest(t.Context(), ws, nil))
 	}
 	open := func(scope Scope, m Mount) *Set {
 		t.Helper()
@@ -88,7 +88,7 @@ func TestOverwrittenGenerationAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, value := range []string{"a", "b"} {
-		s, err := Acquire(t.Context(), base, Scope{Project: "p"}, []Mount{{Tool: "gomod", Mode: "locked", Lockfile: "go.sum"}}, FileDigest(ws, nil))
+		s, err := Acquire(t.Context(), base, Scope{Project: "p"}, []Mount{{Tool: "gomod", Mode: "locked", Lockfile: "go.sum"}}, FileDigest(t.Context(), ws, nil))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -122,7 +122,7 @@ func TestMountedCacheCapacity(t *testing.T) {
 	if err := os.Mkdir(tree, 0700); err != nil {
 		t.Fatal(err)
 	}
-	detach, err := mountScratch(t.Context(), dir, tree, budget)
+	detach, err := mountScratch(t.Context(), dir, tree, DiskPlan{ImageBytes: budget, DataBytes: 48 << 20, Inodes: 4096})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,5 +141,53 @@ func TestMountedCacheCapacity(t *testing.T) {
 	size := int64(fs.Blocks) * int64(fs.Bsize)
 	if size <= 0 || size > budget {
 		t.Fatalf("filesystem capacity %d exceeds budget %d", size, budget)
+	}
+}
+
+func TestMultiMountBudgetFitsWarmGenerations(t *testing.T) {
+	for _, modes := range [][]string{{"locked", "locked"}, {"locked", "locked", "locked"}, {"readonly", "locked", "readonly"}} {
+		var mounts []Mount
+		var writers int64
+		for _, mode := range modes {
+			mounts = append(mounts, Mount{Mode: mode})
+			if mode == "locked" {
+				writers++
+			}
+		}
+		p, err := Plan(mounts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := int64(len(mounts))
+		committed := n * (p.EntryBytes + 65536)
+		if p.ReserveBytes+committed > min(p.Node, p.Tenant) || p.DataBytes != n*p.EntryBytes || p.Inodes < n*100000 || p.ReserveBytes-p.ImageBytes-writers*p.EntryBytes > 1<<20 {
+			t.Fatalf("budget for %v: %+v", modes, p)
+		}
+	}
+}
+
+func TestFileDigestLimitsAndCancellation(t *testing.T) {
+	ws := t.TempDir()
+	f, err := os.Create(filepath.Join(ws, "lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err = f.Truncate((8 << 20) + 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = FileDigest(t.Context(), ws, nil)("lock"); err == nil {
+		t.Fatal("accepted oversized lockfile")
+	}
+	if err = f.Truncate(8 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = FileDigest(t.Context(), ws, nil)("lock"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err = FileDigest(ctx, ws, nil)("lock"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 }

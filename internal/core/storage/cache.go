@@ -12,17 +12,19 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hejw/likedocker/internal/core/filetree"
 	"golang.org/x/sys/unix"
 )
 
+var ErrCacheCapacity = errors.New("node or tenant cache budget exhausted")
 var ErrCacheBusy = errors.New("cache capacity reserved by another operation")
 
 // CacheBudget accounts for committed generations and the maximum growth of active writers.
 type CacheBudget struct {
-	Root         string
-	Node, Tenant int64
-	Idle         time.Duration
-	Cleanup      func(string) error
+	Root                     string
+	Node, Tenant, EntryLimit int64
+	Idle                     time.Duration
+	Cleanup                  func(string) error
 }
 type reservation struct {
 	Tenant string
@@ -55,7 +57,7 @@ func (h *CacheHold) Close() error {
 		return errors.Join(err, h.lock.Close())
 	}
 	defer guard.Close()
-	return errors.Join(os.RemoveAll(h.Dir), h.lock.Close())
+	return errors.Join(filetree.RemoveTree(h.Dir), h.lock.Close())
 }
 
 // Sweep also reclaims expired scopes on workers receiving no new uploads.
@@ -83,11 +85,11 @@ func (b CacheBudget) Reserve(tenant string, keys []string, n int64) (*CacheHold,
 	}
 	lock, err := Lock(filepath.Join(dir, "lock"), false, 0700)
 	if err != nil {
-		return nil, errors.Join(err, os.RemoveAll(dir))
+		return nil, errors.Join(err, filetree.RemoveTree(dir))
 	}
 	h := &CacheHold{dir, lock}
 	if err = WriteJSON(filepath.Join(dir, "reservation"), reservation{tenant, keys, n}, 0700, 0600); err != nil {
-		return nil, errors.Join(err, os.RemoveAll(dir), lock.Close())
+		return nil, errors.Join(err, filetree.RemoveTree(dir), lock.Close())
 	}
 	return h, nil
 }
@@ -107,7 +109,8 @@ func (b CacheBudget) collect(tenant string, keys []string, request int64) error 
 	for _, k := range keys {
 		active[k] = true
 	}
-	overlap := false
+	var releasableNode, releasableTenant int64
+	held := map[string]bool{}
 	nodeBytes, tenantBytes := request, request
 	for _, e := range entries {
 		if !strings.HasPrefix(e.Name(), ".hold-") {
@@ -127,7 +130,7 @@ func (b CacheBudget) collect(tenant string, keys []string, request int64) error 
 				err = b.Cleanup(dir)
 			}
 			if err == nil {
-				err = os.RemoveAll(dir)
+				err = filetree.RemoveTree(dir)
 			}
 			lock.Close()
 			if err != nil {
@@ -147,14 +150,14 @@ func (b CacheBudget) collect(tenant string, keys []string, request int64) error 
 		if err != nil {
 			return err
 		}
+		releasableNode += r.Bytes
 		nodeBytes += r.Bytes
 		if r.Tenant == tenant {
 			tenantBytes += r.Bytes
+			releasableTenant += r.Bytes
 		}
 		for _, k := range r.Keys {
-			if slices.Contains(keys, k) {
-				overlap = true
-			}
+			held[k] = true
 			active[k] = true
 		}
 	}
@@ -198,7 +201,15 @@ func (b CacheBudget) collect(tenant string, keys []string, request int64) error 
 		if item.tenant == tenant {
 			tenantBytes += item.size
 		}
-		if !active[item.name] && !strings.HasPrefix(item.name, "checkout-") {
+		ours := slices.Contains(keys, item.name)
+		if held[item.name] && !ours {
+			releasableNode += item.size
+			if item.tenant == tenant {
+				releasableTenant += item.size
+			}
+		}
+		oversized := ours && !held[item.name] && b.EntryLimit > 0 && item.size > b.EntryLimit+65536
+		if (!active[item.name] || oversized) && !strings.HasPrefix(item.name, "checkout-") {
 			idle = append(idle, item)
 		}
 	}
@@ -224,7 +235,7 @@ func (b CacheBudget) collect(tenant string, keys []string, request int64) error 
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		err = os.RemoveAll(path)
+		err = filetree.RemoveTree(path)
 		if lock != nil {
 			lock.Close()
 		}
@@ -237,10 +248,10 @@ func (b CacheBudget) collect(tenant string, keys []string, request int64) error 
 		}
 	}
 	if nodeBytes > b.Node || tenantBytes > b.Tenant {
-		if overlap {
+		if nodeBytes-releasableNode <= b.Node && tenantBytes-releasableTenant <= b.Tenant {
 			return ErrCacheBusy
 		}
-		return errors.New("node or tenant cache budget exhausted")
+		return ErrCacheCapacity
 	}
 	return nil
 }

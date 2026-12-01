@@ -24,18 +24,33 @@ type toolServer struct {
 	active sync.WaitGroup
 }
 
+func (t *toolServer) admit() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	t.active.Add(1)
+	return true
+}
 func (t *toolServer) handler(next rpc.Handler) rpc.Handler {
 	return func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
-		t.mu.Lock()
-		if t.closed {
-			t.mu.Unlock()
+		if !t.admit() {
 			return rpc.Result{}, errors.New("task is stopping")
 		}
-		t.active.Add(1)
-		t.mu.Unlock()
 		defer t.active.Done()
 		return next(ctx, r)
 	}
+}
+func (t *toolServer) httpHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !t.admit() {
+			http.Error(w, "task is stopping", http.StatusServiceUnavailable)
+			return
+		}
+		defer t.active.Done()
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (t *toolServer) stopAccepting() {
@@ -83,6 +98,9 @@ func (s *supervisor) startTools(ctx context.Context) (*toolServer, error) {
 }
 
 func (s *supervisor) listenTools(revisions snapshot.Backend) (*toolServer, error) {
+	if s.task.Spec != nil && len(s.task.Spec.CacheMounts) != 0 {
+		s.cacheSlot = make(chan struct{}, 1)
+	}
 	listener, err := netutil.PrivateListener(filepath.Join(s.local, "tools.sock"), s.uid)
 	if err != nil {
 		return nil, err
@@ -188,11 +206,14 @@ func (s *supervisor) toolHandler(revisions snapshot.Backend) rpc.Handler {
 			defer mutations.Unlock()
 		}
 		if r.Op == rpc.OpExec {
-			r.Env = nil
-			r.WorkingDir = ""
 			if s.task.Spec != nil {
-				r.Env = s.task.Spec.Env
-				r.WorkingDir = s.task.Spec.WorkingDir
+				r.Env = append(append([]string(nil), s.task.Spec.Env...), r.Env...)
+				if r.WorkingDir == "" {
+					r.WorkingDir = s.task.Spec.WorkingDir
+				}
+				if err := s.task.Spec.Policy.CheckEnv(r.Env); err != nil {
+					return rpc.Result{}, err
+				}
 			}
 			return s.withCaches(ctx, func(ctx context.Context) (rpc.Result, error) { return guest.Call(ctx, r) })
 		}

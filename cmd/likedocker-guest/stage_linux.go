@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"sync"
 
 	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -32,7 +31,7 @@ func stageFile(args []string) error {
 	return errors.New("invalid stage operation")
 }
 
-func stageServer(lock *sync.RWMutex, group string, image *rpc.GuestImage, proxyAddress string) http.Handler {
+func stageServer(lock *guestGate, group string, image *rpc.GuestImage, proxyAddress string) http.Handler {
 	handler := rpc.StageHandler{
 		Import: func(ctx context.Context, r io.Reader, limit int64) error {
 			dir, err := os.MkdirTemp(filepath.Dir(rpc.Workspace), ".stage-")
@@ -74,6 +73,10 @@ func stageServer(lock *sync.RWMutex, group string, image *rpc.GuestImage, proxyA
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lock.Lock()
 		defer lock.Unlock()
+		if lock.closing {
+			http.Error(w, "VM stopping", http.StatusServiceUnavailable)
+			return
+		}
 		h := handler
 		if r.Method == http.MethodPut {
 			limit, err := strconv.ParseInt(r.Header.Get(rpc.StageLimitHeader), 10, 64)

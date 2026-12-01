@@ -117,3 +117,76 @@ func TestWarmBindingListenerFailureRetiresPreparedWorkspace(t *testing.T) {
 		}
 	}
 }
+
+func TestInterruptedWarmImportClosesPreparation(t *testing.T) {
+	for _, cause := range []string{"stop", "exit", "cancel"} {
+		t.Run(cause, func(t *testing.T) {
+			const key = "123456789abcdef012345678"
+			st := &Store{path: t.TempDir()}
+			if err := os.Mkdir(st.task(key), 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := driver.Spec{ID: key, Tenant: "tenant", Owner: "owner", Workspace: &workspace.Ref{Tenant: "tenant", Owner: "owner", Name: "project"}}
+			source := target.WarmSource()
+			entered, left := make(chan struct{}), make(chan struct{})
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := rpc.Serve(l, func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+				close(entered)
+				<-ctx.Done()
+				close(left)
+				return rpc.Result{}, ctx.Err()
+			}, nil)
+			defer srv.Close()
+			exited := make(chan struct{})
+			m := &machine{done: exited, guest: rpc.NewClient(func(ctx context.Context) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr().String())
+			})}
+			s := &supervisor{store: st, task: Task{ID: key, Spec: &source, ClusterManaged: true}, machine: m}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			stops := make(chan chan error, 1)
+			reply := make(chan error, 1)
+			go func() {
+				_, e := s.bindTools(bindingRequest{ctx: ctx, spec: target}, &toolServer{server: &http.Server{}}, stops)
+				done <- e
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("import never started")
+			}
+			switch cause {
+			case "stop":
+				stops <- reply
+			case "exit":
+				close(exited)
+			case "cancel":
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("interrupted import succeeded")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("import did not stop")
+			}
+			select {
+			case <-left:
+			case <-time.After(2 * time.Second):
+				t.Fatal("guest import still active")
+			}
+			if (s.reply == reply) != (cause == "stop") {
+				t.Fatal("stop response ownership")
+			}
+			disk, err := st.load(key)
+			if err != nil || !disk.Binding || disk.Spec.Tenant != target.Tenant {
+				t.Fatal("interrupted assignment was reusable", err)
+			}
+		})
+	}
+}

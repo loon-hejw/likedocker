@@ -234,7 +234,6 @@ func (b *Backend) Merge(ctx context.Context, child string) (*workspace.Report, e
 	if err != nil {
 		return nil, err
 	}
-	defer base.Close()
 	return workspace.MergeFork(ctx, base, m.forkView(t), m.forkView(parent))
 }
 

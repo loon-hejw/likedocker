@@ -7,13 +7,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 
+	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/diskquota"
 	"golang.org/x/sys/unix"
 )
 
 func CheckScratch() error {
 	if os.Geteuid() == 0 {
+		for _, tool := range []string{"mke2fs", "mount"} {
+			if _, err := exec.LookPath(tool); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	if err := unix.Access("/dev/fuse", unix.R_OK|unix.W_OK); err != nil {
@@ -27,12 +34,13 @@ func CheckScratch() error {
 	return nil
 }
 
-func mountScratch(ctx context.Context, dir, target string, bytes int64) (func() error, error) {
-	if bytes%(1<<30) == 0 && diskquota.Supported(target) {
+func mountScratch(ctx context.Context, dir, target string, plan DiskPlan) (func() error, error) {
+	bytes := plan.ImageBytes
+	if bytes%(1<<30) == 0 && (bytes>>30)*65536 >= plan.Inodes && diskquota.Supported(target) {
 		if err := diskquota.Assign(target, int(bytes>>30)); err != nil {
 			return nil, err
 		}
-		return func() error { return diskquota.Remove(target, func() error { return os.RemoveAll(target) }) }, nil
+		return func() error { return diskquota.Remove(target, func() error { return filetree.RemoveTree(target) }) }, nil
 	}
 	image := filepath.Join(dir, "scratch.ext4")
 	f, err := os.OpenFile(image, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -43,7 +51,7 @@ func mountScratch(ctx context.Context, dir, target string, bytes int64) (func() 
 		return nil, err
 	}
 	rootOwner := fmt.Sprintf("root_owner=%d:%d", os.Geteuid(), os.Getegid())
-	if out, err := exec.CommandContext(ctx, "mke2fs", "-E", rootOwner, "-q", "-t", "ext4", "-m", "0", "-N", "100000", "-F", image).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "mke2fs", "-E", rootOwner, "-q", "-t", "ext4", "-m", "0", "-N", strconv.FormatInt(plan.Inodes, 10), "-b", "4096", "-F", image).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("create bounded cache disk: %w: %s", err, out)
 	}
 	if os.Geteuid() != 0 {
@@ -53,14 +61,29 @@ func mountScratch(ctx context.Context, dir, target string, bytes int64) (func() 
 	} else if out, err := exec.CommandContext(ctx, "mount", "-t", "ext4", "-o", "loop,nosuid,nodev", image, target).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("mount bounded cache disk: %w: %s", err, out)
 	}
+	if err := CheckCapacity(target, uint64(plan.DataBytes), uint64(plan.Inodes-32)); err != nil {
+		return nil, errors.Join(err, recoverScratch(dir))
+	}
 	return func() error { return recoverScratch(dir) }, nil
+}
+
+// CheckCapacity verifies the usable filesystem after formatting and mounting.
+func CheckCapacity(path string, bytes, inodes uint64) error {
+	var fs unix.Statfs_t
+	if err := unix.Statfs(path, &fs); err != nil {
+		return err
+	}
+	if fs.Bavail*uint64(fs.Bsize) < bytes || fs.Ffree < inodes {
+		return fmt.Errorf("insufficient formatted cache capacity: need %d bytes and %d inodes, have %d and %d", bytes, inodes, fs.Bavail*uint64(fs.Bsize), fs.Ffree)
+	}
+	return nil
 }
 
 func recoverScratch(dir string) error {
 	target := filepath.Join(dir, "tree")
 	if _, err := os.Stat(filepath.Join(dir, "scratch.ext4")); errors.Is(err, os.ErrNotExist) {
 		if diskquota.Supported(target) {
-			return diskquota.Remove(target, func() error { return os.RemoveAll(target) })
+			return diskquota.Remove(target, func() error { return filetree.RemoveTree(target) })
 		}
 		return nil
 	} else if err != nil {

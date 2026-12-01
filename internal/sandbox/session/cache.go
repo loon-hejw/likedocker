@@ -18,7 +18,7 @@ func (m *Manager) run(ctx context.Context, dir string, t Task, opts execution, r
 		ws = filepath.Join(dir, "workspace")
 	}
 	w := t.Workload
-	cache, err := cachemount.AcquireMounted(ctx, filepath.Join(filepath.Dir(m.tasksDir), "dependency-caches"), w.Spec.CacheScope(m.version+"/"+filepath.Base(w.ImageRoot)), w.Spec.CacheMounts, cachemount.FileDigest(ws, w.Spec.Policy.PermitsRead))
+	cache, err := cachemount.AcquireMounted(ctx, filepath.Join(filepath.Dir(m.tasksDir), "dependency-caches"), w.Spec.CacheScope(m.version+"/"+filepath.Base(w.ImageRoot)), w.Spec.CacheMounts, cachemount.FileDigest(ctx, ws, w.Spec.Policy.PermitsRead))
 	if err != nil {
 		return result, err
 	}

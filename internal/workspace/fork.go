@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -29,15 +30,18 @@ func (d Directory) Install(_ context.Context, in *os.File, _ string) error {
 }
 
 // MergeFork applies the child's changes since the immutable fork point to the
-// parent's current draft. Its published revision and private dependencies stay local.
-func MergeFork(ctx context.Context, forkPoint *os.File, child, parent View) (*Report, error) {
+// parent's current draft. It consumes and closes forkPoint after indexing the baseline.
+func MergeFork(ctx context.Context, forkPoint io.ReadCloser, child, parent View) (*Report, error) {
 	tmp, err := os.MkdirTemp("", "likedocker-fork-merge-")
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, forkPoint.Close())
 	}
 	defer filetree.RemoveTree(tmp)
 	base, err := unpackTree(forkPoint, tmp)
-	if err != nil {
+	if err = errors.Join(err, forkPoint.Close()); err != nil {
+		return nil, err
+	}
+	if err = filetree.RemoveTree(base.dir); err != nil {
 		return nil, err
 	}
 	read := func(view View) (tree, string, error) {
@@ -45,6 +49,7 @@ func MergeFork(ctx context.Context, forkPoint *os.File, child, parent View) (*Re
 		if err != nil {
 			return tree{}, "", err
 		}
+		defer os.Remove(f.Name())
 		defer f.Close()
 		rev, err := view.Export(ctx, f)
 		if err != nil {
