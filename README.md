@@ -44,6 +44,8 @@ sudo ./bin/native/likedocker rm "$container_id"
 
 Restricted classic services reserve a separate block of 65,536 IDs from both `/etc/subuid` and `/etc/subgid` for each container. Delegate ranges to `root` or `likedocker` outside the sandbox image range 100000–165535. Named volumes use idmapped mounts so independently mapped services can share data. For legacy services using host UID 65534, stop the service and migrate or export its private upper layer and volume ownership before recreating it. Existing task data is retained on a migration error.
 
+Restricted named volumes use a reserved 65,536-ID backing range in addition to each service range. The store and volume management directories require mode 0700. Stop every consumer of a legacy volume, then run `likedocker volume migrate NAME`. Migration verifies and copies data, clears file privilege bits and capabilities, and keeps the original under `volumes/.retired/`. For the historical nobody layout, confirm the mapping using `--legacy-nobody`. A volume binds to one privilege class on first use.
+
 ## Files, permissions and network access
 
 - **Writable OCI roots.** Add `--writable-root` at creation to give a Linux `container` or `microvm` sandbox its own OverlayFS upper layer. Ordinary commands run as UID 1000 and follow the image’s file permissions. On a node configured for guest package installation, also pass `--allow-package-install` to enable `sandbox install` in that microVM. [Guest setup and package installation](sandbox/README.md#可写-oci-根盘与磁盘配额)

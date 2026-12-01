@@ -193,6 +193,8 @@ func bindVolumes(rootfs string, mounts []volume.Mount) error {
 				defer ns.Close()
 			}
 			err = bindMappedVolume(m.Source, target, ns)
+		} else if os.Getenv("LIKEDOCKER_RESTRICTED") == "1" {
+			err = bindRestrictedHost(m.Source, target)
 		} else {
 			err = unix.Mount(m.Source, fmt.Sprintf("/proc/self/fd/%d", target.Fd()), "", unix.MS_BIND|unix.MS_REC, "")
 		}
@@ -202,4 +204,17 @@ func bindVolumes(rootfs string, mounts []volume.Mount) error {
 		}
 	}
 	return nil
+}
+
+func bindRestrictedHost(source string, target *os.File) error {
+	fd, err := unix.OpenTree(unix.AT_FDCWD, source, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_RECURSIVE)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	attr := unix.MountAttr{Attr_set: unix.MOUNT_ATTR_NODEV | unix.MOUNT_ATTR_NOSUID}
+	if err = unix.MountSetattr(fd, "", unix.AT_EMPTY_PATH|unix.AT_RECURSIVE, &attr); err != nil {
+		return err
+	}
+	return unix.MoveMount(fd, "", int(target.Fd()), "", unix.MOVE_MOUNT_F_EMPTY_PATH|unix.MOVE_MOUNT_T_EMPTY_PATH)
 }

@@ -1,5 +1,4 @@
-// Package volume manages named data volumes and resolves -v mount specs into
-// bind-mount sources/targets.
+// Package volume manages named data volumes and resolves -v mount specs.
 package volume
 
 import (
@@ -8,105 +7,172 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 
 	"github.com/hejw/likedocker/internal/core/storage"
 )
 
-// DefaultRoot is the default on-disk location, matching the other stores.
 const DefaultRoot = storage.DefaultRoot
 
-// Store manages named volumes under <root>/volumes/<name>/.
-type Store struct {
-	Root string
-}
+type Store struct{ Root string }
 
-// NewStore returns a Store rooted at the given directory.
-func NewStore(root string) *Store {
-	return &Store{Root: root}
-}
+func NewStore(root string) *Store   { return &Store{Root: root} }
+func DefaultStore() *Store          { return NewStore(DefaultRoot) }
+func (s *Store) volumesDir() string { return filepath.Join(s.Root, "volumes") }
 
-// DefaultStore returns a Store rooted at DefaultRoot.
-func DefaultStore() *Store {
-	return &Store{Root: DefaultRoot}
-}
-
-func (s *Store) volumesDir() string {
-	return filepath.Join(s.Root, "volumes")
-}
-
-// Path returns the directory backing the named volume.
-func (s *Store) Path(name string) string {
-	return filepath.Join(s.volumesDir(), name)
-}
+// Path is a stable volume identifier. Only its data subdirectory is mounted.
+func (s *Store) Path(name string) string   { return filepath.Join(s.volumesDir(), ".v2", name) }
+func (s *Store) legacy(name string) string { return filepath.Join(s.volumesDir(), name) }
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
-// checkedPath accepts only direct volume directories, including a new name.
-func (s *Store) checkedPath(name string) (string, error) {
+func (s *Store) Lock() (*os.File, error) {
+	if err := storage.PrivateStateRoot(s.Root); err != nil {
+		return nil, err
+	}
+	for _, dir := range []string{s.volumesDir(), filepath.Join(s.volumesDir(), ".v2")} {
+		if err := storage.PrivateDirectory(dir); err != nil {
+			return nil, err
+		}
+	}
+	return storage.Lock(filepath.Join(s.volumesDir(), ".lock"), false, 0700)
+}
+
+func directory(path string) (bool, error) {
+	st, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !st.IsDir() {
+		return false, fmt.Errorf("expected a physical directory: %s", path)
+	}
+	return true, nil
+}
+
+func (s *Store) Create(name string) error {
 	if !validName.MatchString(name) {
-		return "", fmt.Errorf("invalid volume name %q", name)
+		return fmt.Errorf("invalid volume name %q", name)
+	}
+	lock, err := s.Lock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return s.create(name)
+}
+
+func (s *Store) create(name string) error {
+	old, err := directory(s.legacy(name))
+	if err != nil {
+		return err
+	}
+	if old {
+		return fmt.Errorf("legacy volume %q requires offline volume migrate", name)
+	}
+	exists, err := directory(s.Path(name))
+	if err != nil {
+		return err
+	}
+	if exists {
+		return storage.PrivateDirectory(s.Path(name))
+	}
+	return os.Mkdir(s.Path(name), 0700)
+}
+
+type ownership struct {
+	Class    string
+	UID, GID int
+}
+
+// Attach resolves current and historical named-volume identifiers under the store lock.
+func (s *Store) Attach(source string, restricted bool, uid, gid int) (string, error) {
+	name := filepath.Base(source)
+	if !validName.MatchString(name) || (source != s.Path(name) && source != s.legacy(name)) {
+		return "", fmt.Errorf("invalid named volume source %q", source)
+	}
+	if err := s.create(name); err != nil {
+		return "", err
+	}
+	want := ownership{Class: "privileged"}
+	if restricted {
+		if uid < 65536 || gid < 65536 {
+			return "", errors.New("restricted volume requires subordinate owners")
+		}
+		want = ownership{"restricted", uid, gid}
 	}
 	path := s.Path(name)
-	info, err := os.Lstat(path)
+	meta := filepath.Join(path, "owners.json")
+	data := filepath.Join(path, "data")
+	var found ownership
+	err := storage.ReadJSON(meta, &found)
 	if errors.Is(err, os.ErrNotExist) {
-		return path, nil
+		// No payload can access data until the ownership record is durable.
+		if err = os.Mkdir(data, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		if _, err = directory(data); err != nil {
+			return "", err
+		}
+		if err = os.Chown(data, want.UID, want.GID); err != nil {
+			return "", err
+		}
+		err = storage.WriteJSON(meta, want, 0700, 0600)
+	} else if err == nil && found != want {
+		return "", fmt.Errorf("volume %q has incompatible ownership or privilege class", name)
 	}
 	if err != nil {
 		return "", err
 	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("volume %q is not a directory", name)
+	if ok, err := directory(data); !ok || err != nil {
+		return "", fmt.Errorf("volume %q has no physical data directory", name)
 	}
-	return path, nil
+	return data, nil
 }
 
-// Create makes the named volume's directory. It is idempotent.
-func (s *Store) Create(name string) error {
-	path, err := s.checkedPath(name)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(s.volumesDir(), 0755); err != nil {
-		return err
-	}
-	if err := os.Mkdir(path, 0755); errors.Is(err, os.ErrExist) {
-		_, err = s.checkedPath(name)
-		return err
-	} else if err != nil {
-		return fmt.Errorf("create volume %q: %w", name, err)
-	}
-	return nil
-}
-
-// List returns the names of all volumes, sorted. A missing volumes/ dir means
-// none.
 func (s *Store) List() ([]string, error) {
-	entries, err := os.ReadDir(s.volumesDir())
+	if _, err := os.Stat(s.volumesDir()); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	lock, err := s.Lock()
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("list volumes: %w", err)
+		return nil, err
 	}
+	defer lock.Close()
 	var names []string
-	for _, e := range entries {
-		if e.IsDir() {
-			names = append(names, e.Name())
+	for _, dir := range []string{s.volumesDir(), filepath.Dir(s.Path("volume"))} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if e.IsDir() && validName.MatchString(e.Name()) {
+				names = append(names, e.Name())
+			}
 		}
 	}
-	sort.Strings(names)
-	return names, nil
+	slices.Sort(names)
+	return slices.Compact(names), nil
 }
 
-// Remove deletes a named volume and its data.
 func (s *Store) Remove(name string) error {
-	path, err := s.checkedPath(name)
+	if !validName.MatchString(name) {
+		return fmt.Errorf("invalid volume name %q", name)
+	}
+	lock, err := s.Lock()
 	if err != nil {
 		return err
 	}
-	if err := os.RemoveAll(path); err != nil {
-		return fmt.Errorf("remove volume %q: %w", name, err)
+	defer lock.Close()
+	if old, err := directory(s.legacy(name)); err != nil {
+		return err
+	} else if old {
+		return fmt.Errorf("legacy volume %q requires offline migration", name)
 	}
-	return nil
+	if _, err = directory(s.Path(name)); err != nil {
+		return err
+	}
+	return os.RemoveAll(s.Path(name))
 }

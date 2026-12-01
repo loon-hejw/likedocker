@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 
+	"github.com/hejw/likedocker/internal/runtime"
 	"github.com/hejw/likedocker/internal/volume"
 	"github.com/spf13/cobra"
 )
@@ -55,6 +56,12 @@ func addVolumeCommands(rootCmd *cobra.Command, root string) {
 		},
 	}
 
+	var nobody bool
+	migrate := &cobra.Command{Use: "migrate <name>", Short: "Migrate a stopped legacy volume to restricted subordinate ownership", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		return runtime.MigrateVolume(cmd.Context(), root, args[0], nobody)
+	}}
+	migrate.Flags().BoolVar(&nobody, "legacy-nobody", false, "translate legacy host owner 65534 to container root")
+	volumeCmd.AddCommand(migrate)
 	volumeCmd.AddCommand(volumeCreateCmd)
 	volumeCmd.AddCommand(volumeLsCmd)
 	volumeCmd.AddCommand(volumeRmCmd)

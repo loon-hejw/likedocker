@@ -8,10 +8,12 @@
 #   docker build -t likedocker:latest .
 #
 # Run a nested likedocker (needs --privileged so cgroup2 is mounted):
-#   docker run --rm --privileged likedocker:latest run --image alpine:latest -- echo hi
-FROM alpine:latest
+#   docker run --rm --privileged likedocker:latest run --image alpine:3.24.4 -- echo hi
+FROM alpine:3.24.4
 
-RUN apk add --no-cache iptables util-linux
+RUN apk add --no-cache iptables util-linux && \
+    echo root:200000:655360 >> /etc/subuid && \
+    echo root:200000:655360 >> /etc/subgid
 
 COPY likedocker /usr/local/bin/likedocker
 COPY LICENSE /usr/share/licenses/likedocker/LICENSE

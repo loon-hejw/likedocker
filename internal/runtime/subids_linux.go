@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -58,6 +59,16 @@ func allocateServiceIDs(container string) (serviceIDs, error) {
 	if err != nil {
 		return ids, err
 	}
+	return reserveIDs(dir)
+}
+
+const volumeReservation = "@named-volumes-v2"
+
+func reserveIDs(dir string) (serviceIDs, error) {
+	var ids serviceIDs
+	if err := storage.PrivateStateRoot(storage.DefaultRoot); err != nil {
+		return ids, err
+	}
 	state := filepath.Join(storage.DefaultRoot, "service-subids")
 	guard, err := storage.Lock(filepath.Join(state, "lock"), false, 0700)
 	if err != nil {
@@ -74,11 +85,9 @@ func allocateServiceIDs(container string) (serviceIDs, error) {
 	}
 	usedUID, usedGID := map[int]bool{}, map[int]bool{}
 	for name, r := range leases {
-		if _, e := os.Stat(name); errors.Is(e, os.ErrNotExist) {
+		if _, e := os.Stat(name); name != volumeReservation && errors.Is(e, os.ErrNotExist) {
 			delete(leases, name)
 			continue
-		} else if e != nil {
-			return ids, e
 		}
 		usedUID[r.UID], usedGID[r.GID] = true, true
 	}
@@ -139,7 +148,7 @@ func HoldMapping() error {
 	return err
 }
 
-func volumeUserNS(ids serviceIDs) (*os.File, error) {
+func volumeUserNS(ids, backing serviceIDs) (*os.File, error) {
 	rd, wr, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -148,7 +157,10 @@ func volumeUserNS(ids serviceIDs) (*os.File, error) {
 	defer wr.Close()
 	cmd := exec.Command("/proc/self/exe", MappingHelper)
 	cmd.Stdin = rd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWUSER, UidMappings: serviceMap(ids.UID), GidMappings: serviceMap(ids.GID), GidMappingsEnableSetgroups: false, Credential: &syscall.Credential{NoSetGroups: true}, Pdeathsig: syscall.SIGKILL}
+	cmd.Env = []string{}
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWUSER, UidMappings: []syscall.SysProcIDMap{{ContainerID: backing.UID, HostID: ids.UID, Size: userns.ImageCount}}, GidMappings: []syscall.SysProcIDMap{{ContainerID: backing.GID, HostID: ids.GID, Size: userns.ImageCount}}, GidMappingsEnableSetgroups: false, Credential: &syscall.Credential{Uid: uint32(backing.UID), Gid: uint32(backing.GID), Groups: []uint32{}, NoSetGroups: true}, Pdeathsig: syscall.SIGKILL}
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -173,7 +185,7 @@ func bindMappedVolume(source string, target, ns *os.File) error {
 	if err := unix.Fstat(tree, &backing); err != nil {
 		return err
 	}
-	if backing.Uid == 65534 && backing.Gid == 65534 {
+	if backing.Uid < 65536 || backing.Gid < 65536 {
 		return fmt.Errorf("named volume %s has legacy service ownership; migrate its owners before use with subordinate IDs", source)
 	}
 	attr := unix.MountAttr{Attr_set: unix.MOUNT_ATTR_IDMAP | unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV, Userns_fd: uint64(ns.Fd())}

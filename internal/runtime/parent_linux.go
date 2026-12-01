@@ -17,6 +17,7 @@ import (
 	"github.com/hejw/likedocker/internal/image"
 	"github.com/hejw/likedocker/internal/network"
 	"github.com/hejw/likedocker/internal/state"
+	"github.com/hejw/likedocker/internal/volume"
 )
 
 // Set the namespace flags at construction so every init command is isolated.
@@ -177,12 +178,15 @@ func startContainer(st *state.Store, spec ContainerSpec, ops startupOps) (string
 		return "", errors.New("invalid assigned container ID")
 	}
 	dir := storage.ContainerDir(st.Root, id)
-	if err = os.MkdirAll(filepath.Dir(dir), 0755); err != nil {
+	if err = storage.PrivateStateRoot(st.Root); err != nil {
+		return "", err
+	}
+	if err = storage.PrivateDirectory(filepath.Dir(dir)); err != nil {
 		return "", err
 	}
 	restarting := false
 	var previousIDs serviceIDs
-	if err = os.Mkdir(dir, 0755); err != nil {
+	if err = os.Mkdir(dir, 0700); err != nil {
 		if spec.ID == "" || !errors.Is(err, os.ErrExist) {
 			return "", err
 		}
@@ -192,6 +196,9 @@ func startContainer(st *state.Store, spec ContainerSpec, ops startupOps) (string
 		}
 		if e = st.Reconcile(old); e != nil {
 			return "", e
+		}
+		if spec.restricted != old.Restricted {
+			return "", errors.New("cannot change privilege class of an existing container")
 		}
 		if old.Status == state.StatusRunning {
 			return id, nil
@@ -303,17 +310,37 @@ func (s *startup) launch(spec ContainerSpec, warnings io.Writer) error {
 		defer ready.Close()
 		defer spec.ready.Close()
 	}
-	if spec.restricted {
-		for _, mount := range spec.Mounts {
-			if mount.Named {
-				spec.volumeNS, err = volumeUserNS(serviceIDs{spec.serviceUID, spec.serviceGID})
+	volumes := volume.NewStore(s.store.Root)
+	var guard *os.File
+	var backing serviceIDs
+	spec.Mounts = append([]volume.Mount(nil), spec.Mounts...)
+	for i, m := range spec.Mounts {
+		if !m.Named {
+			continue
+		}
+		if guard == nil {
+			guard, err = volumes.Lock()
+			if err != nil {
+				reader.Close()
+				return err
+			}
+			defer guard.Close()
+			if spec.restricted {
+				backing, err = reserveIDs(volumeReservation)
+				if err == nil {
+					spec.volumeNS, err = volumeUserNS(serviceIDs{spec.serviceUID, spec.serviceGID}, backing)
+				}
 				if err != nil {
 					reader.Close()
-					return fmt.Errorf("create named volume mapping: %w", err)
+					return err
 				}
 				defer spec.volumeNS.Close()
-				break
 			}
+		}
+		spec.Mounts[i].Source, err = volumes.Attach(m.Source, spec.restricted, backing.UID, backing.GID)
+		if err != nil {
+			reader.Close()
+			return err
 		}
 	}
 	cmd := s.ops.command(spec, c.Rootfs, reader)

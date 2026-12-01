@@ -8,7 +8,7 @@ import (
 
 func TestStorePath(t *testing.T) {
 	s := NewStore("/var/lib/likedocker")
-	if got := s.Path("data"); got != "/var/lib/likedocker/volumes/data" {
+	if got := s.Path("data"); got != "/var/lib/likedocker/volumes/.v2/data" {
 		t.Errorf("Path = %q", got)
 	}
 }

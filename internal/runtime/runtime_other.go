@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"context"
 	"io"
 	"os/exec"
 
@@ -28,3 +29,5 @@ func RunAt(*state.Store, ContainerSpec) (string, error) { return "", ErrRequires
 func ExecWithIO(*state.Store, string, []string, io.Reader, io.Writer, io.Writer) error {
 	return ErrRequiresLinux
 }
+
+func MigrateVolume(context.Context, string, string, bool) error { return ErrRequiresLinux }

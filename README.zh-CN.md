@@ -44,6 +44,8 @@ sudo ./bin/native/likedocker rm "$container_id"
 
 每个受限服务容器从 `/etc/subuid` 和 `/etc/subgid` 各保留一段 65,536 个 ID 的独立范围。宿主需为 `root` 或 `likedocker` 委派范围，并避开沙箱镜像使用的 100000–165535。命名卷通过 idmapped mount 在各容器中呈现正确的文件所有者。使用旧版宿主 UID 65534 的服务，须先停机，迁移或导出私有 upper 层与命名卷中的数据和文件属主，再重新创建容器。
 
+受限命名卷在每个服务的 ID 段之外另保留一个 65,536 ID 的宿主段。状态根和卷管理目录使用 0700。停用旧卷的所有使用者后，运行 `likedocker volume migrate NAME`。迁移校验并复制数据，清除文件特权位和 capabilities，原卷保留在 `volumes/.retired/`。旧 nobody 布局需使用 `--legacy-nobody` 明确映射。首次挂载决定卷的受限或特权类别。
+
 ## 文件、权限与网络
 
 - **可写 OCI 根盘。** 创建 Linux `container` 或 `microvm` 沙箱时加上 `--writable-root`，每个实例都有自己的 OverlayFS 可写层。普通命令以 UID 1000 运行，能写哪些目录取决于镜像内的文件权限。如果节点已配置客机软件包安装功能，创建微虚拟机时再加上 `--allow-package-install`，即可通过 `sandbox install` 安装系统软件包。 [客机配置与软件包安装](sandbox/README.md#可写-oci-根盘与磁盘配额)
