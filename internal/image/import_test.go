@@ -2,6 +2,7 @@ package image
 
 import (
 	"archive/tar"
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -154,5 +155,34 @@ func TestImportRejectsSymlinkTraversalWritableTarget(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(outside, "x")); err == nil {
 		t.Fatal("symlink traversal escaped: outside/x was created")
+	}
+}
+
+func TestExtractRequiresRegularDestination(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "original")
+	if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("original", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	var data bytes.Buffer
+	archive := tar.NewWriter(&data)
+	if err := archive.WriteHeader(&tar.Header{Name: "alias", Mode: 0600, Size: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := archive.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ExtractTar(&data, dir); err == nil {
+		t.Fatal("accepted a symlink as regular output")
+	}
+	got, err := os.ReadFile(file)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("original file %q: %v", got, err)
 	}
 }

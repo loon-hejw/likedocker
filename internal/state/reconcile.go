@@ -1,39 +1,38 @@
 package state
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
 
-// pidAlive reports whether a process with the given pid currently exists.
-// It uses signal 0, which performs error checking without sending a signal.
-func pidAlive(pid int) bool {
-	if pid <= 0 {
-		return false
+// Refresh updates the in-memory status used by listing and inspection.
+func Refresh(c *Container) error {
+	if c.Status != StatusRunning {
+		return nil
 	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	// On Unix, FindProcess always succeeds; Signal(0) probes liveness.
-	err = proc.Signal(syscall.Signal(0))
-	return err == nil
-}
-
-// reconcile updates a container whose recorded status no longer matches reality.
-// A container marked running whose process has died is re-marked exited. It
-// returns true if it changed the container (caller should persist it).
-func reconcile(c *Container) bool {
-	if c.Status == StatusRunning && !pidAlive(c.PID) {
+	if c.PID <= 0 {
 		c.Status = StatusExited
-		return true
+		return nil
 	}
-	return false
+	err := syscall.Kill(c.PID, 0)
+	switch {
+	case err == nil, errors.Is(err, syscall.EPERM):
+		return nil
+	case errors.Is(err, syscall.ESRCH), errors.Is(err, os.ErrProcessDone):
+		c.Status = StatusExited
+		return nil
+	default:
+		return err
+	}
 }
 
-// Reconcile applies reconcile to a container and persists it if changed.
 func (s *Store) Reconcile(c *Container) error {
-	if reconcile(c) {
+	before := c.Status
+	if err := Refresh(c); err != nil {
+		return err
+	}
+	if c.Status != before {
 		return s.Save(c)
 	}
 	return nil

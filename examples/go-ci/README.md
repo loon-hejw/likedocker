@@ -12,8 +12,7 @@ This example exercises the M9 runtime/pipeline features:
   image's configured `PATH`.
 - **/dev nodes** — `go build` needs `/dev/null`; likedocker now creates the
   standard device nodes in every container.
-- **DNS** — likedocker writes `/etc/resolv.conf` + `/etc/hosts`, so stages can
-  resolve hostnames (needed for pushing to a real registry).
+- **Network** — the build runs offline after the toolchain images are pulled. A public registry push uses the workload's filtered HTTP(S) proxy with `--network egress`.
 - **per-stage shell** — kaniko's image has no `/bin/sh`, so the `image` stage
   sets `shell: /busybox/sh` (busybox shipped in kaniko's `:debug` image).
 
@@ -23,7 +22,7 @@ This example exercises the M9 runtime/pipeline features:
 |------|---------|
 | `app/` | the Go module (`main.go`, `main_test.go`, `go.mod`) — no external deps |
 | `Dockerfile` | `FROM scratch` + the static binary; minimal final image |
-| `pipeline.yaml` | the 3-stage pipeline |
+| `pipeline.yaml` | build, test, image and optional registry push |
 
 ## Run (build only, no registry needed)
 
@@ -45,47 +44,16 @@ command line:
 sudo likedocker pipeline run examples/go-ci/pipeline.yaml --context /path/to/src
 ```
 
-Stage changes do **not** write back to the host source. Build artifacts (e.g.
-`app-bin`, `image.tar`) stay in the run's workspace under
-`/var/lib/likedocker/pipelines/<run-id>/workspace/`.
+Add `--keep-workspace` to retain `app-bin` and `image.tar` under the run's `workspace/` directory.
 
-Expected: all three stages pass and the final stage writes
-`/workspace/image.tar` (`--no-push`), ending with `pipeline <id>: success (3 stages)`.
+The image stage writes `/workspace/image.tar`. With no registry credentials in the example context, the last stage prints `Skipping registry push`.
 
-## Push to a real registry
+## Push to a public registry
 
-The committed pipeline builds with `--no-push` so it needs no credentials. To
-actually push, change the `image` stage in `pipeline.yaml`:
+1. Copy the example context into a private working directory. Place a registry-scoped Docker credential file at `.docker/config.json` in that copy. For Docker Hub, use the `auths` key `https://index.docker.io/v1/`. For another registry, use its host name, such as `registry.example.com`. Run this context only with a worker trusted with the credential.
+2. In a private copy of the pipeline file, change the push stage's `--destination` to your image name. Use the destination's registry name in the Docker config. Remove the example's `--skip-tls-verify` when the registry uses a trusted TLS certificate.
+3. Run the pipeline with filtered outbound HTTP(S) enabled.
 
-1. **Add a credentials file** to the workspace and point kaniko at it. Write
-   `.docker/config.json` (replace `USER`/`TOKEN`; for Docker Hub the registry
-   key is `https://index.docker.io/v1/`, for others use the registry host, e.g.
-   `registry.example.com`) into the source directory that `context:` copies, or
-   create it as an extra step in the `image` stage before invoking the executor.
-   Do **not** commit real credentials.
-
-2. **Tell the image stage where the config is, and push** by setting `env:` and
-   swapping `--no-push --tarPath=...` for `--destination`:
-
-   ```yaml
-     - name: image
-       image: gcr.io/kaniko-project/executor:debug
-       shell: /busybox/sh
-       env:
-         DOCKER_CONFIG: /workspace/.docker
-       steps:
-         - >-
-           /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile
-           --destination=<your-registry>/<your-project>/app:v1
-           --skip-tls-verify
+   ```sh
+   sudo likedocker pipeline run --network egress --context /path/to/private-context /path/to/pipeline.yaml
    ```
-
-   - `--skip-tls-verify` is needed only for registries with a self-signed /
-     internal CA cert; drop it for public registries with valid certs.
-   - If registry access requires a proxy, run the pipeline with it set —
-     likedocker forwards `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` into every stage:
-
-     ```sh
-     sudo HTTPS_PROXY=http://<proxy-host>:<port> likedocker pipeline run examples/go-ci/pipeline.yaml
-     ```
-

@@ -13,7 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hejw/likedocker/sandbox/internal/wire"
+	taskid "github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/rpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -44,11 +45,13 @@ func (c client) call(tool string, args any, out any) error {
 	}
 	return nil
 }
-func (c client) command(script string, seconds int) (wire.Result, error) {
-	var r wire.Result
+
+func (c client) command(script string, seconds int) (rpc.Result, error) {
+	var r rpc.Result
 	e := c.call("exec", map[string]any{"args": []string{"/bin/bash", "-ec", script}, "timeout_seconds": seconds}, &r)
 	return r, e
 }
+
 func (c client) success(script string) error {
 	r, e := c.command(script, 180)
 	if e != nil {
@@ -59,12 +62,13 @@ func (c client) success(script string) error {
 	}
 	return nil
 }
+
 func test(phase, id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
-	command := exec.Command("likedocker-sandbox", "mcp", id)
+	command := exec.Command("likedocker", "sandbox", "--driver", "microvm", "mcp", id)
 	if node := os.Getenv("LIKEDOCKER_LIMA_NODE"); node != "" {
-		command = exec.Command("limactl", "shell", "--workdir=/", node, "--", "/usr/local/bin/likedocker-sandbox", "mcp", id)
+		command = exec.Command("limactl", "shell", "--workdir=/", node, "--", "/usr/local/bin/likedocker", "sandbox", "--driver", "microvm", "mcp", id)
 	}
 	clientInfo := &mcp.Implementation{Name: "likedocker-acceptance", Version: "1"}
 	s, e := mcp.NewClient(clientInfo, nil).Connect(ctx, &mcp.CommandTransport{Command: command}, nil)
@@ -139,7 +143,7 @@ sync`); e != nil {
 			return fmt.Errorf("exit status: %+v %v", r, e)
 		}
 		r, e = c.command("head -c 100000 /dev/zero | tr '\\0' x", 10)
-		if e != nil || !r.Truncated || len(r.Stdout) != wire.MaxOutput {
+		if e != nil || !r.Truncated || len(r.Stdout) != rpc.MaxOutput {
 			return errors.New("output limit failed")
 		}
 		r, e = c.command("(sleep 3; touch stray) & wait", 1)
@@ -164,8 +168,9 @@ node -e 'if (!require("is-number")(42)) process.exit(1)'`)
 		return errors.New("expected fresh, offline, write, offset or read")
 	}
 }
+
 func main() {
-	if len(os.Args) != 3 || !wire.ValidID(os.Args[2]) {
+	if len(os.Args) != 3 || !taskid.Valid(os.Args[2]) {
 		fmt.Fprintln(os.Stderr, "workload fresh|offline|write|offset|read TASK_ID")
 		os.Exit(2)
 	}

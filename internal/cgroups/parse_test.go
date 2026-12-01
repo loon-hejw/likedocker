@@ -1,6 +1,8 @@
 package cgroups
 
-import "testing"
+import (
+	"testing"
+)
 
 func TestParseMemory(t *testing.T) {
 	cases := []struct {
@@ -62,6 +64,14 @@ func TestParseCPUInvalid(t *testing.T) {
 	for _, in := range []string{"", "abc", "%", "-1"} {
 		if _, err := parseCPU(in); err == nil {
 			t.Errorf("parseCPU(%q) expected error, got nil", in)
+		}
+	}
+}
+
+func TestCPUQuotaMustBeRepresentable(t *testing.T) {
+	for _, s := range []string{"NaN", "Inf", "-Inf", "1e308", "0.00000001"} {
+		if _, err := parseCPU(s); err == nil {
+			t.Errorf("accepted quota %q", s)
 		}
 	}
 }

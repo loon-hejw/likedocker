@@ -26,7 +26,9 @@ func iptablesDelete(args []string) error {
 	del := withVerb("-D", args)
 	if out, err := exec.Command("iptables", del...).CombinedOutput(); err != nil {
 		// Deleting a non-existent rule returns non-zero; treat as best-effort.
-		_ = out
+		if !strings.Contains(string(out), "Bad rule") && !strings.Contains(string(out), "does a matching rule exist") {
+			return fmt.Errorf("delete iptables rule: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
 	}
 	return nil
 }

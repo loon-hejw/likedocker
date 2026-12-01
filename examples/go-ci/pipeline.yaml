@@ -2,16 +2,14 @@
 # kaniko, then push it to a registry — all as ordered pipeline stages sharing
 # one workspace.
 #
-# Build only (no registry needed) — drop or comment out the `push` stage, then:
+# To build locally, pull the toolchain images and run with the default network:
 #   sudo likedocker pull golang:alpine
 #   sudo likedocker pull gcr.io/kaniko-project/executor:debug
 #   sudo likedocker pipeline run examples/go-ci/pipeline.yaml
 #
-# Build AND push — supply registry credentials at runtime via $REGISTRY_AUTH
-# (base64 of "user:password"); it is forwarded into the stage like proxy vars
-# and is NEVER committed:
-#   sudo REGISTRY_AUTH=$(printf 'robot:TOKEN' | base64 | tr -d '\n') \
-#     likedocker pipeline run examples/go-ci/pipeline.yaml
+# To enable the optional push, configure its destination and supply a Docker
+# config in a private copy of the context. The README describes the setup.
+#   sudo likedocker pipeline run --network egress --context /path/to/private-context examples/go-ci/pipeline.yaml
 #
 # The workspace is seeded from `context:` (this directory), so app/ and
 # Dockerfile are present without any scaffold step. Override the source dir
@@ -50,13 +48,11 @@ stages:
       # project. The auths key below MUST match the registry host in the
       # --destination flag.
       #
-      # Materialize kaniko's auth file from $REGISTRY_AUTH (base64 of "user:password"),
-      # injected at runtime — see the header comment. The trap removes the credential
-      # when the stage's shell exits (push success OR failure), so it never lingers in
-      # the run's workspace on disk. All steps share one shell, so a trap set here covers
-      # the whole stage.
-      - mkdir -p /workspace/.docker && trap 'rm -rf /workspace/.docker' EXIT
-      - printf '{"auths":{"registry.example.com":{"auth":"%s"}}}' "$REGISTRY_AUTH" > /workspace/.docker/config.json
+      # A private context can supply the config. REGISTRY_AUTH can also be
+      # passed explicitly in this stage's env when using a private pipeline file.
+      - if [ ! -s "$DOCKER_CONFIG/config.json" ] && [ -z "$REGISTRY_AUTH" ]; then echo 'Skipping registry push'; exit 0; fi
+      - mkdir -p "$DOCKER_CONFIG" && trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+      - if [ ! -s "$DOCKER_CONFIG/config.json" ]; then printf '{"auths":{"registry.example.com":{"auth":"%s"}}}' "$REGISTRY_AUTH" > "$DOCKER_CONFIG/config.json"; fi
       # --skip-tls-verify: only needed if your registry uses a self-signed /
       # internal CA cert. Drop it for a registry with a publicly trusted cert.
       - /kaniko/executor --context=/workspace --dockerfile=/workspace/Dockerfile --destination=registry.example.com/your-project/app:v1 --skip-tls-verify

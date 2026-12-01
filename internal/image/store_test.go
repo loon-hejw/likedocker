@@ -1,6 +1,8 @@
 package image
 
-import "testing"
+import (
+	"testing"
+)
 
 func TestStorePaths(t *testing.T) {
 	s := NewStore("/var/lib/likedocker")
@@ -16,9 +18,6 @@ func TestStorePaths(t *testing.T) {
 	}
 	if got := s.LayerPath("abc123"); got != "/var/lib/likedocker/layers/sha256/abc123" {
 		t.Errorf("LayerPath bare hex = %q", got)
-	}
-	if got := s.ContainerDir("abc123"); got != "/var/lib/likedocker/containers/abc123" {
-		t.Errorf("ContainerDir = %q", got)
 	}
 }
 
@@ -38,7 +37,11 @@ func TestParseImageRef(t *testing.T) {
 		{"alpine:", "alpine", "latest"},
 	}
 	for _, c := range cases {
-		name, tag := ParseImageRef(c.ref)
+		ref, err := ParseReference(c.ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name, tag := ref.Repository, ref.Tag
 		if name != c.name || tag != c.tag {
 			t.Errorf("ParseImageRef(%q) = (%q,%q), want (%q,%q)", c.ref, name, tag, c.name, c.tag)
 		}

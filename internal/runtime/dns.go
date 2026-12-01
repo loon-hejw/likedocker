@@ -4,8 +4,9 @@ import (
 	"bufio"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
+
+	"github.com/hejw/likedocker/internal/core/safefs"
 )
 
 // effectiveNameservers returns the host's reachable upstream DNS servers for the
@@ -59,28 +60,29 @@ func writeResolvConf(merged string) error {
 	if len(ns) == 0 {
 		return nil
 	}
-	etc := filepath.Join(merged, "etc")
-	if err := os.MkdirAll(etc, 0755); err != nil {
-		return err
-	}
 	var b strings.Builder
 	for _, s := range ns {
 		b.WriteString("nameserver " + s + "\n")
 	}
-	return os.WriteFile(filepath.Join(etc, "resolv.conf"), []byte(b.String()), 0644)
+	return writeImageConfig(merged, "etc/resolv.conf", b.String())
 }
 
 // writeHosts writes a minimal /etc/hosts into <merged>/etc, mapping localhost
 // and the container's own hostname to its IP.
 func writeHosts(merged, ip, hostname string) error {
-	etc := filepath.Join(merged, "etc")
-	if err := os.MkdirAll(etc, 0755); err != nil {
-		return err
-	}
 	var b strings.Builder
 	b.WriteString("127.0.0.1\tlocalhost\n")
 	if ip != "" && hostname != "" {
 		b.WriteString(ip + "\t" + hostname + "\n")
 	}
-	return os.WriteFile(filepath.Join(etc, "hosts"), []byte(b.String()), 0644)
+	return writeImageConfig(merged, "etc/hosts", b.String())
+}
+
+func writeImageConfig(merged, path, contents string) error {
+	root, err := os.OpenRoot(merged)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return safefs.WriteFile(root, path, []byte(contents))
 }

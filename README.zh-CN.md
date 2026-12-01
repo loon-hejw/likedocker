@@ -10,9 +10,19 @@ cgroup v2 资源限制、桥接网络、卷、OCI 镜像拉取、一个小型 CI
 > 定位是教学,但能干真活:它能拉取并运行真实的 OCI 镜像(Alpine、golang、
 > kaniko 等),用流水线构建容器镜像,甚至能跑在 **Docker 里面**。
 
-大模型工具使用独立的 `likedocker-sandbox` 命令。Linux ARM64 和 AMD64 离线包同时提供免 KVM 的原生进程沙箱和使用远程系统盘的 Firecracker 微虚拟机。Apple Silicon Mac 也提供原生离线包。原生任务自带 Python 虚拟环境和 Node.js，支持文件系统或 S3 工作区快照。同一用户的多个会话还可以按项目保存和同步文件，发生写入冲突时保留各自的草稿。[沙箱运行、存储与 MCP 接入](sandbox/README.md)
+大模型工具、脚本和 MCP 配置统一使用 `likedocker sandbox` 管理沙箱。Linux ARM64 和 AMD64 离线包同时提供免 KVM 的原生进程沙箱和使用远程系统盘的 Firecracker 微虚拟机。Apple Silicon Mac 也提供原生离线包。原生任务自带 Python 虚拟环境和 Node.js，支持文件系统或 S3 工作区快照。同一用户的多个会话还可以按项目保存和同步文件，发生写入冲突时保留各自的草稿。[沙箱运行、存储与 MCP 接入](sandbox/README.md)
 
-企业部署可使用统一 HTTPS 和 MCP 入口，在多个 Linux/KVM 节点上运行按租户隔离的会话和短作业。[多节点沙箱部署](sandbox/README.md#cluster)
+用 `--policy policy.yaml` 给沙箱和 Pipeline 限制出口域名、绑定宿主凭据并设置命令和资源上限。[策略字段与凭据配置](sandbox/POLICY.md)
+
+通过 `likedocker sandbox --driver container|microvm|native` 选择后端。Linux 的容器和 Firecracker 均可运行 OCI 镜像，macOS 使用 Seatbelt 离线包。Pipeline 支持本机执行和 HTTPS 远程调度，两者均保留阶段间工作区、实时日志和退出码。
+
+```sh
+likedocker sandbox run --driver container --image alpine:latest -- cat /etc/alpine-release
+likedocker pipeline run --driver native pipeline.yaml
+likedocker pipeline run --driver container --server https://ci.example:8443 --ca ca.pem pipeline.yaml
+```
+
+远程执行从 `LIKEDOCKER_TOKEN` 读取凭证。Worker 上报可用驱动、镜像来源和存储 profile，无 KVM 的 Linux 节点也能承接容器任务。[Worker 配置与远程 Pipeline](sandbox/README.md#cluster)
 
 ## 特性一览
 
@@ -42,17 +52,15 @@ likedocker 用新的命名空间 clone flags 重新执行自己的二进制(`/pr
 
 ## 环境要求
 
-- 在 macOS 和 Linux 上原生构建、运行通用测试需要 **Go 1.22+**。
-- 运行容器需要支持 **cgroup v2** 的 **Linux** 主机，以及管理命名空间、挂载和 iptables 的 **root** 权限。
+- 在 macOS 和 Linux 上原生构建、运行通用测试需要 **Go 1.25+**。
+- 运行常驻容器需要支持 **cgroup v2** 的 **Linux** 主机，以及管理命名空间、挂载和 iptables 的 **root** 权限。
 
-状态数据在 `/var/lib/likedocker`(images / layers / containers / volumes /
-pipelines)。
+Linux 将镜像、容器、卷和 Pipeline 记录存放在 `/var/lib/likedocker`。macOS 镜像命令使用 `~/Library/Application Support/likedocker`。两端的 Registry 凭据均位于 `~/.likedocker/config.json`。
 
 ## 构建
 
 ```sh
-mkdir -p bin/native
-go build -o bin/native/likedocker .
+make build-native
 ./bin/native/likedocker --help
 go test ./...
 ```
@@ -60,8 +68,7 @@ go test ./...
 从 Mac 为 ARM64 Linux 主机构建静态二进制可执行以下命令。目标为 x86-64 时使用 `GOARCH=amd64` 和对应的输出目录。
 
 ```sh
-mkdir -p bin/linux-arm64
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/linux-arm64/likedocker .
+make build-linux GOARCH=arm64
 ```
 
 以下示例在保存容器状态的 Linux 主机上执行 `./likedocker`。可在该主机运行 `go build -o likedocker .`，也可以把对应架构的 Linux 产物复制过去。Mac 可以通过 SSH 连接该主机，也可以使用本地 Lima Linux 虚拟机。原生编译、通用测试、命令帮助和 Shell 补全都可直接在 Mac 上运行。
@@ -71,7 +78,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/linux-arm64/likedocker .
 ```sh
 sudo ./likedocker pull alpine:latest
 sudo ./likedocker run --image alpine:latest -- echo hello
-sudo ./likedocker run -d --name web --memory 128m --image nginx:latest -p 8080:80
+sudo ./likedocker pull python:3-alpine
+sudo ./likedocker run -d --name web --memory 128m --image python:3-alpine -p 8080:8080 -- python -m http.server 8080 --directory /tmp
 sudo ./likedocker ps
 sudo ./likedocker logs web
 sudo ./likedocker stop web && sudo ./likedocker rm web
@@ -86,20 +94,25 @@ sudo ./likedocker stop web && sudo ./likedocker rm web
 | `stop` / `rm` / `exec` | 停止 / 删除 / 进入容器 |
 | `pull` / `images` / `rmi` | 拉取 OCI 镜像 / 列表 / 删除 |
 | `image import` | 把 rootfs tar 导入为镜像 |
-| `image prune` | 删除无任何镜像引用的层 |
+| `image prune` | 回收未使用的 OCI 层、rootfs 目录和 ext4 缓存 |
 | `login` / `logout` | 管理仓库凭据 |
 | `volume create/ls/rm` | 管理命名卷 |
+| `sandbox` | 创建、启停和检查会话，运行短作业，通过 MCP 访问工作区 |
+| `server` / `worker` | 启动集群控制面或提供本机可用的隔离驱动 |
 | `pipeline run` | 运行 YAML 定义的 CI 流水线 |
 | `pipeline ls` / `inspect` / `logs` | 列出/查看 run、读取 stage 日志 |
 
+沙箱会话、短作业和 Pipeline 默认使用 `none`。需要公网 HTTP(S) 时显式传入 `--network egress`。常驻容器默认使用 `bridge`，可发布端口。
+
 常用 `run` flag:`--image`、`--memory`、`--cpu`、`--name`、`-d/--detach`、
-`--network bridge|none`、`-p host:container`、`-v name:/path` 或
+`--network bridge|none|egress`、`-p host:container`、`-v name:/path` 或
 `-v /host:/path`、`--privileged`、`--hostname`。
+
+拉取和运行镜像支持带端口的仓库地址、标签和 SHA-256 摘要。`rmi` 接受相同的引用格式。再次拉取时会复用已缓存的镜像层。
 
 ## CI 流水线
 
-流水线是 YAML:有序的 stage,每个跑在容器里,共享一个 `workspace`。宿主源码通过
-`context:` 复制进去;某个 stage 失败即终止;每个 stage 的输出实时打印**并**落盘保存。
+流水线按 YAML 中的顺序执行阶段。所选驱动运行命令，`context:` 指定的源码进入共享工作区。每个阶段的日志实时输出并保存，第一个失败的阶段会终止本次运行。
 
 ```yaml
 image: golang:alpine        # stage 默认镜像
@@ -135,8 +148,8 @@ sudo ./likedocker pipeline logs <run-id> [stage]    # 落盘的 stage 日志
 说明:
 - run 的 `workspace` 默认在结束后删除(只保留 `run.json` 和 `logs/`);加
   `--keep-workspace` 可保留构建产物。
-- kaniko 构建非 `scratch` 基础镜像时要从仓库拉 base,需要时转发代理:
-  `sudo HTTPS_PROXY=... ./likedocker pipeline run ...`。
+
+需要下载依赖的阶段使用 `--network egress`。宿主代理变量只在调用方生效。
 
 ## 私有仓库
 
@@ -154,11 +167,9 @@ sudo ./likedocker pull harbor.example.com/team/app:v1
 
 ## 嵌套 likedocker(`run --privileged`)
 
-likedocker 容器以 root + 全 capability 运行,所以一个 likedocker 容器可以承载另一个。
-对镜像态容器唯一缺的是可写的 cgroup2:`run --privileged` 在容器内把 `cgroup2` 挂到
-`/sys/fs/cgroup`,内层 likedocker 就能建 cgroup(于是内层 `--memory`/`--cpu` 生效)。
+新建常驻容器的业务进程使用独立的用户和 IPC 命名空间。容器内 UID 0 映射到宿主 UID 65534，默认启用 seccomp 白名单、能力清零、`no_new_privs` 和每容器 512 个线程或进程的上限。`likedocker exec` 沿用同一身份和 cgroup。新建命名卷的属主匹配业务进程，宿主绑定目录遵循原有文件权限。
 
-它也能跑在标准容器引擎里。把 likedocker 打成镜像,在 Docker 里跑流水线:
+本地可信操作可以显式使用 `run --privileged` 访问宿主根文件系统或运行嵌套 likedocker。嵌套容器可以通过 `/sys/fs/cgroup` 分配 CPU 和内存配额。下面的示例在 Docker 内构建并运行 Pipeline。
 
 ```dockerfile
 # Dockerfile
@@ -182,18 +193,21 @@ docker run --rm --privileged \
 ## 项目结构
 
 ```
-cmd/                 cobra 命令(run、pull、pipeline …)
-internal/runtime/    re-exec 自举、命名空间、pivot_root、/dev、cgroup 挂载
-internal/image/      内容寻址存储、tar 导入、overlayfs
-internal/registry/   OCI 拉取(go-containerregistry)
-internal/auth/       仓库凭据
-internal/cgroups/    cgroup v2 管理
-internal/network/    bridge / veth / NAT
-internal/volume/     命名卷与 bind 卷
-internal/state/      容器持久化 + 状态对账
-internal/pipeline/   YAML 解析 + 执行器 + run 记录
-examples/            go / python / node / java CI 示例
-docs/superpowers/    各里程碑的 spec 与 plan
+cmd/                 likedocker、likedocker-guest、likedocker-proxy 入口
+internal/cli/        Cobra 命令及平台检查
+internal/driver/     驱动契约和 container、microvm、native 后端
+internal/sandbox/session/   会话生命周期与快照恢复
+internal/runtime/    Linux 常驻容器的命名空间和挂载
+internal/core/       持久化、文件树、进程和并发工具
+internal/image/      OCI 分层、rootfs 缓存和 ext4 物化
+internal/pipeline/   阶段执行、日志和运行记录
+internal/cluster/    调度、Worker 和远程 Pipeline
+internal/rpc/        工具调用和阶段传输
+internal/tools/      MCP 服务
+internal/workspace/  工作区合并
+internal/snapshot/   目录和 S3 存储
+sandbox/             发行脚本和端到端验证
+tests/               依赖门禁与跨驱动契约测试
 ```
 
 ## 里程碑
@@ -215,12 +229,7 @@ docs/superpowers/    各里程碑的 spec 与 plan
 
 ## 局限
 
-likedocker 是学习项目,**不是生产级运行时**:
-
-- 没有 user namespace、seccomp、capability 收紧 —— 容器以真 root + 全 capability 运行。
-- 嵌套 cgroup 暂无 cgroup namespace 隔离。
-- `pull` 没有 `--skip-tls-verify`;tar 解包用的是词法(非 `openat2`)的目录穿越防护。
-- 基于 PID 的生命周期(无 daemon);假设 cgroup v2 与 Linux 宿主。
+Linux 常驻容器依赖宿主 root、cgroup v2 和内核挂载能力。`--privileged` 可用于嵌套运行，适用于可信工作负载。Linux 容器沙箱通过用户命名空间、seccomp 和能力清零限制用户进程，使用资源配额需要 cgroup 委派。Firecracker 要求 KVM。macOS Seatbelt 与宿主共享内核，使用离线运行包，只接受工作区内的工作目录。
 
 ## 许可
 

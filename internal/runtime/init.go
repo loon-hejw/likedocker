@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -69,7 +70,7 @@ func decodeEnvJSON(s string) []string {
 // parseMountsEnv decodes the LIKEDOCKER_MOUNTS env var (a JSON array of volume
 // mounts) passed by the parent. An empty/unset value means no volumes.
 func parseMountsEnv() ([]volume.Mount, error) {
-	raw := os.Getenv("LIKEDOCKER_MOUNTS")
+	raw := os.Getenv(envMounts)
 	if raw == "" {
 		return nil, nil
 	}
@@ -78,4 +79,15 @@ func parseMountsEnv() ([]volume.Mount, error) {
 		return nil, fmt.Errorf("parse mounts: %w", err)
 	}
 	return mounts, nil
+}
+
+func waitForParent(r io.Reader) error {
+	var message [1]byte
+	if _, err := io.ReadFull(r, message[:]); err != nil {
+		return fmt.Errorf("wait for container setup: %w", err)
+	}
+	if message[0] != syncReady {
+		return fmt.Errorf("invalid container setup signal")
+	}
+	return nil
 }

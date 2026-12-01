@@ -1,14 +1,15 @@
 package state
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/hejw/likedocker/internal/core/storage"
 )
 
 // DefaultRoot is the default on-disk location, matching the image store root.
-const DefaultRoot = "/var/lib/likedocker"
+const DefaultRoot = storage.DefaultRoot
 
 // Store reads and writes container metadata under <root>/containers/<id>/.
 type Store struct {
@@ -27,7 +28,7 @@ func DefaultStore() *Store {
 
 // containerDir returns <root>/containers/<id>.
 func (s *Store) containerDir(id string) string {
-	return filepath.Join(s.Root, "containers", id)
+	return storage.ContainerDir(s.Root, id)
 }
 
 // configPath returns the config.json path for a container.
@@ -37,28 +38,23 @@ func (s *Store) configPath(id string) string {
 
 // Save writes the container's config.json, creating its directory if needed.
 func (s *Store) Save(c *Container) error {
-	if err := os.MkdirAll(s.containerDir(c.ID), 0755); err != nil {
-		return fmt.Errorf("create container dir: %w", err)
+	if err := validID(c.ID); err != nil {
+		return err
 	}
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal container: %w", err)
-	}
-	if err := os.WriteFile(s.configPath(c.ID), data, 0644); err != nil {
-		return fmt.Errorf("write config: %w", err)
-	}
-	return nil
+	return storage.WriteJSON(s.configPath(c.ID), c, 0755, 0644)
 }
 
 // Load reads a container's config.json by id.
 func (s *Store) Load(id string) (*Container, error) {
-	data, err := os.ReadFile(s.configPath(id))
-	if err != nil {
-		return nil, fmt.Errorf("load container %q: %w", id, err)
+	if err := validID(id); err != nil {
+		return nil, err
 	}
 	var c Container
-	if err := json.Unmarshal(data, &c); err != nil {
-		return nil, fmt.Errorf("parse container %q: %w", id, err)
+	if err := storage.ReadJSON(s.configPath(id), &c); err != nil {
+		return nil, fmt.Errorf("load container %q: %w", id, err)
+	}
+	if c.ID != id {
+		return nil, fmt.Errorf("container identity mismatch for %q", id)
 	}
 	return &c, nil
 }
@@ -90,8 +86,19 @@ func (s *Store) List() ([]*Container, error) {
 
 // Remove deletes a container's entire directory (config + upper/work/merged).
 func (s *Store) Remove(id string) error {
+	if err := validID(id); err != nil {
+		return err
+	}
 	if err := os.RemoveAll(s.containerDir(id)); err != nil {
 		return fmt.Errorf("remove container %q: %w", id, err)
+	}
+	return nil
+}
+
+// Container IDs are single path components. Older stores also contain human-readable IDs.
+func validID(id string) error {
+	if !filepath.IsLocal(id) || id == "." || filepath.Base(id) != id {
+		return fmt.Errorf("invalid container ID %q", id)
 	}
 	return nil
 }

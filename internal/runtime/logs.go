@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/hejw/likedocker/internal/core/storage"
 )
 
 // logPath returns the combined stdout/stderr log file path for a container.
 func logPath(root, id string) string {
-	return filepath.Join(root, "containers", id, "output.log")
+	return filepath.Join(storage.ContainerDir(root, id), "output.log")
 }
 
 // openLogFile creates/truncates and opens a container's log file for writing.

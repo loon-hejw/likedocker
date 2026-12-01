@@ -1,0 +1,222 @@
+// Package microvm owns VM lifecycle and remote disks on a trusted Linux node.
+package microvm
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"time"
+
+	taskid "github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/core/safefs"
+	"github.com/hejw/likedocker/internal/core/taskstate"
+	"github.com/hejw/likedocker/internal/driver"
+	"github.com/hejw/likedocker/internal/workspace"
+	"golang.org/x/sys/unix"
+)
+
+type Task struct {
+	ForkParent      string         `json:"fork_parent,omitempty"`
+	Spec            *driver.Spec   `json:"workload,omitempty"`
+	ImageKey        string         `json:"image_key,omitempty"`
+	ClusterManaged  bool           `json:"cluster_managed,omitempty"`
+	Workspace       *workspace.Ref `json:"project,omitempty"`
+	Operator        int            `json:"project_operator_uid,omitempty"`
+	ID              string         `json:"id"`
+	Storage         string         `json:"storage"`
+	Arch            string         `json:"arch"`
+	GuestInit       bool           `json:"guest_init,omitempty"`
+	TemplateVersion string         `json:"template_version"`
+	KernelSHA       string         `json:"kernel_sha256"`
+	CPUs            int            `json:"cpus"`
+	Memory          int            `json:"memory_mib"`
+	Disk            int            `json:"disk_gib"`
+	State           string         `json:"state"`
+	Host            string         `json:"host,omitempty"`
+	Failure         string         `json:"failure,omitempty"`
+	Created         time.Time      `json:"created"`
+}
+
+func (s *Store) load(id string) (Task, error) {
+	var t Task
+	if !taskid.Valid(id) {
+		return t, errors.New("invalid task ID")
+	}
+	b, err := os.ReadFile(filepath.Join(s.task(id), "task.json"))
+	if err != nil {
+		return t, err
+	}
+	if err = json.Unmarshal(b, &t); err != nil {
+		return t, err
+	}
+	if t.ID != id {
+		return t, errors.New("invalid task manifest")
+	}
+	return t, nil
+}
+
+func syncPath(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+func save(dir string, t Task) error {
+	return safefs.WriteJSON(dir, "task.json", t)
+}
+
+func (c Config) Find(id string) (*Store, Task, error) {
+	if !taskid.Valid(id) {
+		return nil, Task{}, errors.New("invalid task ID")
+	}
+	var failures []error
+	for p := range c.Profiles {
+		s, err := c.Open(p)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		t, err := s.load(id)
+		if err == nil && t.Storage == p {
+			return s, t, nil
+		}
+		s.Close()
+		if err != nil && !os.IsNotExist(err) {
+			failures = append(failures, err)
+		}
+	}
+	return nil, Task{}, errors.Join(append([]error{fmt.Errorf("task %s not found", id)}, failures...)...)
+}
+
+func (c Config) List() ([]Task, error) {
+	out := []Task{}
+	for p := range c.Profiles {
+		s, err := c.Open(p)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := os.ReadDir(s.path)
+		if err != nil {
+			s.Close()
+			return nil, err
+		}
+		for _, de := range entries {
+			if !taskid.Valid(de.Name()) {
+				continue
+			}
+			t, err := s.load(de.Name())
+			if err != nil {
+				s.Close()
+				return nil, err
+			}
+			out = append(out, t)
+		}
+		s.Close()
+	}
+	slices.SortFunc(out, func(a, b Task) int { return a.Created.Compare(b.Created) })
+	return out, nil
+}
+
+func (s *Store) claim(id string) (Task, *os.File, error) {
+	var t Task
+	f, err := os.OpenFile(filepath.Join(s.task(id), "writer.lock"), os.O_RDWR, 0)
+	if err != nil {
+		return t, nil, err
+	}
+	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		return t, nil, fmt.Errorf("cannot acquire remote writer lock: %w", err)
+	}
+	t, err = s.load(id)
+	if err == nil && t.State != taskstate.Stopped {
+		err = fmt.Errorf("task is %s on %s: %s", t.State, t.Host, t.Failure)
+	}
+	if err != nil {
+		f.Close()
+		return t, nil, err
+	}
+	return t, f, nil
+}
+
+// The backing FD is opened before boot so fsync can report writeback errors
+// from this VM's lifetime, even if another client opens the path later.
+func (s *Store) finish(t Task, disk *os.File, outcome error) error {
+	if outcome == nil {
+		outcome = disk.Sync()
+	}
+	if outcome == nil {
+		backing, err := disk.Stat()
+		current, pathErr := os.Stat(filepath.Join(s.task(t.ID), "root.ext4"))
+		outcome = errors.Join(err, pathErr)
+		if outcome == nil && !os.SameFile(backing, current) {
+			outcome = errors.New("backing disk changed during execution")
+		}
+	}
+	if outcome != nil {
+		t.State, t.Failure = taskstate.Faulted, outcome.Error()
+	} else {
+		t.State, t.Host, t.Failure = taskstate.Stopped, "", ""
+	}
+	return errors.Join(outcome, save(s.task(t.ID), t))
+}
+
+func (c Config) Remove(id string) error {
+	s, _, err := c.Find(id)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	_, lock, err := s.claim(id)
+	if err != nil {
+		return err
+	}
+	retired := filepath.Join(s.path, ".removed-"+id)
+	if err = os.Rename(s.task(id), retired); err != nil {
+		lock.Close()
+		return err
+	}
+	// The task name is gone. Release the lock before unlinking its inode on NFS.
+	if err = lock.Close(); err != nil {
+		return err
+	}
+	if err = os.RemoveAll(retired); err != nil {
+		return err
+	}
+	return s.dir.Sync()
+}
+
+// FinishRemoval resumes cleanup after a worker renamed the task and lost its reply.
+// The active task path is never removed here.
+func (c Config) FinishRemoval(profile, id string) error {
+	if !taskid.Valid(id) {
+		return errors.New("invalid task ID")
+	}
+	s, err := c.Open(profile)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if err = os.RemoveAll(filepath.Join(s.path, ".removed-"+id)); err != nil {
+		return err
+	}
+	return s.dir.Sync()
+}
+
+func OperatorUID() (int, error) {
+	s := os.Getenv("SUDO_UID")
+	if s == "" {
+		return 0, nil
+	}
+	uid, err := strconv.Atoi(s)
+	if err != nil || uid < 0 {
+		return 0, errors.New("invalid operator UID")
+	}
+	return uid, nil
+}

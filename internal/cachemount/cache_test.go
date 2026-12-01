@@ -1,0 +1,106 @@
+package cachemount
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestGenerationsScopeAndWriterLock(t *testing.T) {
+	base, ws := t.TempDir(), t.TempDir()
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lockfile := filepath.Join(ws, "requirements.txt")
+	write(lockfile, "first")
+	scope := Scope{Tenant: "red", Owner: "alice", Project: "sample", Runtime: "python3"}
+	mount := Mount{Tool: "pip", Mode: "locked", Lockfile: "requirements.txt"}
+	acquire := func(ctx context.Context, scope Scope, m Mount) (*Set, error) {
+		return Acquire(ctx, base, scope, []Mount{m}, FileDigest(ws, nil))
+	}
+	open := func(scope Scope, m Mount) *Set {
+		t.Helper()
+		s, err := acquire(t.Context(), scope, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	read := func(s *Set) (string, error) {
+		b, e := os.ReadFile(filepath.Join(s.Entries[0].Dir, "wheel"))
+		return string(b), e
+	}
+	s := open(scope, mount)
+	write(filepath.Join(s.Entries[0].Dir, "wheel"), "old")
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Millisecond)
+	defer cancel()
+	if _, err := acquire(ctx, scope, mount); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if err := s.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(scope, mount)
+	write(filepath.Join(s.Entries[0].Dir, "wheel"), "aborted")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mount.Mode = "readonly"
+	s = open(scope, mount)
+	if v, err := read(s); err != nil || v != "old" {
+		t.Fatal(v, err)
+	}
+	s.Close()
+	for _, sc := range []Scope{{"red", "bob", "sample", "python3"}, {"blue", "alice", "sample", "python3"}, {"red", "alice", "other", "python3"}, {"red", "alice", "sample", "python4"}} {
+		s = open(sc, mount)
+		if _, err := read(s); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("scope reused %v: %v", sc, err)
+		}
+		s.Close()
+	}
+	write(lockfile, "second")
+	s = open(scope, mount)
+	defer s.Close()
+	if _, err := read(s); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
+func TestOverwrittenGenerationAndCleanup(t *testing.T) {
+	base, ws := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.sum"), []byte("lock"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"a", "b"} {
+		s, err := Acquire(t.Context(), base, Scope{Project: "p"}, []Mount{{Tool: "gomod", Mode: "locked", Lockfile: "go.sum"}}, FileDigest(ws, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := s.Entries[0]
+		if err = os.WriteFile(filepath.Join(e.Dir, "module"), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.Publish(); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		generations, err := filepath.Glob(filepath.Join(e.key, "*.tar.gz"))
+		if err != nil || len(generations) != 1 {
+			t.Fatal(generations, err)
+		}
+		if _, err = os.Stat(e.Dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+}

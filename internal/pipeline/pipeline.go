@@ -6,25 +6,29 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/hejw/likedocker/internal/cachemount"
 	"gopkg.in/yaml.v3"
 )
 
 // Pipeline is a parsed pipeline definition.
 type Pipeline struct {
-	Image   string  `yaml:"image"`   // default image for stages that don't override
-	Workdir string  `yaml:"workdir"` // container working dir; defaults to /workspace
-	Shell   string  `yaml:"shell"`   // default shell for stages that don't override
-	Context string  `yaml:"context"` // host source dir copied into the workspace; empty means none
-	Stages  []Stage `yaml:"stages"`
+	CacheProject string  `yaml:"cache_project"`
+	Policy       string  `yaml:"policy"`
+	Image        string  `yaml:"image"`   // default image for stages that don't override
+	Workdir      string  `yaml:"workdir"` // container working dir; defaults to /workspace
+	Shell        string  `yaml:"shell"`   // default shell for stages that don't override
+	Context      string  `yaml:"context"` // host source dir copied into the workspace; empty means none
+	Stages       []Stage `yaml:"stages"`
 }
 
 // Stage is one ordered phase of the pipeline.
 type Stage struct {
-	Name  string            `yaml:"name"`
-	Image string            `yaml:"image"` // optional; overrides Pipeline.Image
-	Shell string            `yaml:"shell"` // optional; overrides Pipeline.Shell
-	Env   map[string]string `yaml:"env"`   // optional; explicit env injected into the stage
-	Steps []string          `yaml:"steps"`
+	CacheMounts []cachemount.Mount `yaml:"cache_mounts"`
+	Name        string             `yaml:"name"`
+	Image       string             `yaml:"image"` // optional; overrides Pipeline.Image
+	Shell       string             `yaml:"shell"` // optional; overrides Pipeline.Shell
+	Env         map[string]string  `yaml:"env"`   // optional; explicit env injected into the stage
+	Steps       []string           `yaml:"steps"`
 }
 
 // defaultWorkdir is used when the pipeline does not specify one.
@@ -41,6 +45,11 @@ func Parse(data []byte) (*Pipeline, error) {
 	}
 	if len(p.Stages) == 0 {
 		return nil, fmt.Errorf("pipeline has no stages")
+	}
+	for _, s := range p.Stages {
+		if err := cachemount.Validate(p.CacheProject, s.CacheMounts); err != nil {
+			return nil, fmt.Errorf("stage %s: %w", s.Name, err)
+		}
 	}
 	return &p, nil
 }

@@ -80,3 +80,30 @@ func TestPruneLayersNoLayersDir(t *testing.T) {
 		t.Errorf("expected empty result, got removed=%v freed=%d", removed, freed)
 	}
 }
+
+func TestPruneWaitsForManifest(t *testing.T) {
+	s := NewStore(t.TempDir())
+	lock, err := s.LockLayers(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	writeLayer(t, s, "pending", nil)
+	writeLayer(t, s, ".tmp-active", nil)
+	done := make(chan error, 1)
+	go func() { _, _, err := s.PruneLayers(); done <- err }()
+	if err := s.WriteImageManifest(ImageManifest{Name: "demo", Tag: "latest", Layers: []string{"sha256:pending"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"pending", ".tmp-active"} {
+		if _, err := os.Stat(s.LayerPath(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

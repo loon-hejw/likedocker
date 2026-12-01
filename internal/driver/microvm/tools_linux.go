@@ -1,0 +1,182 @@
+package microvm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/hejw/likedocker/internal/core/netutil"
+	"github.com/hejw/likedocker/internal/rpc"
+	"github.com/hejw/likedocker/internal/snapshot"
+)
+
+// Close cancels HTTP connections before their handlers finish. Track admitted
+// handlers so the supervisor can keep its writer lock until their disk I/O ends.
+type toolServer struct {
+	server *http.Server
+	mu     sync.Mutex
+	closed bool
+	active sync.WaitGroup
+}
+
+func (t *toolServer) handler(next rpc.Handler) rpc.Handler {
+	return func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+		t.mu.Lock()
+		if t.closed {
+			t.mu.Unlock()
+			return rpc.Result{}, errors.New("task is stopping")
+		}
+		t.active.Add(1)
+		t.mu.Unlock()
+		defer t.active.Done()
+		return next(ctx, r)
+	}
+}
+
+func (t *toolServer) stopAccepting() {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+}
+
+func (t *toolServer) close() {
+	t.stopAccepting()
+	_ = t.server.Close()
+	t.active.Wait()
+}
+
+func (t *toolServer) drain(timeout time.Duration) error {
+	t.stopAccepting()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return t.server.Shutdown(ctx)
+}
+
+func (s *supervisor) startTools() (*toolServer, error) {
+	var revisions snapshot.Backend
+	if s.task.Workspace != nil {
+		var err error
+		revisions, err = s.prepareWorkspace(context.Background())
+		if err != nil {
+			return nil, err
+		}
+	}
+	path, err := netutil.ToolsSocket(s.task.ID)
+	if err != nil {
+		return nil, err
+	}
+	listener, err := netutil.PrivateListener(path, s.uid)
+	if err != nil {
+		return nil, err
+	}
+	tools := &toolServer{}
+	var stage http.Handler
+	if s.task.Spec != nil && s.task.Spec.Mode == "job" {
+		stage = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tools.mu.Lock()
+			if tools.closed {
+				tools.mu.Unlock()
+				http.Error(w, "task is stopping", 409)
+				return
+			}
+			tools.active.Add(1)
+			tools.mu.Unlock()
+			defer tools.active.Done()
+			r.Header.Set(rpc.StageLimitHeader, fmt.Sprint(int64(s.task.Disk)<<30))
+			if r.Method == http.MethodPost && len(s.task.Spec.CacheMounts) > 0 {
+				rpc.StageHandler{Run: s.runCacheStage}.ServeHTTP(w, r)
+				return
+			}
+			s.machine.guest.Stage().Forward(w, r)
+		})
+	}
+	base := s.toolHandler(revisions)
+	taskDir := s.store.task(s.task.ID)
+	observed := func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+		switch r.Op {
+		case rpc.OpLog, rpc.OpLogs:
+			return rpc.ExecutionLogs(taskDir, r)
+		case rpc.OpExec:
+			return rpc.RecordExec(taskDir, func() (rpc.Result, error) { return base(ctx, r) })
+		case rpc.OpTree:
+			r.TreeDeny = nil
+			if s.task.Spec != nil && s.task.Spec.Policy != nil {
+				r.TreeDeny = s.task.Spec.Policy.DenyRead
+			}
+		}
+		return base(ctx, r)
+	}
+	tools.server = rpc.Serve(listener, tools.handler(s.withBranchLease(observed)), nil, stage)
+	return tools, nil
+}
+
+func (s *supervisor) prepareWorkspace(ctx context.Context) (snapshot.Backend, error) {
+	profile := snapshot.Profile{Directory: s.store.path}
+	if configured := s.config.Profiles[s.task.Storage].WorkspaceStorage; configured != nil {
+		profile = *configured
+	}
+	backend, err := profile.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	revisions, err := snapshot.ForWorkspace(backend, *s.task.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	if err = revisions.CheckConditions(ctx); err != nil {
+		return nil, err
+	}
+	guest := s.machine.guest
+	state, err := guest.Call(ctx, rpc.Request{Op: rpc.OpWorkspacePrepare})
+	if err != nil {
+		return nil, fmt.Errorf("prepare workspace (requires a workspace-capable guest template): %w", err)
+	}
+	if state.Stdout == "new" {
+		_, err = rpc.UpdateWorkspace(ctx, revisions, guest, rpc.Request{Op: rpc.WorkspaceSync})
+	}
+	return revisions, err
+}
+
+func (s *supervisor) toolHandler(revisions snapshot.Backend) rpc.Handler {
+	var calls sync.RWMutex
+	enabled := s.task.Workspace != nil
+	managed := s.task.ClusterManaged
+	guest := s.machine.guest
+	return func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+		if r.Op == rpc.OpWorkspaceEnabled {
+			return rpc.Result{Stdout: strconv.FormatBool(enabled)}, nil
+		}
+		if err := r.ValidateTool(); err != nil {
+			return rpc.Result{}, err
+		}
+		if r.IsWorkspace() {
+			if !enabled {
+				return rpc.Result{}, errors.New("create this task with --workspace")
+			}
+			calls.Lock()
+			defer calls.Unlock()
+			return rpc.UpdateWorkspace(ctx, revisions, guest, r)
+		}
+		if managed {
+			calls.Lock()
+			defer calls.Unlock()
+		} else if enabled {
+			calls.RLock()
+			defer calls.RUnlock()
+		}
+		if r.Op == rpc.OpExec {
+			r.Env = nil
+			r.WorkingDir = ""
+			if s.task.Spec != nil {
+				r.Env = s.task.Spec.Env
+				r.WorkingDir = s.task.Spec.WorkingDir
+			}
+			return s.withCaches(ctx, func(ctx context.Context) (rpc.Result, error) { return guest.Call(ctx, r) })
+		}
+		return guest.Call(ctx, r)
+	}
+}

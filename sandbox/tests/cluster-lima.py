@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import json
+import runpy
 import os
 from pathlib import Path
 import secrets
@@ -52,7 +53,7 @@ def stop_process(process):
 
 
 class Node:
-    def __init__(self, lima, name, directory, worker_bin, control_port, tag, guest_bin, profile):
+    def __init__(self, lima, name, directory, worker_bin, control_port, tag, guest_bin, profile, *, driver="microvm", image_cache=None):
         self.lima, self.name = lima, name
         self.host_port, self.local_port, self.uplink = port(), port(), port()
         self.unit = "lksb-pilot-" + tag
@@ -66,6 +67,7 @@ class Node:
                "cpus": 1, "memory_mib": 768, "start_slots": 1,
                "tls": {k: f"{self.remote}/{v}" for k, v in
                        {"cert": name + ".pem", "key": name + ".key", "ca": "ca.pem"}.items()}}
+        cfg.update(drivers=[driver], state_root=self.remote+"/state")
         config = directory / (name + ".json")
         config.write_text(json.dumps(cfg))
         self.shell("sudo", "mkdir", "-m", "0700", self.remote)
@@ -78,8 +80,13 @@ class Node:
                     archive.add(src, arcname=dst)
                 if guest_bin:
                     archive.add(guest_bin, arcname="guest")
+                if image_cache:
+                    archive.add(image_cache, arcname="cache.tgz")
             with bundle.open("rb") as f:
                 self.shell("sudo", "tar", "-xf", "-", "-C", self.remote, stdin=f)
+            if image_cache:
+                self.shell("sudo","mkdir",self.remote+"/state")
+                self.shell("sudo","tar","-xzf",self.remote+"/cache.tgz","-C",self.remote+"/state")
             properties = ["--property=KillMode=process"]
             if guest_bin:
                 self.prepare_template(tag, profile)
@@ -184,8 +191,8 @@ def exercise(apis, nodes, tracked, profile, workspace):
         alice.task(sid,"unknown")
         alice.request("POST",f"{base}/{sid}/call",{"op":"exec","args":["true"]},expected=503)
         other = next(n for key,n in nodes.items() if key != first)
-        attempt = subprocess.run(["limactl","shell","--workdir=/",other.lima,"--","sudo",other.remote+"/worker","start",sid],
-                                 capture_output=True,text=True)
+        launcher=["limactl","shell","--workdir=/",other.lima,"--","sudo",other.remote+"/worker"]
+        attempt=subprocess.run([*launcher,"sandbox","--driver","microvm","start",sid],capture_output=True,text=True)
         assert attempt.returncode != 0 and ("writer lock" in attempt.stderr or "task is running" in attempt.stderr), attempt.stderr
     finally:
         nodes[first].connect()
@@ -203,12 +210,81 @@ def exercise(apis, nodes, tracked, profile, workspace):
 
 
 
+def remote_pipeline(alice, directory, binary, driver, image, storage="local"):
+    run_dir=directory/("pipeline-"+driver)
+    run_dir.mkdir()
+    with contextlib.ExitStack() as cleanup:
+        for key,value in {"LIKEDOCKER_TOKEN":alice.token,"LIKEDOCKER_ROOT":str(run_dir/"coordinator")}.items():
+            old=os.environ.get(key)
+            if old is None: cleanup.callback(os.environ.pop,key,None)
+            else: cleanup.callback(os.environ.__setitem__,key,old)
+            os.environ[key]=value
+        contract=runpy.run_path(str(Path(__file__).resolve().parents[2]/"tests/driver-contract.py"))
+        contract["pipeline"](binary,driver,run_dir,image,storage,["--server",alice.url,"--ca",str(directory/"ca.pem")])
+
+
+def start_native(stack, directory, binary, bundle, control, cpus=1, memory=768):
+    name="node-native"
+    issue(directory,name)
+    listen=f"127.0.0.1:{port()}"
+    cfg={"id":name,"listen":listen,"server":f"https://127.0.0.1:{control}","cpus":cpus,"memory_mib":memory,"start_slots":1,
+         "drivers":["native"],"bundle":str(bundle.resolve()),"state_root":str(directory/"native-state"),
+         "tls":{k:str(directory/v) for k,v in {"ca":"ca.pem","cert":name+".pem","key":name+".key"}.items()}}
+    path=directory/"native.json"
+    path.write_text(json.dumps(cfg))
+    log=stack.enter_context((directory/"native.log").open("w+"))
+    proc=subprocess.Popen([binary,"worker","--config",path],stdout=log,stderr=log)
+    stack.callback(stop_process,proc)
+    return name,"https://"+listen
+
+
+def test_container(apis, node, tracked, directory, binary, db_env, schema):
+    alice, other, _ = apis
+    node.shell("test","!","-e","/dev/kvm")
+    base = "/v1/sandboxes"
+    spec = {"driver":"container","image":"alpine:latest","cpus":0.5,"memory_mib":512,"disk_gib":3}
+    job = alice.request("POST",base,dict(spec,kind="job",args=["cat","/etc/alpine-release"]),"alpine-job",202)["id"]
+    tracked.append((alice,job))
+    result = alice.task(job,"completed")
+    assert result["node_id"]==node.name and result["result"]["exit_code"]==0 and result["result"]["stdout"].strip(),result
+    session = alice.request("POST",base,spec,"container-session",202)["id"]
+    tracked.append((alice,session))
+    ready = alice.task(session,"running")
+    assert ready["node_id"] == node.name and not ready.get("kernel_sha256"), ready
+    assert ready["spec"]["cpus"] == 0.5 and ready["spec"]["network"] == "none", ready
+    other.request("POST",f"{base}/{session}/call",{"op":"read","path":"file"},expected=404)
+    endpoint = f"{base}/{session}/call"
+    alice.request("POST", endpoint, {"op": "exec", "args": ["mkdir", "-p", "/workspace/sub"]})
+    result = alice.request("POST", endpoint, {
+        "op": "exec",
+        "args": ["/bin/sh", "-c", 'printf "%s" "$LABEL" > ../file && pwd'],
+        "working_dir": "/workspace/sub",
+        "env": ["LABEL=owned"],
+    })
+    assert result["exit_code"] == 0 and result["stdout"] == "/workspace/sub\n", result
+    alice.request("POST",f"{base}/{session}/stop",expected=202)
+    alice.task(session,"stopped")
+    alice.request("POST",f"{base}/{session}/start",expected=202)
+    assert alice.task(session,"running")["node_id"]==node.name
+    assert alice.request("POST",f"{base}/{session}/call",{"op":"exec","args":["cat","/workspace/file"]})["stdout"]=="owned"
+    alice.request("DELETE",f"{base}/{session}",expected=202)
+    alice.task(session,"deleted")
+    remote_pipeline(alice,directory,binary,"container","alpine:latest")
+    stage_ids=subprocess.check_output(["psql","-XAt","-c",f"SELECT id FROM {schema}.lksb_tasks WHERE spec->>'kind'='stage'"],env=db_env,text=True).splitlines()
+    stages=[alice.task(key,"deleted") for key in stage_ids]
+    assert len(stages)==3 and all(t["state"]=="deleted" and t["node_id"]==node.name for t in stages),stages
+    print("Verified no-KVM container session, Alpine job, remote Pipeline artifacts, exit and cleanup",flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-bin", required=True, type=Path)
     parser.add_argument("--worker-bin", required=True, type=Path)
     parser.add_argument("--guest-bin", type=Path, help="verify project MCP with a private copy of the node template")
     parser.add_argument("--profile", default="nfs", choices=("nfs", "s3"))
+    parser.add_argument("--native-bundle",type=Path,help="run a local macOS worker using this offline bundle")
+    parser.add_argument("--container-node", help="additional Linux worker without KVM for OCI and remote Pipeline checks")
+    parser.add_argument("--image-cache", type=Path, help="tar.gz of a likedocker image store containing alpine:latest")
     parser.add_argument("--levels", default="1,2", help="comma-separated burst sizes after the recovery test")
     parser.add_argument("nodes", nargs=2)
     args = parser.parse_args()
@@ -240,14 +316,24 @@ def main():
         nodes = {}
         for i,lima in enumerate(args.nodes):
             name = ("node-a","node-b")[i]
-            node = Node(lima,name,directory,args.worker_bin,control,tag,args.guest_bin,args.profile)
+            node = Node(lima,name,directory,args.worker_bin,control,tag,args.guest_bin,args.profile,image_cache=args.image_cache)
             stack.callback(node.close)
             nodes[name] = node
+        if args.container_node:
+            if not args.image_cache:
+                parser.error("--container-node requires --image-cache")
+            extra = Node(args.container_node,"node-container",directory,args.worker_bin,control,tag,None,args.profile,
+                         driver="container",image_cache=args.image_cache)
+            stack.callback(extra.close)
+            nodes[extra.name] = extra
         tokens = [secrets.token_urlsafe(32) for _ in range(3)]
         cfg = {"listen":f"127.0.0.1:{control}", "workers":{k:f"https://127.0.0.1:{v.host_port}" for k,v in nodes.items()},
                "limits":{"per_user":1,"per_tenant":2,"queue":8,"idle_seconds":-1},
                "credentials":{}, "tls":{k:str(directory/v) for k,v in
                    {"cert":"likedocker-server.pem","key":"likedocker-server.key","ca":"ca.pem"}.items()}}
+        if args.native_bundle:
+            name,url=start_native(stack,directory,args.server_bin,args.native_bundle,control)
+            cfg["workers"][name]=url
         for token,(tenant,owner) in zip(tokens,[("red","alice"),("red","other"),("blue","bob")]):
             cfg["credentials"][hashlib.sha256(token.encode()).hexdigest()] = {
                 "tenant":tenant,"owner":owner,"permissions":["read","execute","manage","nodes"]}
@@ -257,21 +343,29 @@ def main():
         stack.callback(sql,"DROP SCHEMA "+schema+" CASCADE")
         log = stack.enter_context((directory/"server.log").open("w+"))
         process = subprocess.Popen([args.server_bin,"server","--config",config],
-                                   env={**os.environ,"LIKEDOCKER_DATABASE_URL":dsn},stdout=log,stderr=log)
+                                   env={**os.environ,"LIKEDOCKER_DATABASE_URL":dsn,"LIKEDOCKER_PILOT_METRICS":"1"},stdout=log,stderr=log)
         stack.callback(stop_process, process)
         apis = [API("https://"+cfg["listen"],directory/"ca.pem",tok) for tok in tokens]
         def ready():
             if process.poll() is not None:
                 raise RuntimeError("control service exited")
             try:
-                return len(apis[0].request("GET","/v1/nodes")) == len(nodes)
+                return len(apis[0].request("GET","/v1/nodes")) == len(cfg["workers"])
             except urllib.error.URLError:
                 return False
         tracked = []
         try:
             until(ready, 45)
-            print("Both KVM workers registered", flush=True)
-            exercise(apis,nodes,tracked,args.profile,tag if args.guest_bin else None)
+            print("Registered workers:", ", ".join(cfg["workers"]), flush=True)
+            if args.container_node:
+                test_container(apis,nodes["node-container"],tracked,directory,args.server_bin,db_env,schema)
+            if args.image_cache and args.guest_bin:
+                remote_pipeline(apis[0],directory,args.server_bin,"microvm","alpine:latest",args.profile)
+                print("Verified remote Firecracker Pipeline with Alpine",flush=True)
+            if args.native_bundle:
+                remote_pipeline(apis[0],directory,args.server_bin,"native","")
+                print("Verified remote macOS native Pipeline",flush=True)
+            exercise(apis,{k:v for k,v in nodes.items() if k!="node-container"},tracked,args.profile,tag if args.guest_bin else None)
         except BaseException:
             log.seek(0)
             print(log.read()[-4000:],flush=True)
@@ -284,6 +378,16 @@ def main():
                 api.task(task,"deleted")
         for n in map(int, args.levels.split(",")):
             sample([apis[0], apis[2]], n, {"storage":args.profile, "cpus":1, "memory_mib":768, "disk_gib":3}, 120)
+        log.flush()
+        lines = Path(log.name).read_text().splitlines()
+        waits = sorted(int(line.rsplit("pilot_advisory_acquire_us=", 1)[1])
+                       for line in lines if "pilot_advisory_acquire_us=" in line)
+        active = [int(line.rsplit("pilot_reconcile_active=", 1)[1])
+                  for line in lines if "pilot_reconcile_active=" in line]
+        if waits and active:
+            print(json.dumps({"lock_samples": len(waits),
+                              "p95_advisory_acquire_us": waits[(95 * len(waits) - 1) // 100],
+                              "peak_reconciles": max(active)}), flush=True)
 
 
 if __name__ == "__main__":

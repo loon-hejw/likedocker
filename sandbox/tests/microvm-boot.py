@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Measure Firecracker launch to guest health using disposable copies of two images."""
+import argparse
+import http.client
+import json
+import math
+import socket
+import statistics
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+
+def call(path, request, timeout):
+    body = json.dumps(request).encode()
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        sock.sendall(b"CONNECT 7000\n")
+        with sock.makefile("rb") as stream:
+            if not stream.readline().startswith(b"OK "):
+                raise ConnectionError("guest is starting")
+        headers = (f"POST /call HTTP/1.0\r\nHost: guest\r\nContent-Type: application/json\r\n"
+                   f"Content-Length: {len(body)}\r\n\r\n")
+        sock.sendall(headers.encode() + body)
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        result = json.loads(response.read())
+        if response.status != 200 or result.get("error"):
+            raise RuntimeError(result)
+        return result
+
+
+def measure(args, template, pid1):
+    with tempfile.TemporaryDirectory(dir=args.tmpdir, prefix="fc-boot-") as name:
+        directory = Path(name)
+        disk = directory / "root.ext4"
+        subprocess.run(["cp", "--sparse=always", "--reflink=auto", "--", template, disk], check=True)
+        disk.chmod(0o600)
+        capacity = args.disk_gib << 30
+        if disk.stat().st_size > capacity:
+            raise ValueError("template exceeds --disk-gib")
+        with disk.open("r+b") as image:
+            image.truncate(capacity)
+        subprocess.run(["resize2fs", "-f", disk], check=True, stdout=subprocess.DEVNULL)
+        sock = directory / "guest.sock"
+        boot_args = "console=ttyS0 reboot=k panic=1 pci=off quiet random.trust_cpu=on"
+        if pid1:
+            boot_args += " init=/usr/local/bin/likedocker-guest"
+        config = {"boot-source": {"kernel_image_path": str(args.kernel.resolve()), "boot_args": boot_args},
+                  "machine-config": {"vcpu_count": 1, "mem_size_mib": 256},
+                  "drives": [{"drive_id": "rootfs", "path_on_host": str(disk), "is_root_device": True,
+                              "is_read_only": False, "cache_type": "Writeback"}],
+                  "vsock": {"guest_cid": 3, "uds_path": str(sock)}}
+        config_file = directory / "vm.json"
+        config_file.write_text(json.dumps(config))
+        samples = []
+        for iteration in range(args.iterations):
+            sock.unlink(missing_ok=True)
+            with tempfile.TemporaryFile() as console:
+                started = time.monotonic()
+                with subprocess.Popen([args.firecracker, "--no-api", "--config-file", config_file],
+                                      stdin=subprocess.DEVNULL, stdout=console, stderr=console) as vm:
+                    try:
+                        while True:
+                            try:
+                                call(sock, {"op": "health"}, 0.15)
+                                break
+                            except (OSError, http.client.HTTPException):
+                                if vm.poll() is not None or time.monotonic() - started > 120:
+                                    console.seek(0)
+                                    raise RuntimeError(console.read()[-4096:].decode(errors="replace"))
+                                time.sleep(0.01)
+                        samples.append(round((time.monotonic() - started) * 1000, 1))
+                        if pid1:
+                            program = """from pathlib import Path as P
+import os, sys, time
+assert os.getuid() == 1000
+assert b'/usr/local/bin/likedocker-guest' in P('/proc/1/cmdline').read_bytes().split(bytes([0]))
+assert P('/sys/fs/cgroup/cgroup.controllers').is_file()
+assert int(P('/sys/class/net/lo/flags').read_text(), 16) & 1
+marker = P("/workspace/.boot-test")
+if int(sys.argv[1]) == 0:
+    marker.write_text("persisted")
+else:
+    assert marker.read_text() == "persisted"
+child = os.fork()
+if child == 0:
+    if os.fork() == 0:
+        time.sleep(0.05)
+    os._exit(0)
+os.waitpid(child, 0)
+time.sleep(0.2)
+for process in P("/proc").glob("[0-9]*/stat"):
+    try:
+        state, ppid, *_ = process.read_text().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        continue
+    assert (state, ppid) != ("Z", "1"), process
+"""
+                            result = call(sock, {"op": "exec", "args": ["python3", "-c", program, str(iteration)]}, 20)
+                            if result["exit_code"]:
+                                raise RuntimeError(result)
+                        call(sock, {"op": "shutdown"}, 30)
+                        if vm.wait(timeout=30) != 0:
+                            raise RuntimeError("VM did not shut down cleanly")
+                    finally:
+                        if vm.poll() is None:
+                            vm.kill()
+        print(json.dumps({"template": str(template), "samples_ms": samples,
+                          "median_ms": statistics.median(samples),
+                          "p95_ms": sorted(samples)[math.ceil(len(samples) * 0.95) - 1]}), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kernel", type=Path, required=True)
+    parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--disk-gib", type=int, default=2)
+    parser.add_argument("--firecracker", default="firecracker")
+    parser.add_argument("--tmpdir", type=Path)
+    args = parser.parse_args()
+    if args.iterations <= 0:
+        parser.error("--iterations must be positive")
+    measure(args, args.candidate, True)
+    if args.baseline:
+        measure(args, args.baseline, False)
+
+
+if __name__ == "__main__":
+    main()

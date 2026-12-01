@@ -14,6 +14,6 @@ printf '#!/bin/sh\nexit 101\n' >"$root/usr/sbin/policy-rc.d"
 chmod 0755 "$root/usr/sbin/policy-rc.d"
 chroot "$root" apt-get -qq update
 chroot "$root" env DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends \
-  systemd-sysv udev bash git curl python3 python3-venv nodejs npm iproute2
+  bash git curl python3 python3-venv nodejs npm iproute2
 rm "$root/usr/sbin/policy-rc.d"
 bash "$(dirname "$0")/pack-template.sh" "$root" "$guest" "$out"

@@ -11,30 +11,21 @@ install -d -o 1000 -g 1000 -m 0750 "$root/workspace"
 chroot --userspec=1000:1000 "$root" /usr/bin/env HOME=/home/sandbox \
   /usr/bin/python3 -m venv /workspace/.venv
 install -m 0755 "$guest" "$root/usr/local/bin/likedocker-guest"
-cat >"$root/etc/systemd/system/likedocker-guest.service" <<'UNIT'
-[Unit]
-Description=Task tool service over virtio-vsock
-After=local-fs.target
-[Service]
-ExecStart=/usr/local/bin/likedocker-guest
-Delegate=yes
-NoNewPrivileges=yes
-Restart=on-failure
-[Install]
-WantedBy=multi-user.target
-UNIT
-chroot "$root" systemctl enable likedocker-guest.service
+ln -sfn /usr/local/bin/likedocker-guest "$root/sbin/init"
 printf 'sandbox\n' >"$root/etc/hostname"
 printf '127.0.0.1 localhost sandbox\n::1 localhost\n' >"$root/etc/hosts"
 rm -f "$root/etc/resolv.conf"
 printf '# External names are resolved by the host egress proxy.\n' >"$root/etc/resolv.conf"
 : >"$root/etc/machine-id"
-rm -f "$root/var/lib/dbus/machine-id" "$root/var/lib/systemd/random-seed"
 chroot "$root" apt-get clean
 mkdir -p "$(dirname "$out")"
 tmp=$(mktemp "$out.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
-truncate -s 2G "$tmp"
+used_kib=$(du --apparent-size -sk "$root" | cut -f1)
+truncate -s "$((used_kib + used_kib / 4 + 65536))K" "$tmp"
 mkfs.ext4 -q -F -d "$root" "$tmp"
+# e2fsck returns 1 when it repairs metadata successfully.
+e2fsck -fp "$tmp" || [[ $? == 1 ]]
+resize2fs -M "$tmp"
 chmod 0444 "$tmp"
 ln "$tmp" "$out"

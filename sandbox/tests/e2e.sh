@@ -6,7 +6,7 @@ a=$1; b=$2
 node(){ limactl shell --workdir=/ "$1" -- "${@:2}"; }
 declare -a tasks=()
 for storage in nfs s3; do
-  id=$(node "$a" sudo env LIKEDOCKER_HOST_CANARY=test-only likedocker-sandbox create --storage "$storage" --memory 768 --disk 3)
+  id=$(node "$a" sudo env LIKEDOCKER_HOST_CANARY=test-only likedocker sandbox create --network egress --storage "$storage" --memory 768 --disk 3)
   [[ "$id" =~ ^[0-9a-f]{24}$ ]]
   echo "$storage $id"
   tasks+=("$id")
@@ -14,8 +14,8 @@ for storage in nfs s3; do
   node "$a" bash -ec '
     dir=$(mktemp -d)
     head -c 32768 /dev/urandom > "$dir/input"
-    likedocker-sandbox put "$1" "$dir/input" fixtures/binary
-    likedocker-sandbox get "$1" fixtures/binary "$dir/output"
+    likedocker sandbox put "$1" "$dir/input" fixtures/binary
+    likedocker sandbox get "$1" fixtures/binary "$dir/output"
     cmp "$dir/input" "$dir/output"
     rm -r -- "$dir"
   ' bash "$id"
@@ -33,14 +33,14 @@ with (Path(mount) / task / "root.ext4").open("rb") as disk:
         sys.exit("second storage client did not see the flushed guest file")
 print(profile, "live fsync passed")
 ' "$storage" "$id" "$offset"
-  if output=$(node "$b" sudo likedocker-sandbox start "$id" 2>&1); then echo "duplicate start succeeded" >&2; exit 1; fi
+  if output=$(node "$b" sudo likedocker sandbox start "$id" 2>&1); then echo "duplicate start succeeded" >&2; exit 1; fi
   [[ "$output" == *"writer lock"* || "$output" == *"task is running"* ]]
 done
 for id in "${tasks[@]}"; do
   node "$a" lksb-workload read "$id"
-  node "$a" sudo likedocker-sandbox stop "$id"
-  node "$b" sudo likedocker-sandbox start "$id"
+  node "$a" sudo likedocker sandbox stop "$id"
+  node "$b" sudo likedocker sandbox start "$id"
   node "$b" lksb-workload read "$id"
-  node "$b" sudo likedocker-sandbox stop "$id"
-  node "$b" sudo likedocker-sandbox rm "$id"
+  node "$b" sudo likedocker sandbox stop "$id"
+  node "$b" sudo likedocker sandbox rm "$id"
 done

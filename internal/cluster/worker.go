@@ -1,0 +1,215 @@
+package cluster
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/hejw/likedocker/internal/core/filetree"
+	"github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/core/keylock"
+	"github.com/hejw/likedocker/internal/driver"
+	"github.com/hejw/likedocker/internal/driver/container"
+	"github.com/hejw/likedocker/internal/driver/local"
+	"github.com/hejw/likedocker/internal/rpc"
+	"github.com/hejw/likedocker/internal/sandbox/session"
+)
+
+type nodeBackend interface {
+	forkFiles(http.ResponseWriter, *http.Request, string)
+	describe(*Report) error
+	apply(context.Context, command) observation
+	stage(http.ResponseWriter, *http.Request, string)
+}
+
+func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
+	if !validWorker(cfg.ID) || !endpoint(cfg.Server) || cfg.Listen == "" || cfg.CPUs <= 0 || cfg.Memory <= 0 || cfg.StartSlots <= 0 {
+		return errors.New("invalid worker identity, endpoint or capacity")
+	}
+	opts := local.Options{StateRoot: cfg.StateRoot, VMConfig: cfg.VMConfig, Bundle: cfg.Bundle, Executable: exe}
+	root, err := opts.Root()
+	if err != nil {
+		return err
+	}
+	opts.SessionDir = filepath.Join(root, "cluster-sessions", cfg.ID, "tasks")
+	drivers := slices.Clone(cfg.Drivers)
+	if len(drivers) == 0 {
+		drivers = defaultDrivers(cfg)
+	}
+	available := make([]string, 0, len(drivers))
+	backends := make(map[string]nodeBackend, len(drivers))
+	for _, name := range drivers {
+		if _, ok := backends[name]; ok {
+			return fmt.Errorf("duplicate worker driver %q", name)
+		}
+		if name == driver.MicroVM {
+			backends[name], err = openVM(cfg, opts)
+		} else {
+			var b driver.Backend
+			b, err = local.Open(name, opts)
+			if err == nil {
+				var sb *session.Backend
+				switch v := b.(type) {
+				case *container.Backend:
+					sb = v.Sessions
+				case *session.Backend:
+					sb = v
+				default:
+					return fmt.Errorf("unsupported worker driver %q", name)
+				}
+				if !sb.Manager.HasBundle() && !sb.Caps.SupportsOCIImages {
+					return errors.New("native worker requires an offline bundle")
+				}
+				if err = sb.Doctor(ctx); err == nil {
+					backends[name] = sessionWorker{sb}
+				}
+			}
+		}
+		if err != nil {
+			if len(cfg.Drivers) > 0 || len(drivers) == 1 {
+				return fmt.Errorf("worker driver %s: %w", name, err)
+			}
+			log.Printf("worker driver %s unavailable: %v", name, err)
+			continue
+		}
+		available = append(available, name)
+	}
+	if len(available) == 0 {
+		return errors.New("no usable isolation driver on this worker")
+	}
+	t, err := cfg.TLS.config()
+	if err != nil {
+		return err
+	}
+	t.ClientAuth = tls.RequireAndVerifyClientCert
+	uplink := client(t, controllerName)
+	defer uplink.CloseIdleConnections()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	heartbeat := func() error {
+		r, e := hostCapacity(cfg)
+		if e != nil {
+			return e
+		}
+		r.Protocol = workerProtocol
+		r.Drivers = available
+		r.Backends = map[string]Offer{}
+		for _, name := range available {
+			if e = backends[name].describe(&r); e != nil {
+				return e
+			}
+		}
+		c, done := context.WithTimeout(ctx, heartbeatEvery)
+		defer done()
+		return post(c, uplink, cfg.Server+"/internal/nodes/"+cfg.ID, r, nil)
+	}
+	go func() {
+		tick := time.NewTicker(heartbeatEvery)
+		defer tick.Stop()
+		for ctx.Err() == nil {
+			if e := heartbeat(); e != nil && ctx.Err() == nil {
+				log.Printf("worker heartbeat: %v", e)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	var locks keylock.Gates
+	starts := make(chan struct{}, cfg.StartSlots)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /internal/command", func(w http.ResponseWriter, r *http.Request) {
+		var c command
+		if err := decode(http.MaxBytesReader(w, r.Body, rpc.MaxMessage), &c); err != nil || !id.Valid(c.Task.ID) || c.Task.Node != cfg.ID {
+			http.Error(w, "invalid assignment", 400)
+			return
+		}
+		b := backends[c.Task.Spec.backend()]
+		if b == nil {
+			http.Error(w, "worker does not offer assigned driver", 409)
+			return
+		}
+		release, ok := locks.Enter(r.Context(), c.Task.ID, true)
+		if !ok {
+			return
+		}
+		defer release()
+		if c.Op == opStart || c.Op == "fork" {
+			select {
+			case starts <- struct{}{}:
+				defer func() { <-starts }()
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if c.Op == opCall && c.Tool.Op == rpc.OpExec && r.Header.Get("Accept") == rpc.ExecStreamType {
+			rpc.ServeExecStream(w, func(stdout, stderr io.Writer) any {
+				c.Tool.Stdout, c.Tool.Stderr = stdout, stderr
+				return b.apply(r.Context(), c)
+			})
+			return
+		}
+		jsonReply(w, 200, b.apply(r.Context(), c))
+	})
+	mux.HandleFunc("/internal/fork-files/{driver}/{id}/{part}", func(w http.ResponseWriter, r *http.Request) {
+		key := r.PathValue("id")
+		b := backends[r.PathValue("driver")]
+		if !id.Valid(key) || b == nil {
+			http.NotFound(w, r)
+			return
+		}
+		release, ok := locks.Enter(r.Context(), key, true)
+		if !ok {
+			return
+		}
+		defer release()
+		b.forkFiles(w, r, key)
+	})
+	mux.HandleFunc("/internal/stage/{driver}/{id}", func(w http.ResponseWriter, r *http.Request) {
+		key := r.PathValue("id")
+		b := backends[r.PathValue("driver")]
+		if !id.Valid(key) || b == nil {
+			http.NotFound(w, r)
+			return
+		}
+		release, ok := locks.Enter(r.Context(), key, true)
+		if !ok {
+			return
+		}
+		defer release()
+		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+		if r.Header.Get(rpc.StageSyncHeader) != "" {
+			scope := r.Header.Get(rpc.StageScopeHeader)
+			if !filetree.DigestValid(scope) {
+				http.Error(w, "missing stage scope", 400)
+				return
+			}
+			limit, _ := strconv.ParseInt(r.Header.Get(rpc.StageLimitHeader), 10, 64)
+			store := filetree.BlobStore(filepath.Join(root, "cluster-stages", cfg.ID, scope))
+			if sessions, ok := b.(sessionWorker); ok {
+				sessions.b.Manager.ServeStageDelta(w, r, key, store)
+				return
+			}
+			rpc.ServeStageDelta(w, r, store, limit, "", http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) { b.stage(out, req, key) }))
+			return
+		}
+		b.stage(w, r, key)
+	})
+	return serve(ctx, cfg.Listen, t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !peer(r, controllerName) {
+			http.Error(w, "controller certificate required", 403)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+}

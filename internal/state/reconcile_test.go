@@ -5,20 +5,13 @@ import (
 	"testing"
 )
 
-func TestPidAlive(t *testing.T) {
-	// Our own pid is alive.
-	if !pidAlive(os.Getpid()) {
-		t.Error("expected own pid to be alive")
-	}
-	// A very high pid unlikely to exist.
-	if pidAlive(2147483646) {
-		t.Error("expected huge pid to be dead")
-	}
-}
-
 func TestReconcileMarksDeadRunningAsExited(t *testing.T) {
 	c := &Container{ID: "x", Status: StatusRunning, PID: 2147483646}
-	changed := reconcile(c)
+	before := c.Status
+	if err := Refresh(c); err != nil {
+		t.Fatal(err)
+	}
+	changed := before != c.Status
 	if !changed {
 		t.Error("expected reconcile to report a change")
 	}
@@ -29,7 +22,11 @@ func TestReconcileMarksDeadRunningAsExited(t *testing.T) {
 
 func TestReconcileLeavesAliveRunning(t *testing.T) {
 	c := &Container{ID: "y", Status: StatusRunning, PID: os.Getpid()}
-	changed := reconcile(c)
+	before := c.Status
+	if err := Refresh(c); err != nil {
+		t.Fatal(err)
+	}
+	changed := before != c.Status
 	if changed {
 		t.Error("expected no change for an alive running container")
 	}
@@ -40,7 +37,11 @@ func TestReconcileLeavesAliveRunning(t *testing.T) {
 
 func TestReconcileIgnoresExited(t *testing.T) {
 	c := &Container{ID: "z", Status: StatusExited, PID: 2147483646}
-	changed := reconcile(c)
+	before := c.Status
+	if err := Refresh(c); err != nil {
+		t.Fatal(err)
+	}
+	changed := before != c.Status
 	if changed {
 		t.Error("expected no change for already-exited container")
 	}

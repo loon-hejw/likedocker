@@ -2,6 +2,9 @@ package cgroups
 
 import "path/filepath"
 
+// DefaultPidsMax counts both processes and threads in a workload.
+const DefaultPidsMax = 512
+
 // defaultRoot is the parent cgroup under which per-container cgroups live.
 const defaultRoot = "/sys/fs/cgroup/likedocker"
 

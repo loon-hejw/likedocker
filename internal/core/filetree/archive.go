@@ -1,0 +1,348 @@
+package filetree
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Each archive begins with the identity of the runtime that created its native environment.
+func Pack(output io.Writer, dir, identity string) error {
+	return PackFiltered(output, dir, identity, nil)
+}
+
+// PackFiltered skips entire private subtrees before opening their contents.
+func PackFiltered(output io.Writer, dir, identity string, skip func(string) bool) error {
+	return pack(output, dir, identity, skip, "", false)
+}
+
+// PackWithComment stores trusted session metadata outside the task's file tree.
+func PackWithComment(output io.Writer, dir, identity, comment string) error {
+	return pack(output, dir, identity, nil, comment, false)
+}
+
+func pack(output io.Writer, dir, identity string, skip func(string) bool, comment string, private bool) error {
+	gz := gzip.NewWriter(output)
+	gz.Comment = comment
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "runtime", Mode: 0600, Size: int64(len(identity))}); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(tw, identity); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	links := map[string]string{}
+	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || name == "." {
+			return err
+		}
+		if skip != nil && skip(name) {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		upper := private && (name == "upper" || strings.HasPrefix(name, "upper/"))
+		var link string
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			link, err = root.Readlink(name)
+			if err != nil {
+				return err
+			}
+			if !upper && !localLink(name, link) {
+				return fmt.Errorf("workspace link leaves the workspace: %s", name)
+			}
+		case !info.IsDir() && !info.Mode().IsRegular() && !(upper && info.Mode()&os.ModeCharDevice != 0):
+			return fmt.Errorf("cannot snapshot special file %s", name)
+		}
+		header, err := tar.FileInfoHeader(info, link)
+		if err != nil {
+			return err
+		}
+		header.Name = "workspace/" + name
+		if upper {
+			if inode := upperInode(info); inode != "" {
+				if target := links[inode]; target != "" {
+					header.Typeflag, header.Linkname, header.Size = tar.TypeLink, target, 0
+				} else {
+					links[inode] = header.Name
+				}
+			}
+			if err := setUpperHeader(filepath.Join(dir, name), header); err != nil {
+				return err
+			}
+		}
+		if err = tw.WriteHeader(header); err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || header.Typeflag == tar.TypeLink {
+			return nil
+		}
+		f, err := root.Open(name)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(tw, f)
+		return errors.Join(err, f.Close())
+	})
+	return errors.Join(err, tw.Close(), gz.Close())
+}
+
+func localLink(name, target string) bool {
+	return target != "" && !path.IsAbs(target) && filepath.IsLocal(path.Join(path.Dir(name), target))
+}
+
+// Unpack only writes into a new, private directory. Publish it after gzip integrity checks.
+func Unpack(input io.Reader, dir, identity string) error {
+	return UnpackLimited(input, dir, identity, 0)
+}
+
+var ErrArchiveLimit = errors.New("workspace exceeds disk allowance")
+
+// UnpackLimited counts both the compressed stream and expanded tar (including headers).
+func UnpackLimited(input io.Reader, dir, identity string, limit int64) error {
+	return unpack(input, dir, identity, limit, nil, false)
+}
+
+func UnpackWithComment(input io.Reader, dir, identity string) (string, error) {
+	var comment string
+	err := unpack(input, dir, identity, 0, &comment, false)
+	return comment, err
+}
+
+func unpack(input io.Reader, dir, identity string, limit int64, comment *string, private bool) error {
+	if limit > 0 {
+		input = &archiveBudget{r: input, left: limit}
+	}
+	gz, err := gzip.NewReader(input)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	if comment != nil {
+		*comment = gz.Comment
+	}
+	var expanded io.Reader = gz
+	if limit > 0 {
+		expanded = &archiveBudget{r: gz, left: limit}
+	}
+	tr := tar.NewReader(expanded)
+	h, err := tr.Next()
+	if err != nil {
+		return err
+	}
+	if h.Name != "runtime" || h.Typeflag != tar.TypeReg || h.Size != int64(len(identity)) {
+		return errors.New("invalid snapshot identity")
+	}
+	marker, err := io.ReadAll(tr)
+	if err != nil {
+		return err
+	}
+	if string(marker) != identity {
+		return errors.New("snapshot task or runtime version mismatch")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	type directory struct {
+		name  string
+		mode  fs.FileMode
+		mtime time.Time
+	}
+	var directories []directory
+	remainingFiles := limit
+	for {
+		h, err = tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		name, ok := strings.CutPrefix(h.Name, "workspace/")
+		if !ok || name == "." || !fs.ValidPath(name) {
+			return fmt.Errorf("invalid snapshot path %q", h.Name)
+		}
+		upper := private && (name == "upper" || strings.HasPrefix(name, "upper/"))
+		if upper {
+			if name == "upper" && h.Typeflag != tar.TypeDir {
+				return errors.New("private image upper must be a directory")
+			}
+			if err := checkUpperParents(root, name); err != nil {
+				return err
+			}
+		}
+		if err = root.MkdirAll(path.Dir(name), 0700); err != nil {
+			return err
+		}
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if err = root.MkdirAll(name, 0700); err != nil {
+				return err
+			}
+			mode := fs.FileMode(h.Mode).Perm()
+			if upper && h.Mode&01000 != 0 {
+				mode |= os.ModeSticky
+			}
+			directories = append(directories, directory{name, mode, h.ModTime})
+		case tar.TypeSymlink:
+			if !upper && !localLink(name, h.Linkname) {
+				return fmt.Errorf("invalid snapshot link %s", name)
+			}
+			if err = root.Symlink(h.Linkname, name); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			// Sparse members can have more logical file bytes than tar payload bytes.
+			if limit > 0 {
+				if h.Size > remainingFiles {
+					return ErrArchiveLimit
+				}
+				remainingFiles -= h.Size
+			}
+			f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(f, tr)
+			if err == nil {
+				err = f.Chmod(fs.FileMode(h.Mode).Perm())
+			}
+			if err = errors.Join(err, f.Close()); err != nil {
+				return err
+			}
+			if err = root.Chtimes(name, h.ModTime, h.ModTime); err != nil {
+				return err
+			}
+		case tar.TypeLink:
+			target, ok := strings.CutPrefix(h.Linkname, "workspace/")
+			if !upper || !ok || !fs.ValidPath(target) || !strings.HasPrefix(target, "upper/") {
+				return fmt.Errorf("invalid private hard link %q", h.Linkname)
+			}
+			if err := checkUpperParents(root, target); err != nil {
+				return err
+			}
+			st, err := root.Lstat(target)
+			if err != nil {
+				return err
+			}
+			if !st.Mode().IsRegular() {
+				return errors.New("private hard link requires a regular target")
+			}
+			if err = root.Link(target, name); err != nil {
+				return err
+			}
+		case tar.TypeChar:
+			if !upper || h.Devmajor != 0 || h.Devminor != 0 {
+				return fmt.Errorf("unsupported device in snapshot: %s", name)
+			}
+			if err := makeWhiteout(filepath.Join(dir, name)); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported snapshot entry %s", name)
+		}
+		if upper {
+			if err := restoreUpperHeader(filepath.Join(dir, name), h); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err = io.Copy(io.Discard, expanded); err != nil {
+		return err
+	}
+	// A read-only parent can only be restored after its children have been written.
+	for i := len(directories) - 1; i >= 0; i-- {
+		d := directories[i]
+		if err = root.Chtimes(d.name, d.mtime, d.mtime); err != nil {
+			return err
+		}
+		if err = root.Chmod(d.name, d.mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Probe one byte at the boundary to distinguish an exact fit from overflow.
+type archiveBudget struct {
+	r    io.Reader
+	left int64
+}
+
+func (b *archiveBudget) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.left == 0 {
+		var one [1]byte
+		n, err := b.r.Read(one[:])
+		if n > 0 {
+			return 0, ErrArchiveLimit
+		}
+		return 0, err
+	}
+	if int64(len(p)) > b.left {
+		p = p[:b.left]
+	}
+	n, err := b.r.Read(p)
+	b.left -= int64(n)
+	return n, err
+}
+
+// Private OCI snapshots include the overlay layer and home alongside the
+// workspace. Mount scratch directories are recreated on the destination.
+func PackPrivate(w io.Writer, dir, identity, comment string) error {
+	return pack(w, dir, identity, func(name string) bool { return name == "tmp" || name == "work" }, comment, true)
+}
+func UnpackPrivate(r io.Reader, dir, identity string) (string, error) {
+	var comment string
+	if err := unpack(r, dir, identity, 0, &comment, true); err != nil {
+		return "", err
+	}
+	for _, n := range []string{"tmp", "work"} {
+		if err := os.Mkdir(filepath.Join(dir, n), 0700); err != nil {
+			return "", err
+		}
+	}
+	return comment, nil
+}
+func ClonePrivate(source, dest string) error {
+	rd, wr := io.Pipe()
+	go func() { wr.CloseWithError(PackPrivate(wr, source, "fork-oci-v1", "")) }()
+	_, err := UnpackPrivate(rd, dest, "fork-oci-v1")
+	rd.CloseWithError(err)
+	return err
+}
+func checkUpperParents(root *os.Root, name string) error {
+	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+		st, err := root.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("invalid private snapshot directory %s", dir)
+		}
+	}
+	return nil
+}

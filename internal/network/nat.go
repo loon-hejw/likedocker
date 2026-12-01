@@ -8,8 +8,8 @@ import (
 
 // PortMapping is a host:container TCP port forward.
 type PortMapping struct {
-	Host      int
-	Container int
+	Host      int `json:"host"`
+	Container int `json:"container"`
 }
 
 // ParsePortMapping parses "host:container" into two port numbers.

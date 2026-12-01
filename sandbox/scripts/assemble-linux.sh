@@ -33,13 +33,12 @@ install -m 0444 /assets/kernel "$fc/kernel"
 
 # The host launches these binaries with their packaged loader and shared libraries.
 install -m 0755 "$loader" "$tools/ld.so"
-for program in /usr/bin/bwrap /usr/bin/cp /usr/sbin/resize2fs /usr/sbin/mount.nfs; do
+for program in /usr/bin/cp /usr/sbin/resize2fs /usr/sbin/mount.nfs; do
   install -m 0755 "$program" "$tools/"
   while read -r library; do
     install -m 0644 "$library" "$tools/lib/$(basename "$library")"
   done < <(ldd "$program" | awk '$2 == "=>" && $3 ~ /^\// {print $3}')
 done
-"$tools/ld.so" --inhibit-cache --library-path "$tools/lib" "$tools/bwrap" --version
 
 # Only Debian userland and non-secret system configuration are visible to native tasks.
 ncfg=$bundle/runtime/rootfs/etc
@@ -47,9 +46,12 @@ for item in alternatives passwd group nsswitch.conf hosts resolv.conf ssl ca-cer
   cp -a "$root/etc/$item" "$ncfg/"
 done
 rm -rf "$ncfg/ssl/private"
+# The ext4 template already contains its guest agent. Native tasks need only the proxy helper.
+rm "$root/usr/local/bin/likedocker-guest"
+install -m 0755 /input/likedocker-proxy "$root/usr/local/bin/likedocker-proxy"
 mv "$root/usr" "$bundle/runtime/rootfs/usr"
 find "$bundle/runtime/rootfs" -type f -perm /6000 -exec chmod a-s {} +
-install -m 0755 /input/likedocker-sandbox "$bundle/"
+install -m 0755 /input/likedocker "$bundle/"
 cp /release-readme "$bundle/README.md"
 install -D -m 0644 /cluster-capacity.py "$bundle/tests/cluster_capacity.py"
 cp /vm-config.json "$bundle/examples/config.json"
@@ -62,7 +64,7 @@ printf 'linux/%s\n' "$arch" > "$bundle/PLATFORM"
 {
   cat "$bundle/PLATFORM" /recipe/linux-rootfs.Dockerfile
   awk -v target="$arch" '$1 == target' /recipe/linux-assets.lock
-  sha256sum /input/likedocker-guest
+  sha256sum /input/likedocker-proxy
   dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort
 } > "$bundle/runtime/sources.lock"
 tar --numeric-owner --sparse -czf "/out/$name.tar.gz" -C "$work" "$name"

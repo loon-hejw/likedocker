@@ -69,3 +69,32 @@ func TestListEmpty(t *testing.T) {
 		t.Errorf("expected 0, got %d", len(list))
 	}
 }
+
+func TestVolumeOperationsValidateNames(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if err := s.Create("data-1.v2"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", ".", "..", "a/b", "/absolute"} {
+		if err := s.Create(name); err == nil {
+			t.Errorf("Create(%q) succeeded", name)
+		}
+		if err := s.Remove(name); err == nil {
+			t.Errorf("Remove(%q) succeeded", name)
+		}
+		if name != "" && !filepath.IsAbs(name) {
+			if _, err := s.Resolve(name + ":/data"); err == nil {
+				t.Errorf("Resolve(%q) succeeded", name)
+			}
+		}
+	}
+	if err := os.Symlink(s.Path("data-1.v2"), s.Path("alias")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Resolve("alias:/data"); err == nil {
+		t.Fatal("accepted symlink as a named volume")
+	}
+	if _, err := os.Stat(s.Path("data-1.v2")); err != nil {
+		t.Fatal(err)
+	}
+}

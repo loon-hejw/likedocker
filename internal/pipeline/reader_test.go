@@ -111,7 +111,7 @@ func TestReadStageLogPresent(t *testing.T) {
 }
 
 func TestReadStageLogEmptyRel(t *testing.T) {
-	// A pre-M11 run dir exists but LogFile was empty; must not read the dir.
+	// A legacy run dir exists but LogFile was empty; must not read the dir.
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "pipelines", "run"), 0755); err != nil {
 		t.Fatal(err)

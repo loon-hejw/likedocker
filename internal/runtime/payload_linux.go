@@ -1,0 +1,142 @@
+package runtime
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/hejw/likedocker/internal/core/userns"
+	"github.com/hejw/likedocker/internal/policy"
+	"golang.org/x/sys/unix"
+)
+
+const PayloadInit = "__service_init"
+const PayloadExec = "__service_exec"
+
+// The manager has already mounted the root and attached the bridge. Only the
+// trusted supervisor retains host credentials. The workload owns a nested PID
+// and user namespace; namespace UID 0 maps to the unprivileged host nobody ID.
+func supervisePayload(args []string) error {
+	exe, err := os.Open("/proc/self/exe")
+	if err != nil {
+		return err
+	}
+	defer exe.Close()
+	ready := os.NewFile(4, "payload ready")
+	defer ready.Close()
+	cmd := exec.Command("/proc/self/fd/3", append([]string{PayloadInit}, args...)...)
+	cmd.ExtraFiles = []*os.File{exe, ready}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Env = append(os.Environ(), "LIKEDOCKER_PAYLOAD_READY=1")
+	mapping := []syscall.SysProcIDMap{
+		{ContainerID: 0, HostID: userns.ServiceUID, Size: 1},
+		{ContainerID: 1, HostID: userns.ImageBase + 1, Size: userns.ImageCount - 1},
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWUSER | unix.CLONE_NEWPID | unix.CLONE_NEWNS,
+		UidMappings: mapping, GidMappings: mapping, GidMappingsEnableSetgroups: false, Credential: &syscall.Credential{NoSetGroups: true}, Pdeathsig: syscall.SIGKILL}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	// Supplementary host groups survive user namespace creation. Clear them on
+	// the supervisor thread before Go clones the payload.
+	if err = unix.Setgroups(nil); err != nil {
+		return err
+	}
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sigs)
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	ready.Close()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for {
+		select {
+		case sig := <-sigs:
+			_ = cmd.Process.Signal(sig)
+		case err := <-done:
+			var e *exec.ExitError
+			if errors.As(err, &e) {
+				code := e.ExitCode()
+				if code < 0 {
+					code = 128 + int(e.Sys().(syscall.WaitStatus).Signal())
+				}
+				os.Exit(code)
+			}
+			return err
+		}
+	}
+}
+
+func Payload(args []string, init bool) error {
+	runtime.LockOSThread()
+	// fd 3 is the trusted executable pinned by the launcher.
+	unix.CloseOnExec(3)
+	if !init {
+		unix.CloseOnExec(4)
+	}
+	if init {
+		if os.Getpid() != 1 {
+			return errors.New("expected a private PID namespace")
+		}
+		if err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC|unix.MS_RDONLY, ""); err != nil {
+			return fmt.Errorf("private proc: %w", err)
+		}
+		if err := policy.MaskProc(); err != nil {
+			return err
+		}
+	}
+	if err := policy.DropPrivileges(); err != nil {
+		return err
+	}
+	if err := policy.RestrictSyscalls(); err != nil {
+		return err
+	}
+	return execUser(args)
+}
+
+// Discover the supervisor's direct namespace-init child. Pin its proc directory
+// before nsenter so an exiting container cannot redirect the exec to a reused PID.
+func payloadProc(parent int) (*os.File, error) {
+	threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", parent))
+	if err != nil {
+		return nil, err
+	}
+	for _, thread := range threads {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/children", parent, thread.Name()))
+		if err != nil {
+			continue
+		}
+		for _, pid := range strings.Fields(string(data)) {
+			f, err := os.Open(filepath.Join("/proc", pid))
+			if err != nil {
+				continue
+			}
+			status, err := os.ReadFile(fmt.Sprintf("/proc/self/fd/%d/status", f.Fd()))
+			var init, child bool
+			if err == nil {
+				for ln := range strings.SplitSeq(string(status), "\n") {
+					if value, ok := strings.CutPrefix(ln, "PPid:"); ok {
+						child = strings.TrimSpace(value) == strconv.Itoa(parent)
+					}
+					if value, ok := strings.CutPrefix(ln, "NSpid:"); ok {
+						ids := strings.Fields(value)
+						init = len(ids) > 1 && ids[len(ids)-1] == "1"
+					}
+				}
+			}
+			if init && child {
+				return f, nil
+			}
+			f.Close()
+		}
+	}
+	return nil, errors.New("isolated container process has exited")
+}

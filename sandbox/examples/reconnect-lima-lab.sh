@@ -48,7 +48,7 @@ for node in "$a" "$b"; do
         mount -t nfs4 -o vers=4.1,hard,port=12050 127.0.0.1:/srv/sandbox-disks /mnt/lksb-remote-nfs
       mountpoint -q /mnt/lksb-s3 ||
         juicefs mount -d -o allow_other --cache-size 128 "$META_URL" /mnt/lksb-s3
-      likedocker-sandbox doctor
+      test -c /dev/kvm
       findmnt -n -o TARGET,FSTYPE /mnt/lksb-remote-nfs
       findmnt -n -o TARGET,FSTYPE /mnt/lksb-s3
     '

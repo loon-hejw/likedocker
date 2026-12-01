@@ -1,0 +1,80 @@
+# 沙箱策略与宿主凭据
+
+把策略随项目提交，在本地沙箱、Pipeline 和集群使用同一份字段。CLI 接受单个 JSON 或 YAML 文档，版本为 1，最大 64 KiB。未知字段会使加载失败。
+
+```yaml
+version: 1
+network: egress
+allow_domains: [api.github.com]
+secrets: [GITHUB_TOKEN]
+timeout_seconds: 45
+max_output_bytes: 16384
+```
+
+```sh
+likedocker sandbox --driver native run --policy policy.yaml -- sh -c \
+  'curl --fail --silent -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user'
+likedocker pipeline run --driver container --policy policy.yaml ci.yaml
+```
+
+Pipeline 顶层的 `policy: policies/build.yaml` 相对 Pipeline 文件解析，也可加 `--policy` 进一步收紧限制。集群客户端在 sandbox 或 stage 请求中传入 `policy` 对象，控制服务配置中的 `policy_ceiling` 给所有请求施加上限。服务端按令牌身份选择 Worker，含策略的请求要求 Worker 声明策略支持。`sandbox inspect ID` 可查看生效的 `spec.policy`、`spec.policy_digest` 和实际隔离方式。跨节点恢复受策略保护的进程沙箱时，在 `start --storage PROFILE --policy policy.yaml ID` 提供匹配的策略。
+
+| 字段 | 作用与支持范围 |
+| --- | --- |
+| `network`、`allow_domains` | 默认断网。`egress` 通过宿主代理访问 HTTP 80 或 HTTPS 443。域名列表只接受精确 DNS 名，空列表拒绝所有域名，省略列表沿用代理对公网的过滤。显式列出域名会启用 egress。 |
+| `secrets` | 宿主授权目录中的引用名，同时作为沙箱内的环境变量名。需要 egress 和非空域名列表。 |
+| `deny_read` | 沙箱内的绝对路径，目录规则覆盖其子树。Linux 用户命名空间和微虚拟机在每次执行前遮蔽目标，目标须存在；无法安装遮蔽时拒绝启动该命令。文件工具也检查请求路径及打开后的实际路径。 |
+| `cpus`、`memory_mib`、`pids_max` | Linux 容器使用 cgroup v2 和已委派的控制器。微虚拟机使用整核 vCPU、VM 内存和 guest pids cgroup。Seatbelt 收到这些硬限制时拒绝创建。 |
+| `disk_gib` | Firecracker 限制可写系统盘大小。Linux 容器需要启用项目配额的 XFS、配额权限和任务自有工作区，外部共享缓存只能只读挂载。Seatbelt 拒绝硬磁盘上限。 |
+| `timeout_seconds`、`max_output_bytes` | 每次命令的时间和每个输出流的字节上限，分别最多 600 秒和 65,536 字节。未指定时使用原有默认值。 |
+| `allow_landlock` | 允许 Linux 用户命名空间叠加 Landlock；用户命名空间不可用时允许离线进程模式。 |
+
+### 配置凭据
+
+在实际运行任务的 Worker 或本机管理进程上设置 `LIKEDOCKER_CREDENTIALS`，值为宿主授权目录文件的绝对路径。授权目录和它引用的值文件都须为私有普通文件，例如权限 `0600`。真实值留在 Worker 上，随任务传输的是引用名、规则和公有 CA 证书。
+
+```json
+[
+  {
+    "tenant": "local",
+    "owner": "uid-501",
+    "name": "GITHUB_TOKEN",
+    "host": "api.github.com",
+    "header": "Authorization",
+    "scheme": "bearer",
+    "file": "/opt/likedocker/credentials/github-token"
+  }
+]
+```
+
+本地将示例中的 501 换成运行 CLI 的用户 UID；通过 sudo 创建微虚拟机时使用原操作用户的 UID。集群使用经认证的 tenant 和 owner。对于上例，沙箱中的 `GITHUB_TOKEN` 值为 `LIKEDOCKER_SECRET_GITHUB_TOKEN`。宿主代理只在匹配的 HTTPS CONNECT 域名、TLS SNI 和内层 HTTP Host 上替换指定请求头中的完整占位符。每个凭据代理单独签发证书并校验上游公共证书。重定向由客户端按新目的地重新发起。
+
+默认使用 `Authorization` 和 `bearer`。Git HTTPS Basic 认证可配置 `scheme: basic`，让客户端以占位符为密码。使用 API 密钥头的服务可配置 `header: X-Api-Key` 和 `scheme: raw`。curl、Git、Python、pip、Node 和 npm 的运行环境会得到任务 CA 路径。使用证书固定或自带 TLS 信任库的客户端需要支持该 CA 才能使用宿主凭据注入。
+
+### 在禁用 userns 的 Linux 运行
+
+```yaml
+version: 1
+network: none
+allow_landlock: true
+timeout_seconds: 30
+```
+
+```sh
+likedocker sandbox --driver container doctor
+likedocker sandbox --driver container run --policy offline.yaml -- python -c 'print("ready")'
+```
+
+`doctor` 报告可用的 `userns` 或 `landlock` 模式。降级模式要求普通用户、离线 bundle 和 Landlock ABI 3 或更高版本；ABI 3 提供文件截断限制，ABI 4 可以附加 TCP 规则。该模式共享宿主 PID 和网络命名空间，用 Landlock 限制文件访问，用 seccomp 关闭外部套接字和跨进程操作。没有委派 cgroup 的普通用户可以运行默认离线策略，进程数上限通过 `RLIMIT_NPROC` 执行，并受同一 UID 的现有进程数影响。显式声明每任务进程、CPU 或内存配额需要委派 cgroup。任务使用实际工作区路径，脚本可通过相对路径、`HOME`、`TMPDIR` 和 `VIRTUAL_ENV` 定位文件。OCI、网络出口、共享缓存挂载和无法在必需授权目录内落实的 `deny_read` 例外会被拒绝。[Linux Landlock ABI](https://docs.kernel.org/userspace-api/landlock.html)
+
+### 验证运行环境
+
+在 Ubuntu 24.04 ARM64 上，`userns` 和禁用非特权 userns 后的 `landlock` 均通过真实 CLI 的文件读取、宿主回环端口、输出截断和退出码检查。带 XFS 项目配额的容器实际获得 0.5 CPU、256 MiB 内存和 32 个进程的上限。在同一临时磁盘上，未设限的目录能分配 1,100 MiB；设置 1 GiB 上限的工作区能分配 16 MiB，内核拒绝 1,100 MiB 的请求。
+
+`tests/policy-e2e.py` 可针对已解压的运行包重跑文件与网络检查。启用出口的后端还会验证凭据占位符、CA 和 Pipeline 日志。以下为 macOS 调用示例。
+
+```sh
+python3 sandbox/tests/policy-e2e.py ./likedocker \
+  --bundle /path/to/likedocker-sandbox-darwin-arm64 \
+  --driver native --expect-isolation seatbelt
+```

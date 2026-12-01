@@ -3,12 +3,12 @@
 package network
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
+
+	"github.com/hejw/likedocker/internal/core/storage"
 )
 
 // Subnet and gateway for the default bridge network.
@@ -37,36 +37,30 @@ func (a *IPAM) file() string {
 
 // load reads the id->ip map. A missing file means no allocations yet.
 func (a *IPAM) load() (map[string]string, error) {
-	data, err := os.ReadFile(a.file())
-	if err != nil {
+	m := map[string]string{}
+	if err := storage.ReadJSON(a.file(), &m); err != nil {
 		if os.IsNotExist(err) {
-			return map[string]string{}, nil
+			return m, nil
 		}
 		return nil, fmt.Errorf("read allocations: %w", err)
 	}
-	m := map[string]string{}
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("parse allocations: %w", err)
+	if m == nil {
+		m = map[string]string{}
 	}
 	return m, nil
 }
 
 func (a *IPAM) save(m map[string]string) error {
-	if err := os.MkdirAll(a.dir, 0755); err != nil {
-		return fmt.Errorf("create network dir: %w", err)
-	}
-	data, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal allocations: %w", err)
-	}
-	if err := os.WriteFile(a.file(), data, 0644); err != nil {
-		return fmt.Errorf("write allocations: %w", err)
-	}
-	return nil
+	return storage.WriteJSON(a.file(), m, 0755, 0644)
 }
 
 // Allocate hands out the lowest free IP in the subnet and records it for id.
 func (a *IPAM) Allocate(id string) (string, error) {
+	lock, err := storage.Lock(a.file()+".lock", false, 0755)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
 	m, err := a.load()
 	if err != nil {
 		return "", err
@@ -85,10 +79,8 @@ func (a *IPAM) Allocate(id string) (string, error) {
 		candidate := net.IPv4(base[0], base[1], base[2], byte(octet)).String()
 		if !used[candidate] {
 			m[id] = candidate
-			if err := a.save(m); err != nil {
-				return "", err
-			}
-			return candidate, nil
+			// A directory sync can fail after the new allocation was renamed into place.
+			return candidate, a.save(m)
 		}
 	}
 	return "", fmt.Errorf("no free IP in subnet %s", subnetCIDR)
@@ -96,6 +88,11 @@ func (a *IPAM) Allocate(id string) (string, error) {
 
 // Release frees the IP held by id. Releasing an unknown id is a no-op.
 func (a *IPAM) Release(id string) error {
+	lock, err := storage.Lock(a.file()+".lock", false, 0755)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	m, err := a.load()
 	if err != nil {
 		return err
@@ -105,19 +102,4 @@ func (a *IPAM) Release(id string) error {
 	}
 	delete(m, id)
 	return a.save(m)
-}
-
-// allocatedIDs returns the container ids with allocations, sorted (test helper
-// and useful for diagnostics).
-func (a *IPAM) allocatedIDs() ([]string, error) {
-	m, err := a.load()
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(m))
-	for id := range m {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	return ids, nil
 }

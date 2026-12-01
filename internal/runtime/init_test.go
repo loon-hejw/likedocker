@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"reflect"
 	"testing"
 )
@@ -40,5 +41,15 @@ func TestIsInitProcess(t *testing.T) {
 	}
 	if IsInitProcess([]string{"likedocker"}) {
 		t.Error("expected IsInitProcess=false when only one arg")
+	}
+}
+
+func TestWaitForParentRequiresReadinessByte(t *testing.T) {
+	for _, input := range [][]byte{nil, {0}, {syncReady}} {
+		err := waitForParent(bytes.NewReader(input))
+		wantOK := len(input) == 1 && input[0] == syncReady
+		if (err == nil) != wantOK {
+			t.Errorf("waitForParent(%v) = %v", input, err)
+		}
 	}
 }

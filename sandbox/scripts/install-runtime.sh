@@ -11,6 +11,13 @@ if (( EUID != 0 )); then echo "Firecracker host installation requires root" >&2;
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 if (( $# == 0 )); then
+  proxy="$scripts/../bin/likedocker-proxy"
+  if [[ ! -x $proxy ]]; then proxy="$scripts/../../bin/linux-$arch/likedocker-proxy"; fi
+  if [[ ! -x $proxy ]]; then proxy=/usr/local/bin/likedocker-proxy; fi
+  if [[ ! -x $proxy ]]; then
+    echo "build likedocker-proxy with make build-linux GOARCH=$arch before installation" >&2
+    exit 1
+  fi
   bash "$scripts/fetch-linux-assets.sh" "$arch" "$work"
   tar -xzf "$work/firecracker.tgz" -C "$work"
   tar -xzf "$work/juicefs.tgz" -C "$work" juicefs
@@ -22,14 +29,16 @@ if (( $# == 0 )); then
 elif [[ $# == 2 && $1 == --bundle ]]; then
   bundle=$(cd "$2" && pwd)
   [[ $(cat "$bundle/PLATFORM") == "linux/$arch" ]] || { echo "wrong release architecture" >&2; exit 1; }
+  proxy="$bundle/runtime/rootfs/usr/local/bin/likedocker-proxy"
   fc="$bundle/firecracker/bin/firecracker"
   jailer="$bundle/firecracker/bin/jailer"
   juicefs="$bundle/firecracker/bin/juicefs"
   kernel="$bundle/firecracker/kernel"
-  release=$(sha256sum < "$bundle/runtime/sources.lock")
+  # Guest updates change the VM's template identity independently of native session backups.
+  release=$(sha256sum "$bundle/runtime/sources.lock" "$bundle/firecracker/development.ext4" | cut -d' ' -f1 | sha256sum)
   release=${release%% *}
   target="/opt/likedocker-sandbox/releases/$release"
-  [[ -s $bundle/firecracker/development.ext4 && -x $bundle/likedocker-sandbox && -x $bundle/runtime/host-tools/ld.so ]]
+  [[ -s $bundle/firecracker/development.ext4 && -x $bundle/likedocker && -x $proxy && -x $bundle/runtime/host-tools/ld.so ]]
 else
   echo "usage: $0 [--bundle EXTRACTED_LINUX_RELEASE]" >&2
   exit 2
@@ -49,8 +58,11 @@ install -m 0755 "$fc" /usr/local/bin/firecracker
 install -m 0755 "$jailer" /usr/local/bin/jailer
 install -m 0755 "$juicefs" /usr/local/bin/juicefs
 install -m 0444 "$kernel" "$target/kernel"
+if [[ ! $proxy -ef /usr/local/bin/likedocker-proxy ]]; then
+  install -m 0755 "$proxy" /usr/local/bin/likedocker-proxy
+fi
 if [[ -n ${bundle:-} ]]; then
-  install -m 0755 "$bundle/likedocker-sandbox" /usr/local/bin/likedocker-sandbox
+  install -m 0755 "$bundle/likedocker" /usr/local/bin/likedocker
   install -m 0444 "$bundle/firecracker/development.ext4" "$target/development.ext4"
   tools="$target/host-tools"
   install -d "$tools/lib" /etc/likedocker-sandbox
@@ -59,7 +71,7 @@ if [[ -n ${bundle:-} ]]; then
   done
   install -m 0644 "$bundle"/runtime/host-tools/lib/* "$tools/lib/"
   sed -e "s|/opt/likedocker-sandbox/|$target/|g" \
-      -e "s|debian12-dev-1|debian12-$release|" \
+      -e "s|debian12-dev-[0-9]*|debian12-$release|" \
       -e "s|\"host_tools\": \"\"|\"host_tools\": \"$tools\"|" \
       "$bundle/examples/config.json" > "$work/config.json"
   install -m 0644 "$work/config.json" "$target/config.example.json"

@@ -79,8 +79,8 @@ func TestStageEnv(t *testing.T) {
 		}
 		return false
 	}
-	if !has("HTTPS_PROXY=http://proxy:1") {
-		t.Errorf("proxy not forwarded: %v", env)
+	if has("HTTPS_PROXY=http://proxy:1") {
+		t.Errorf("host proxy leaked: %v", env)
 	}
 	if !has("DOCKER_CONFIG=/workspace/.docker") {
 		t.Errorf("stage env missing: %v", env)

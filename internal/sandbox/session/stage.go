@@ -1,0 +1,63 @@
+package session
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"path/filepath"
+
+	"github.com/hejw/likedocker/internal/core/filetree"
+	"github.com/hejw/likedocker/internal/driver"
+	"github.com/hejw/likedocker/internal/rpc"
+	"golang.org/x/sys/unix"
+)
+
+func (m *Manager) ServeStage(w http.ResponseWriter, r *http.Request, id string) {
+	m.serveStage(w, r, id, "")
+}
+
+func (m *Manager) ServeStageDelta(w http.ResponseWriter, r *http.Request, id string, store filetree.BlobStore) {
+	m.serveStage(w, r, id, store)
+}
+
+func (m *Manager) serveStage(w http.ResponseWriter, r *http.Request, id string, store filetree.BlobStore) {
+	lease, err := m.lock(r.Context(), id, unix.LOCK_EX)
+	if err != nil {
+		http.Error(w, "unknown stage", 404)
+		return
+	}
+	defer lease.Close()
+	t, err := m.Running(id)
+	if err != nil || t.Workload == nil || t.Workload.Spec.Mode != driver.ModeJob || t.Workload.Spec.Tenant == "" {
+		http.Error(w, "stage unavailable", 409)
+		return
+	}
+	dir := m.dataPath(id)
+	ws := filepath.Join(dir, "workspace")
+	if store != "" {
+		rpc.ServeStageDelta(w, r, store, int64(t.Workload.Spec.DiskGiB)<<30, ws, nil)
+		return
+	}
+	handler := rpc.StageHandler{
+		MaxBytes: int64(t.Workload.Spec.DiskGiB) << 30,
+		Import: func(_ context.Context, rd io.Reader, limit int64) error {
+			return rpc.ReplaceStageLimited(ws, rd, limit)
+		},
+		Export: func(_ context.Context, out io.Writer) error { return filetree.Pack(out, ws, rpc.StageFormat) },
+		Run: func(ctx context.Context, c rpc.StageCommand, stdout, stderr io.Writer) (int, error) {
+			opts := execution{workdir: c.WorkingDir, env: c.Env, stdin: c.Stdin, stdout: stdout, stderr: stderr}
+			if c.WorkspaceAt != "" {
+				opts.workspace = ws
+			}
+			res, e := m.run(ctx, dir, t, opts, rpc.Request{Op: rpc.OpExec, Args: c.Args, Timeout: c.Timeout})
+			if e != nil {
+				return -1, e
+			}
+			if res.TimedOut {
+				return 124, nil
+			}
+			return res.ExitCode, nil
+		},
+	}
+	handler.ServeHTTP(w, r)
+}

@@ -1,0 +1,208 @@
+// Package policy describes the effective restrictions applied to a sandbox.
+package policy
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/netip"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+type Policy struct {
+	Version        int      `json:"version" yaml:"version"`
+	Network        string   `json:"network,omitempty" yaml:"network,omitempty"`
+	AllowDomains   []string `json:"allow_domains" yaml:"allow_domains"`
+	DenyRead       []string `json:"deny_read,omitempty" yaml:"deny_read,omitempty"`
+	CPUs           float64  `json:"cpus,omitempty" yaml:"cpus,omitempty"`
+	MemoryMiB      int      `json:"memory_mib,omitempty" yaml:"memory_mib,omitempty"`
+	PidsMax        int      `json:"pids_max,omitempty" yaml:"pids_max,omitempty"`
+	DiskGiB        int      `json:"disk_gib,omitempty" yaml:"disk_gib,omitempty"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
+	MaxOutputBytes int      `json:"max_output_bytes,omitempty" yaml:"max_output_bytes,omitempty"`
+	Secrets        []string `json:"secrets,omitempty" yaml:"secrets,omitempty"`
+	AllowLandlock  bool     `json:"allow_landlock,omitempty" yaml:"allow_landlock,omitempty"`
+}
+
+var envName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+var label = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func Domain(name string) (string, error) {
+	name = strings.ToLower(strings.TrimSuffix(name, "."))
+	if len(name) > 253 || !strings.Contains(name, ".") {
+		return "", fmt.Errorf("expected exact DNS name, got %q", name)
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		return "", errors.New("expected DNS name, got IP address")
+	}
+	for _, s := range strings.Split(name, ".") {
+		if !label.MatchString(s) {
+			return "", fmt.Errorf("invalid DNS name %q", name)
+		}
+	}
+	return name, nil
+}
+
+func (p *Policy) Normalize() error {
+	if p == nil {
+		return nil
+	}
+	if p.Version != 1 {
+		return errors.New("policy version must be 1")
+	}
+	if p.Network != "" && p.Network != "none" && p.Network != "egress" {
+		return errors.New("policy network must be none or egress")
+	}
+	if math.IsNaN(p.CPUs) || math.IsInf(p.CPUs, 0) || p.CPUs < 0 || p.MemoryMiB < 0 || p.DiskGiB < 0 || p.PidsMax < 0 || p.TimeoutSeconds < 0 || p.TimeoutSeconds > 600 || p.MaxOutputBytes < 0 || p.MaxOutputBytes > 65536 {
+		return errors.New("invalid policy limit (timeout up to 600 seconds, output up to 65536 bytes per stream)")
+	}
+	for i, h := range p.AllowDomains {
+		name, err := Domain(h)
+		if err != nil {
+			return err
+		}
+		p.AllowDomains[i] = name
+	}
+	for _, v := range p.DenyRead {
+		if !path.IsAbs(v) || path.Clean(v) != v || strings.ContainsRune(v, 0) {
+			return fmt.Errorf("deny_read requires clean absolute paths: %q", v)
+		}
+	}
+	for _, v := range p.Secrets {
+		if !envName.MatchString(v) {
+			return fmt.Errorf("invalid secret reference %q", v)
+		}
+	}
+	if p.Network == "" && (p.AllowDomains != nil || len(p.Secrets) > 0) {
+		p.Network = "egress"
+	}
+	if len(p.Secrets) > 0 && (p.Network != "egress" || len(p.AllowDomains) == 0) {
+		return errors.New("secret references require egress with explicit allow_domains")
+	}
+	for _, v := range []*[]string{&p.AllowDomains, &p.DenyRead, &p.Secrets} {
+		slices.Sort(*v)
+		*v = slices.Compact(*v)
+	}
+	return nil
+}
+
+func (p *Policy) Clone() *Policy {
+	if p == nil {
+		return nil
+	}
+	out := *p
+	out.AllowDomains = slices.Clone(p.AllowDomains)
+	out.Secrets = slices.Clone(p.Secrets)
+	out.DenyRead = slices.Clone(p.DenyRead)
+	return &out
+}
+
+func (p *Policy) Digest() string {
+	if p == nil {
+		return ""
+	}
+	b, _ := json.Marshal(p)
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(b))
+}
+
+func (p *Policy) PermitsRead(name string) bool {
+	if p == nil {
+		return true
+	}
+	name = path.Clean(name)
+	for _, prefix := range p.DenyRead {
+		if prefix == "/" || name == prefix || strings.HasPrefix(name, prefix+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Policy) CheckEnv(env []string) error {
+	if p == nil {
+		return nil
+	}
+	for _, v := range env {
+		key, _, _ := strings.Cut(v, "=")
+		if slices.Contains(p.Secrets, key) {
+			return fmt.Errorf("environment variable %s is reserved for a credential reference", key)
+		}
+	}
+	return nil
+}
+
+func (p *Policy) Timeout(request int) int {
+	if p == nil || p.TimeoutSeconds == 0 {
+		return request
+	}
+	if request == 0 {
+		return p.TimeoutSeconds
+	}
+	return min(request, p.TimeoutSeconds)
+}
+
+func (p *Policy) OutputLimit() int {
+	if p == nil {
+		return 0
+	}
+	return p.MaxOutputBytes
+}
+
+func capValue[T int | float64](a, b T) T {
+	if a == 0 {
+		return b
+	}
+	if b == 0 {
+		return a
+	}
+	return min(a, b)
+}
+
+// Restrict adds mandatory operator limits. Credentials are only granted by the host catalog.
+func Restrict(request, ceiling *Policy) (*Policy, error) {
+	request = request.Clone()
+	if ceiling == nil {
+		return request, request.Normalize()
+	}
+	if request == nil {
+		copy := *ceiling.Clone()
+		copy.Secrets = nil
+		copy.AllowLandlock = false
+		return &copy, copy.Normalize()
+	}
+	p := *request
+	if err := p.Normalize(); err != nil {
+		return nil, err
+	}
+	p.CPUs = capValue(p.CPUs, ceiling.CPUs)
+	p.MemoryMiB = capValue(p.MemoryMiB, ceiling.MemoryMiB)
+	p.PidsMax = capValue(p.PidsMax, ceiling.PidsMax)
+	p.DiskGiB = capValue(p.DiskGiB, ceiling.DiskGiB)
+	p.TimeoutSeconds = capValue(p.TimeoutSeconds, ceiling.TimeoutSeconds)
+	p.MaxOutputBytes = capValue(p.MaxOutputBytes, ceiling.MaxOutputBytes)
+	p.DenyRead = append(slices.Clone(p.DenyRead), ceiling.DenyRead...)
+	p.AllowLandlock = p.AllowLandlock && ceiling.AllowLandlock
+	if ceiling.Network == "none" || p.Network == "" {
+		p.Network = ceiling.Network
+	}
+	if ceiling.AllowDomains != nil {
+		if p.AllowDomains == nil {
+			p.AllowDomains = slices.Clone(ceiling.AllowDomains)
+		} else {
+			p.AllowDomains = slices.DeleteFunc(slices.Clone(p.AllowDomains), func(v string) bool { return !slices.Contains(ceiling.AllowDomains, v) })
+		}
+	}
+	if ceiling.Secrets != nil {
+		for _, s := range p.Secrets {
+			if !slices.Contains(ceiling.Secrets, s) {
+				return nil, fmt.Errorf("credential %q is outside operator policy", s)
+			}
+		}
+	}
+	return &p, p.Normalize()
+}

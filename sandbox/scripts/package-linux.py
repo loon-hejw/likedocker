@@ -25,7 +25,7 @@ def package(arch):
     tools.mkdir(exist_ok=True, parents=True)
     env = dict(os.environ, GOOS="linux", GOARCH=arch, CGO_ENABLED="0")
     subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-ldflags=-s -w", "-o",
-                    str(tools) + "/", "./cmd/..."], cwd=BASE, env=env, check=True)
+                    str(tools) + "/", "./cmd/..."], cwd=BASE.parent, env=env, check=True)
     subprocess.run(["bash", SCRIPTS / "fetch-linux-assets.sh", arch, work / "downloads"], check=True)
     tag = "likedocker-sandbox-toolchain:bookworm-" + arch
     with (SCRIPTS / "linux-rootfs.Dockerfile").open("rb") as recipe:
@@ -34,7 +34,7 @@ def package(arch):
         staging = Path(tmp)
         notices = staging / "notices"
         notices.mkdir()
-        copy_go_notices(BASE, notices, ["./cmd/..."], env)
+        copy_go_notices(BASE.parent, notices, ["./cmd/..."], env)
         output = staging / "out"
         output.mkdir()
         image = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", tag], text=True).strip()

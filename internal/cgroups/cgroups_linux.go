@@ -10,18 +10,15 @@ import (
 // New creates a cgroup directory for the given container id under the default
 // root. It requires cgroup v2 and root privileges.
 //
-// In cgroup v2, a child cgroup only exposes a controller's interface files
-// (memory.max, cpu.max, ...) when that controller is enabled in the parent's
-// cgroup.subtree_control. New therefore ensures the parent root exists and
-// delegates the cpu and memory controllers to its children before creating the
-// per-container directory.
+// Each requested controller is delegated when its limit is configured.
 func New(id string) (*Cgroup, error) {
-	c := &Cgroup{root: defaultRoot, id: id}
+	return NewAt(defaultRoot, id)
+}
+
+func NewAt(root, id string) (*Cgroup, error) {
+	c := &Cgroup{root: root, id: id}
 	if err := os.MkdirAll(c.root, 0755); err != nil {
 		return nil, fmt.Errorf("create cgroup root %s: %w", c.root, err)
-	}
-	if err := c.enableControllers(); err != nil {
-		return nil, err
 	}
 	if err := os.MkdirAll(c.path(), 0755); err != nil {
 		return nil, fmt.Errorf("create cgroup %s: %w", c.path(), err)
@@ -35,21 +32,28 @@ func FromID(id string) *Cgroup {
 	return &Cgroup{root: defaultRoot, id: id}
 }
 
-// enableControllers writes to the root cgroup's cgroup.subtree_control so that
-// child cgroups gain cpu and memory interface files. Writing controllers that
-// are already enabled is a no-op for the kernel.
-func (c *Cgroup) enableControllers() error {
+func (c *Cgroup) enableController(name string) error {
 	subtree := filepath.Join(c.root, "cgroup.subtree_control")
-	if err := os.WriteFile(subtree, []byte("+cpu +memory"), 0644); err != nil {
+	if err := os.WriteFile(subtree, []byte("+"+name), 0644); err != nil {
 		return fmt.Errorf("enable controllers in %s: %w", subtree, err)
 	}
 	return nil
 }
 
-// SetMemory sets memory.max from a human-readable size like "256m".
+// SetPids limits threads and processes in the entire task cgroup.
+func (c *Cgroup) SetPids(n int) error {
+	if err := c.enableController("pids"); err != nil {
+		return err
+	}
+	return os.WriteFile(c.file("pids.max"), []byte(strconv.Itoa(n)), 0644)
+}
+
 func (c *Cgroup) SetMemory(value string) error {
 	bytes, err := parseMemory(value)
 	if err != nil {
+		return err
+	}
+	if err := c.enableController("memory"); err != nil {
 		return err
 	}
 	if err := os.WriteFile(c.file("memory.max"), []byte(strconv.FormatInt(bytes, 10)), 0644); err != nil {
@@ -62,6 +66,9 @@ func (c *Cgroup) SetMemory(value string) error {
 func (c *Cgroup) SetCPU(value string) error {
 	maxv, err := parseCPU(value)
 	if err != nil {
+		return err
+	}
+	if err := c.enableController("cpu"); err != nil {
 		return err
 	}
 	if err := os.WriteFile(c.file("cpu.max"), []byte(maxv), 0644); err != nil {
@@ -87,3 +94,5 @@ func (c *Cgroup) Delete() error {
 	}
 	return nil
 }
+
+func (c *Cgroup) Open() (*os.File, error) { return os.Open(c.path()) }

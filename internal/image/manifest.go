@@ -1,94 +1,170 @@
 package image
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/hejw/likedocker/internal/core/filetree"
+	"github.com/hejw/likedocker/internal/core/storage"
 )
 
 // ImageManifest is likedocker's own per-image record (not an OCI manifest).
 // Layers are diffIDs ordered bottom (base) to top.
 type ImageManifest struct {
-	Name       string    `json:"name"`
-	Tag        string    `json:"tag"`
-	Registry   string    `json:"registry"`
-	Platform   string    `json:"platform"`
-	Env        []string  `json:"env,omitempty"`
-	Entrypoint []string  `json:"entrypoint,omitempty"`
-	Cmd        []string  `json:"cmd,omitempty"`
-	WorkingDir string    `json:"working_dir,omitempty"`
-	Layers     []string  `json:"layers"`
-	PulledAt   time.Time `json:"pulled_at"`
+	ManifestDigest string    `json:"manifest_digest,omitempty"`
+	Name           string    `json:"name"`
+	Tag            string    `json:"tag"`
+	Digest         string    `json:"digest,omitempty"`
+	Registry       string    `json:"registry"`
+	Platform       string    `json:"platform"`
+	Env            []string  `json:"env,omitempty"`
+	Entrypoint     []string  `json:"entrypoint,omitempty"`
+	Cmd            []string  `json:"cmd,omitempty"`
+	WorkingDir     string    `json:"working_dir,omitempty"`
+	Layers         []string  `json:"layers"`
+	PulledAt       time.Time `json:"pulled_at"`
 }
 
-// WriteImageManifest persists m under the image's manifest path.
+func (m ImageManifest) reference() (Reference, error) {
+	if m.Digest != "" {
+		return ParseReference(m.Name + "@" + m.Digest)
+	}
+	return ParseReference(m.Name + ":" + m.Tag)
+}
+
 func (s *Store) WriteImageManifest(m ImageManifest) error {
-	if err := os.MkdirAll(s.ImageDir(m.Name, m.Tag), 0755); err != nil {
-		return fmt.Errorf("create image dir: %w", err)
-	}
-	data, err := json.MarshalIndent(m, "", "  ")
+	r, err := m.reference()
 	if err != nil {
-		return fmt.Errorf("marshal manifest: %w", err)
+		return err
 	}
-	return os.WriteFile(s.ImageManifestPath(m.Name, m.Tag), data, 0644)
+	if m.Name != r.Repository || m.Tag != r.Tag {
+		return fmt.Errorf("invalid manifest reference %q", r)
+	}
+	return storage.WriteJSON(s.ImageManifestPath(m.Name, r.key()), m, 0755, 0644)
 }
 
-// ReadImageManifest loads the manifest for name:tag.
 func (s *Store) ReadImageManifest(name, tag string) (ImageManifest, error) {
-	var m ImageManifest
-	data, err := os.ReadFile(s.ImageManifestPath(name, tag))
+	r, err := ParseReference(name + ":" + tag)
 	if err != nil {
-		return m, fmt.Errorf("read manifest %s:%s: %w", name, tag, err)
+		return ImageManifest{}, err
 	}
-	if err := json.Unmarshal(data, &m); err != nil {
-		return m, fmt.Errorf("parse manifest %s:%s: %w", name, tag, err)
-	}
-	return m, nil
+	return s.Lookup(r)
 }
 
-// ListImages returns all stored images by scanning <root>/images for manifests.
-// It walks recursively so repository names containing slashes (e.g.
-// "ghcr.io/user/repo") are handled correctly.
-func (s *Store) ListImages() ([]ImageManifest, error) {
-	root := filepath.Join(s.Root, "images")
-	var out []ImageManifest
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil // images/ doesn't exist yet
+func (s *Store) Lookup(r Reference) (ImageManifest, error) {
+	var m ImageManifest
+	path := s.ImageManifestPath(r.Repository, r.key())
+	err := storage.ReadJSON(path, &m)
+	if err == nil {
+		found, e := m.reference()
+		if e != nil || found != r {
+			return m, fmt.Errorf("manifest reference mismatch at %s", path)
+		}
+		return m, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return m, err
+	}
+	// Older versions split registry ports and digests at the last colon.
+	if r.Digest != "" || strings.Contains(r.Repository, ":") {
+		found := false
+		err = s.walkImages(func(_ string, other ImageManifest) error {
+			ref, e := other.reference()
+			if e == nil && ref == r {
+				m = other
+				m.Name, m.Tag, m.Digest = r.Repository, r.Tag, r.Digest
+				found = true
 			}
+			return nil
+		})
+		if err != nil || found {
+			return m, err
+		}
+	}
+	return m, fmt.Errorf("image %s: %w", r, fs.ErrNotExist)
+}
+
+func (s *Store) walkImages(visit func(string, ImageManifest) error) error {
+	root := filepath.Join(s.Root, "images")
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		if d.IsDir() || d.Name() != "manifest.json" {
 			return nil
 		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil // skip unreadable
-		}
 		var m ImageManifest
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil // skip unparseable/partial
+		if err := storage.ReadJSON(path, &m); err != nil {
+			return fmt.Errorf("read %s: %w", path, err)
 		}
-		out = append(out, m)
+		return visit(path, m)
+	})
+}
+
+func (s *Store) ListImages() ([]ImageManifest, error) {
+	var out []ImageManifest
+	index := map[Reference]int{}
+	err := s.walkImages(func(path string, m ImageManifest) error {
+		r, err := m.reference()
+		if err != nil {
+			return err
+		}
+		m.Name, m.Tag, m.Digest = r.Repository, r.Tag, r.Digest
+		if i, ok := index[r]; ok {
+			if path == s.ImageManifestPath(r.Repository, r.key()) {
+				out[i] = m
+			}
+		} else {
+			index[r] = len(out)
+			out = append(out, m)
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *Store) RemoveImage(name, tag string) error {
+	r, err := ParseReference(name + ":" + tag)
+	if err != nil {
+		return err
+	}
+	return s.RemoveReference(r)
+}
+
+func (s *Store) RemoveReference(r Reference) error {
+	lock, err := s.LockLayers(false)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	var paths []string
+	err = s.walkImages(func(path string, m ImageManifest) error {
+		if ref, e := m.reference(); e == nil && ref == r {
+			paths = append(paths, path)
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return out, nil
-}
-
-// RemoveImage deletes the image's manifest dir. Shared layers are not GC'd.
-func (s *Store) RemoveImage(name, tag string) error {
-	if _, err := os.Stat(s.ImageManifestPath(name, tag)); err != nil {
-		return fmt.Errorf("image %s:%s not found", name, tag)
+	if len(paths) == 0 {
+		return fmt.Errorf("image %s: %w", r, fs.ErrNotExist)
 	}
-	return os.RemoveAll(s.ImageDir(name, tag))
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		_ = os.Remove(filepath.Dir(path)) // A nested repository may still use this directory.
+	}
+	return nil
 }
 
 // PruneLayers deletes content-addressed layer directories under
@@ -96,39 +172,66 @@ func (s *Store) RemoveImage(name, tag string) error {
 // diffID hexes removed and the total bytes reclaimed. A missing layers dir is
 // not an error.
 func (s *Store) PruneLayers() (removed []string, freed int64, err error) {
-	imgs, err := s.ListImages()
+	lock, err := s.LockLayers(false)
 	if err != nil {
 		return nil, 0, err
 	}
+	defer lock.Close()
 	inUse := map[string]bool{}
-	for _, m := range imgs {
+	views := map[string]bool{}
+	err = s.walkImages(func(_ string, m ImageManifest) error {
+		key, err := viewKey(m)
+		if err != nil {
+			return err
+		}
+		views[key] = true
 		for _, diffID := range m.Layers {
 			inUse[layerHex(diffID)] = true
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
 	}
 
 	layersDir := filepath.Join(s.Root, "layers", "sha256")
 	entries, rerr := os.ReadDir(layersDir)
-	if rerr != nil {
-		if os.IsNotExist(rerr) {
-			return nil, 0, nil
-		}
+	if rerr != nil && !os.IsNotExist(rerr) {
 		return nil, 0, rerr
 	}
 	for _, e := range entries {
-		if !e.IsDir() || inUse[e.Name()] {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || inUse[e.Name()] {
 			continue
 		}
 		dir := filepath.Join(layersDir, e.Name())
-		size, derr := dirSize(dir)
+		size, derr := removeImageEntry(dir)
 		if derr != nil {
 			return removed, freed, derr
 		}
-		if rmErr := os.RemoveAll(dir); rmErr != nil {
-			return removed, freed, rmErr
+		if e := os.Remove(s.memberPath(e.Name())); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return removed, freed, e
 		}
 		removed = append(removed, e.Name())
 		freed += size
+	}
+	pinned, err := s.pinnedRoots()
+	if err != nil {
+		return removed, freed, err
+	}
+	for key := range views {
+		pinned[key] = true
+	}
+	for _, dir := range []string{"rootfs-cache", "vm-images"} {
+		live := views
+		if dir == "rootfs-cache" {
+			live = pinned
+		}
+		items, n, e := s.pruneCache(dir, live)
+		removed = append(removed, items...)
+		freed += n
+		if e != nil {
+			return removed, freed, e
+		}
 	}
 	return removed, freed, nil
 }
@@ -141,15 +244,16 @@ func layerHex(diffID string) string {
 	return diffID
 }
 
-// dirSize sums the sizes of all regular files under dir.
-func dirSize(dir string) (int64, error) {
+// The caller holds the exclusive layers lock and has verified the entry is unused.
+func removeImageEntry(dir string) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			return nil
+			// Old layers and rootfs views may contain directories with mode 0000.
+			return os.Chmod(path, 0700)
 		}
 		info, ierr := d.Info()
 		if ierr != nil {
@@ -158,5 +262,8 @@ func dirSize(dir string) (int64, error) {
 		total += info.Size()
 		return nil
 	})
-	return total, err
+	if err != nil {
+		return 0, err
+	}
+	return total, filetree.RemoveTree(dir)
 }

@@ -4,12 +4,16 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/hejw/likedocker/internal/core/storage"
+	"golang.org/x/sys/unix"
 )
 
 // Import extracts a rootfs tar (optionally gzip-compressed) as a single
@@ -31,6 +35,11 @@ func (s *Store) Import(tarPath, name, tag string) error {
 		r = gz
 	}
 
+	lock, err := s.LockLayers(true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	diffID, err := s.StoreLayer(r)
 	if err != nil {
 		return fmt.Errorf("store layer: %w", err)
@@ -42,79 +51,78 @@ func (s *Store) Import(tarPath, name, tag string) error {
 	})
 }
 
-// StoreLayer extracts an uncompressed tar stream into a content-addressed
-// layer directory, returning the diffID ("sha256:<hex>"). Extraction happens
-// in a temp dir that is atomically renamed into place; an already-present
-// layer with the same diffID is reused (the temp dir is discarded).
-func (s *Store) StoreLayer(tarStream io.Reader) (string, error) {
-	base := filepath.Join(s.Root, "layers", "sha256")
-	if err := os.MkdirAll(base, 0755); err != nil {
-		return "", err
-	}
-	tmp, err := os.MkdirTemp(base, ".tmp-")
-	if err != nil {
-		return "", err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.RemoveAll(tmp)
-		}
-	}()
+// StoreLayer publishes a freshly imported tar under its uncompressed digest.
+func (s *Store) StoreLayer(stream io.Reader) (string, error) { return s.extractLayer("", stream) }
 
-	h := sha256.New()
-	if err := ExtractTar(io.TeeReader(tarStream, h), tmp); err != nil {
-		return "", err
+func (s *Store) HasLayer(id string) (bool, error) {
+	info, err := os.Lstat(s.LayerPath(id))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	diffID := "sha256:" + fmt.Sprintf("%x", h.Sum(nil))
-
-	final := s.LayerPath(diffID)
-	if _, err := os.Stat(final); err == nil {
-		return diffID, nil // already have this layer
+	if err == nil && !info.IsDir() {
+		return false, fmt.Errorf("invalid layer directory %s", id)
 	}
-	if err := os.Rename(tmp, final); err != nil {
-		return "", fmt.Errorf("finalize layer: %w", err)
-	}
-	committed = true
-	return diffID, nil
+	return err == nil, err
 }
 
-// StoreLayerKnown is like StoreLayer but for callers (registry) that already
-// know the diffID from the source manifest. If the layer exists it is reused.
-func (s *Store) StoreLayerKnown(diffID string, tarStream io.Reader) error {
-	final := s.LayerPath(diffID)
-	if _, err := os.Stat(final); err == nil {
-		_, _ = io.Copy(io.Discard, tarStream) // drain so callers can move on
-		return nil
+func (s *Store) StoreLayerKnown(id string, stream io.Reader) error {
+	present, err := s.HasLayer(id)
+	if err != nil || present {
+		return err
 	}
+	_, err = s.extractLayer(id, stream)
+	return err
+}
+
+func (s *Store) extractLayer(expected string, stream io.Reader) (string, error) {
 	base := filepath.Join(s.Root, "layers", "sha256")
 	if err := os.MkdirAll(base, 0755); err != nil {
-		return err
+		return "", err
 	}
 	tmp, err := os.MkdirTemp(base, ".tmp-")
 	if err != nil {
-		return err
+		return "", err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.RemoveAll(tmp)
+	defer os.RemoveAll(tmp)
+	hash := sha256.New()
+	reader := io.TeeReader(stream, hash)
+	members := map[string]Member{}
+	if err = extractTar(reader, tmp, members); err != nil {
+		return "", err
+	}
+	// The DiffID covers the complete stream, including padding after the tar end marker.
+	if _, err = io.Copy(io.Discard, reader); err != nil {
+		return "", err
+	}
+	id := fmt.Sprintf("sha256:%x", hash.Sum(nil))
+	if expected != "" && id != expected {
+		return "", fmt.Errorf("layer digest %s differs from %s", id, expected)
+	}
+	if err = storage.WriteJSON(s.memberPath(id), members, 0755, 0644); err != nil {
+		return "", err
+	}
+	present, err := s.HasLayer(id)
+	if err != nil || present {
+		return id, err
+	}
+	if err = os.Rename(tmp, s.LayerPath(id)); err != nil {
+		// A concurrent pull may have published the same verified layer first.
+		if present, check := s.HasLayer(id); check == nil && present {
+			return id, nil
 		}
-	}()
-	if err := ExtractTar(tarStream, tmp); err != nil {
-		return err
+		return "", fmt.Errorf("finalize layer: %w", err)
 	}
-	if err := os.Rename(tmp, final); err != nil {
-		return fmt.Errorf("finalize layer: %w", err)
-	}
-	committed = true
-	return nil
+	return id, nil
 }
 
 // ExtractTar unpacks a tar stream into dest, rejecting any entry that would
 // escape dest lexically or by following an existing symlinked parent.
 // Character/block devices and FIFOs are skipped.
 func ExtractTar(r io.Reader, dest string) error {
+	return extractTar(r, dest, nil)
+}
+
+func extractTar(r io.Reader, dest string, members map[string]Member) error {
 	cleanDest := filepath.Clean(dest)
 	tr := tar.NewReader(r)
 	for {
@@ -126,6 +134,9 @@ func ExtractTar(r io.Reader, dest string) error {
 			return err
 		}
 
+		if !filepath.IsLocal(hdr.Name) {
+			return fmt.Errorf("illegal path in tar: %q", hdr.Name)
+		}
 		target := filepath.Join(dest, hdr.Name)
 		if target != cleanDest && !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) {
 			return fmt.Errorf("illegal path in tar: %q", hdr.Name)
@@ -134,16 +145,33 @@ func ExtractTar(r io.Reader, dest string) error {
 			return err
 		}
 
+		if members != nil {
+			members[filepath.Clean(hdr.Name)] = Member{Mode: hdr.Mode, UID: hdr.Uid, GID: hdr.Gid, Type: hdr.Typeflag, Link: hdr.Linkname, ModTime: hdr.ModTime, Size: hdr.Size}
+		}
+		mode := os.FileMode(hdr.Mode).Perm()
+		if members != nil {
+			if hdr.Typeflag == tar.TypeDir {
+				mode |= 0700
+			} else {
+				mode |= 0600
+			}
+		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, os.FileMode(hdr.Mode)); err != nil {
+			if info, e := os.Lstat(target); e == nil && !info.IsDir() {
+				return fmt.Errorf("expected directory %q", hdr.Name)
+			}
+			if err := os.MkdirAll(target, mode); err != nil {
 				return err
 			}
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 				return err
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode))
+			if info, e := os.Lstat(target); e == nil && !info.Mode().IsRegular() {
+				return fmt.Errorf("expected regular file %q", hdr.Name)
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, mode)
 			if err != nil {
 				return err
 			}
@@ -151,16 +179,40 @@ func ExtractTar(r io.Reader, dest string) error {
 				out.Close()
 				return err
 			}
-			out.Close()
+			if err = out.Close(); err != nil {
+				return err
+			}
 		case tar.TypeSymlink:
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
 			os.Remove(target)
 			if err := os.Symlink(hdr.Linkname, target); err != nil {
 				return err
 			}
 		case tar.TypeLink:
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
+			if !filepath.IsLocal(hdr.Linkname) {
+				return fmt.Errorf("invalid hard link %q", hdr.Linkname)
+			}
 			linkTarget := filepath.Join(dest, hdr.Linkname)
 			if linkTarget != cleanDest && !strings.HasPrefix(linkTarget, cleanDest+string(os.PathSeparator)) {
 				return fmt.Errorf("illegal hardlink target in tar: %q", hdr.Linkname)
+			}
+			if err := ensureNoSymlinkInParents(cleanDest, linkTarget); err != nil {
+				return err
+			}
+			info, err := os.Lstat(linkTarget)
+			if members != nil && os.IsNotExist(err) {
+				continue
+			} // A hardlink may refer to another layer.
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("expected regular hard link source %q", hdr.Linkname)
 			}
 			os.Remove(target)
 			if err := os.Link(linkTarget, target); err != nil {

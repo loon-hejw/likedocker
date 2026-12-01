@@ -12,9 +12,19 @@ dependency on Docker or containerd at runtime.
 > (Alpine, golang, kaniko, …), builds container images in a pipeline, and even
 > runs **inside** Docker.
 
-For LLM tools, the Linux ARM64 and AMD64 offline bundles ship both KVM-free process isolation and Firecracker microVMs with remote system disks. Apple Silicon also has a native offline bundle. Native tasks include per-task Python environments, Node.js, and optional filesystem or S3 workspace snapshots. A user's sessions can publish and sync project files with file-level conflict detection while keeping their installed dependencies private. [Sandbox setup and MCP integration](sandbox/README.md)
+Use `likedocker sandbox` for LLM tools. The Linux ARM64 and AMD64 offline bundles ship both KVM-free process isolation and Firecracker microVMs with remote system disks. Apple Silicon also has a native offline bundle. Native tasks include per-task Python environments, Node.js, and optional filesystem or S3 workspace snapshots. A user's sessions can publish and sync project files with file-level conflict detection while keeping their installed dependencies private. [Sandbox setup and MCP integration](sandbox/README.md)
 
-For multi-user deployments, the same sandbox binary runs the control service and Linux/KVM workers. Sessions and short jobs share a tenant-scoped HTTPS and MCP entry point. [Multi-node deployment](sandbox/README.md#cluster)
+Use `--policy policy.yaml` on sandbox and Pipeline runs to limit egress domains, bind host-held credentials and enforce workload limits. [Policy fields and credential configuration](sandbox/POLICY.md)
+
+Select a backend with `likedocker sandbox --driver container|microvm|native`. On Linux, both `container` and `microvm` accept OCI images. The native macOS driver uses the Seatbelt offline bundle. Pipeline stages share a workspace and stream logs locally or through the HTTPS controller.
+
+```sh
+likedocker sandbox run --driver container --image alpine:latest -- cat /etc/alpine-release
+likedocker pipeline run --driver native pipeline.yaml
+likedocker pipeline run --driver container --server https://ci.example:8443 --ca ca.pem pipeline.yaml
+```
+
+Remote runs use `LIKEDOCKER_TOKEN`. Workers advertise their drivers, image sources and storage profiles. A Linux machine can run container jobs without KVM. [Worker configuration and remote Pipeline](sandbox/README.md#cluster)
 
 ## Highlights
 
@@ -48,17 +58,15 @@ networking uses `vishvananda/netlink` plus `iptables` for NAT.
 
 ## Requirements
 
-- **Go 1.22+** for native builds and portable tests on macOS or Linux
-- **Linux with cgroup v2** and **root** for container operations (namespaces, mounts, cgroups, iptables)
+- **Go 1.25+** for native builds and portable tests on macOS or Linux
+- **Linux with cgroup v2** and **root** for container services (namespaces, mounts, cgroups, iptables)
 
-State lives under `/var/lib/likedocker` (images, layers, containers, volumes,
-pipeline runs).
+Linux stores images, containers, volumes and pipeline runs under `/var/lib/likedocker`. On macOS, image commands use `~/Library/Application Support/likedocker`. Registry credentials use `~/.likedocker/config.json` on both systems.
 
 ## Build
 
 ```sh
-mkdir -p bin/native
-go build -o bin/native/likedocker .
+make build-native
 ./bin/native/likedocker --help
 go test ./...
 ```
@@ -66,8 +74,7 @@ go test ./...
 To cross-compile a static binary for an ARM64 Linux host, use the command below. Choose `GOARCH=amd64` for an x86-64 host.
 
 ```sh
-mkdir -p bin/linux-arm64
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/linux-arm64/likedocker .
+make build-linux GOARCH=arm64
 ```
 
 The examples below use `./likedocker` on the Linux host that owns the container state. On that host, build it with `go build -o likedocker .` or copy in the matching Linux binary. From macOS, use SSH to reach the host or open a local Lima Linux VM. Mac builds, portable tests, CLI help and shell completion run locally.
@@ -77,7 +84,8 @@ The examples below use `./likedocker` on the Linux host that owns the container 
 ```sh
 sudo ./likedocker pull alpine:latest
 sudo ./likedocker run --image alpine:latest -- echo hello
-sudo ./likedocker run -d --name web --memory 128m --image nginx:latest -p 8080:80
+sudo ./likedocker pull python:3-alpine
+sudo ./likedocker run -d --name web --memory 128m --image python:3-alpine -p 8080:8080 -- python -m http.server 8080 --directory /tmp
 sudo ./likedocker ps
 sudo ./likedocker logs web
 sudo ./likedocker stop web && sudo ./likedocker rm web
@@ -92,21 +100,25 @@ sudo ./likedocker stop web && sudo ./likedocker rm web
 | `stop` / `rm` / `exec` | Stop / remove / exec into a container |
 | `pull` / `images` / `rmi` | Pull an OCI image / list / remove |
 | `image import` | Import a rootfs tar as an image |
-| `image prune` | Remove layers not referenced by any image |
+| `image prune` | Remove unused layers and materialized image caches |
 | `login` / `logout` | Manage registry credentials |
 | `volume create/ls/rm` | Manage named volumes |
+| `sandbox` | Manage sessions, run jobs and serve workspace tools over MCP |
+| `server` / `worker` | Start the cluster controller or advertise local drivers |
 | `pipeline run` | Run a CI pipeline from YAML |
 | `pipeline ls` / `inspect` / `logs` | List runs / show a run / read stage logs |
 
+Sessions, jobs and Pipeline stages default to `none`. Pass `--network egress` for filtered public HTTP(S). Container services default to `bridge` and can publish ports.
+
 Common `run` flags: `--image`, `--memory`, `--cpu`, `--name`, `-d/--detach`,
-`--network bridge|none`, `-p host:container`, `-v name:/path` or
+`--network bridge|none|egress`, `-p host:container`, `-v name:/path` or
 `-v /host:/path`, `--privileged`, `--hostname`.
+
+Pull and run accept registry ports, tags, and SHA-256 digest references. The same reference can be passed to `rmi`. A cached layer is reused without downloading its blob again.
 
 ## CI pipelines
 
-A pipeline is YAML: ordered stages, each run in a container, sharing one
-`workspace`. Host source is copied in via `context:`; the pipeline stops on the
-first failing stage; per-stage output is streamed live **and** saved.
+A pipeline runs YAML stages in order on the selected driver. The stages share a workspace seeded from `context:`. Output streams live and is saved per stage. The first failed stage stops the run.
 
 ```yaml
 image: golang:alpine        # default stage image
@@ -142,8 +154,8 @@ Each builds an image that `docker load && docker run` confirms runnable.
 Notes:
 - The run's `workspace` is deleted on completion by default (keeping only
   `run.json` and `logs/`); pass `--keep-workspace` to retain build artifacts.
-- kaniko pulls non-`scratch` base images from a registry, so forward your proxy
-  if needed: `sudo HTTPS_PROXY=... ./likedocker pipeline run ...`.
+
+Use `--network egress` for stages that fetch dependencies. Host proxy variables are local to the caller.
 
 ## Private registries
 
@@ -162,11 +174,9 @@ is `index.docker.io`). Run `login` and `pull` under the same user (e.g. both wit
 
 ## Nested likedocker (`run --privileged`)
 
-likedocker containers run as root with full capabilities, so a likedocker
-container can host another. The only missing piece for an image-based container
-is a writable cgroup2: `run --privileged` mounts `cgroup2` at `/sys/fs/cgroup`
-inside the container, letting an inner likedocker create cgroups (so the inner
-`--memory`/`--cpu` work).
+New services run their payload in a private user and IPC namespace. UID 0 maps to host UID 65534. An allowlist seccomp filter, a 512-task cgroup limit and `no_new_privs` also apply to `likedocker exec`. New named volumes are writable by the service identity. Host bind mounts use host file permissions.
+
+Trusted local operators can use `run --privileged` for host filesystem access or nested likedocker. It mounts cgroup2 at `/sys/fs/cgroup` so inner workloads can apply CPU and memory limits.
 
 It also runs inside a standard container engine. Build an image and run a
 pipeline inside Docker:
@@ -193,18 +203,21 @@ Validated against likedocker-in-likedocker, containerd/nerdctl, and Docker.
 ## Project layout
 
 ```
-cmd/                 cobra commands (run, pull, pipeline, …)
-internal/runtime/    re-exec bootstrap, namespaces, pivot_root, /dev, cgroup mount
-internal/image/      content-addressed store, tar import, overlayfs
-internal/registry/   OCI pull (go-containerregistry)
-internal/auth/       registry credentials
-internal/cgroups/    cgroup v2 manager
-internal/network/    bridge / veth / NAT
-internal/volume/     named & bind volumes
-internal/state/      container persistence + reconcile
-internal/pipeline/   YAML parser + executor + run records
-examples/            go / python / node / java CI examples
-docs/superpowers/    per-milestone specs and plans
+cmd/                 likedocker, likedocker-guest and likedocker-proxy entry points
+internal/cli/        Cobra commands and platform checks
+internal/driver/     driver contracts and container, microvm and native backends
+internal/sandbox/session/   session lifecycle and snapshot recovery
+internal/runtime/    Linux service namespaces and mounts
+internal/core/       persistence, file trees, process and concurrency primitives
+internal/image/      OCI layers, rootfs cache and ext4 materialization
+internal/pipeline/   stage execution, logs and run records
+internal/cluster/    scheduling, workers and remote Pipeline
+internal/rpc/        tool calls and stage transfers
+internal/tools/      MCP server
+internal/workspace/  workspace merges
+internal/snapshot/   directory and S3 storage
+sandbox/             release scripts and end-to-end verification
+tests/               dependency guards and driver contract tests
 ```
 
 ## Milestones
@@ -226,14 +239,7 @@ docs/superpowers/    per-milestone specs and plans
 
 ## Limitations
 
-likedocker is a learning project, **not a production runtime**:
-
-- No user namespaces, seccomp, or capability dropping — containers run as real
-  root with full capabilities.
-- No cgroup-namespace isolation for nested cgroups yet.
-- `pull` has no `--skip-tls-verify`; tar extraction uses a lexical (not
-  `openat2`) traversal guard.
-- PID-based lifecycle (no daemon); assumes cgroup v2 and a Linux host.
+Linux container services require host root, cgroup v2 and kernel mount support. Privileged nested services are intended for trusted workloads. Linux container sandboxes use user namespaces, seccomp and capability dropping. Rootless quotas require delegated cgroups. Firecracker requires KVM. macOS Seatbelt shares the host kernel, uses the offline bundle and accepts working directories within the workspace.
 
 ## License
 

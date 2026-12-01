@@ -1,4 +1,5 @@
 /var/lib/likedocker/
 *.test
-likedocker
+/likedocker
 bin/
+.DS_Store

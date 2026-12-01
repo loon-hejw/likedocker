@@ -1,11 +1,12 @@
 package pipeline
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/hejw/likedocker/internal/core/storage"
 )
 
 // pipelinesDir returns <root>/pipelines.
@@ -16,13 +17,9 @@ func pipelinesDir(root string) string {
 // LoadRun reads the run record for runID under root.
 func LoadRun(root, runID string) (*RunRecord, error) {
 	path := filepath.Join(pipelinesDir(root), runID, "run.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("load run %q: %w", runID, err)
-	}
 	var rec RunRecord
-	if err := json.Unmarshal(data, &rec); err != nil {
-		return nil, fmt.Errorf("parse run %q: %w", runID, err)
+	if err := storage.ReadJSON(path, &rec); err != nil {
+		return nil, fmt.Errorf("load run %q: %w", runID, err)
 	}
 	return &rec, nil
 }

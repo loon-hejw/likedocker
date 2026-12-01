@@ -72,11 +72,18 @@ def measurements(tasks):
         raw = t[key]
         fmt = "%Y-%m-%dT%H:%M:%S.%f%z" if "." in raw else "%Y-%m-%dT%H:%M:%S%z"
         return datetime.datetime.strptime(raw, fmt).timestamp()
-    def p95(values):
-        return round(sorted(values)[math.ceil(.95 * len(values)) - 1], 2)
-    print(json.dumps({"samples": len(tasks), "p95_queue_ms": p95([1000*(stamp(t,"placed_at")-stamp(t,"queued_at")) for t in tasks]),
-        "p95_disk_ms": p95([t["disk_ms"] for t in tasks]), "p95_guest_ready_ms": p95([t["boot_ms"] for t in tasks]),
-        "p95_first_exec_ms": p95([1000*(stamp(t,"first_exec_at")-stamp(t,"queued_at")) for t in tasks])}), flush=True)
+    phases = {
+        "queue_ms": [1000*(stamp(t,"placed_at")-stamp(t,"queued_at")) for t in tasks],
+        "disk_ms": [t["disk_ms"] for t in tasks],
+        "guest_ready_ms": [t["boot_ms"] for t in tasks],
+        "first_exec_ms": [1000*(stamp(t,"first_exec_at")-stamp(t,"queued_at")) for t in tasks],
+    }
+    metrics = {"samples": len(tasks)}
+    for phase, values in phases.items():
+        ordered = sorted(values)
+        for percentile in (50, 95):
+            metrics[f"p{percentile}_{phase}"] = round(ordered[math.ceil(percentile/100 * len(ordered)) - 1], 2)
+    print(json.dumps(metrics), flush=True)
 
 
 def sample(apis, concurrency, spec, window):
@@ -97,6 +104,9 @@ def sample(apis, concurrency, spec, window):
     def first_command(item):
         api, sid = item
         # Guest-generated data, followed by fsync on the remote root disk.
+        first = api.request("POST", f"{prefix}/{sid}/call", {"op": "exec", "args": ["sh", "-c", "exit 0"]})
+        if first["exit_code"] or first.get("timed_out"):
+            raise RuntimeError(first)
         command = ("import os,time,tempfile; b=os.urandom(4*1024*1024); f=tempfile.TemporaryFile(dir='.'); "
                    "t=time.monotonic(); f.write(b); f.flush(); os.fsync(f.fileno()); "
                    "print(round(4/(time.monotonic()-t),2))")

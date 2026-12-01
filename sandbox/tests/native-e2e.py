@@ -62,7 +62,7 @@ def packages(directory):
 def test(directory, port):
     subprocess.run(["/usr/bin/tar", "-xzf", ARCHIVE, "-C", directory], check=True)
     bundle = directory / RELEASE
-    command = [bundle / "likedocker-sandbox"] + (["native"] if LINUX else [])
+    command = [bundle / "likedocker", "sandbox", "--driver", "container" if LINUX else "native"]
     shared = directory / "shared"
     shared.mkdir()
     (bundle / "config.json").write_text(json.dumps({"storage": {
@@ -94,6 +94,12 @@ def test(directory, port):
 
     cli("doctor")
     task = cli("create").strip()
+    assert any(item["id"] == task for item in json.loads(cli("list")))
+    cli("exec", task, "--", "sh", "-c", "printf original > retained")
+    cli("stop", task)
+    cli("start", task)
+    assert cli("exec", task, "--", "cat", "retained") == "original"
+    cli("exec", task, "--", "rm", "retained")
     other = cli("create").strip()
     work = bundle / "data/tasks" / task / "workspace"
     sibling = bundle / "data/tasks" / other / "workspace/marker"
@@ -116,7 +122,18 @@ def test(directory, port):
     if LINUX:
         run("python", "-c", "import os,pathlib; assert os.getuid()==1000 and os.getcwd()=='/workspace'; "
             "s=dict(line.split(':',1) for line in pathlib.Path('/proc/self/status').read_text().splitlines() if ':' in line); "
-            "assert int(s['CapEff'],16)==0 and int(s['NoNewPrivs'])==1 and int(s['Seccomp'])==2")
+            "assert all(int(s[k],16)==0 for k in ('CapEff','CapPrm','CapInh','CapAmb','CapBnd')); "
+            "assert int(s['NoNewPrivs'])==1 and int(s['Seccomp'])==2")
+        run("python", "-c", """import os
+for path, mib, readonly in [('/dev', 1, True), ('/run', 1, True), ('/dev/shm', 64, False)]:
+    mount = os.statvfs(path)
+    assert mount.f_flag & os.ST_NOEXEC and bool(mount.f_flag & os.ST_RDONLY) == readonly, path
+    assert 0 < mount.f_blocks * mount.f_frsize <= mib * 1024 * 1024, path
+with open('/dev/shm/mount-check', 'w') as f:
+    f.write('ok')
+os.unlink('/dev/shm/mount-check')
+""")
+        run("unshare","--user","true", expected=1)
         run("touch", "/usr/host-write-test", expected=None)
         run("python", "-c", "import socket\ntry: socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)\n"
             "except PermissionError: pass\nelse: raise AssertionError('unexpected socket family')")
@@ -158,7 +175,7 @@ def test(directory, port):
         finally:
             proc.stdin.close()
             proc.wait(timeout=5)
-    public = cli("create", "--network", "public").strip()
+    public = cli("create", "--network", "egress").strip()
     assert cli("exec", public, "--", "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
                f"http://127.0.0.1:{port}/") == "403"
     time.sleep(2.3)

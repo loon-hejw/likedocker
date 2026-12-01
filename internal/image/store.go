@@ -3,12 +3,18 @@
 package image
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/hejw/likedocker/internal/core/storage"
 )
 
 // DefaultRoot is the default on-disk location for image and container data.
-const DefaultRoot = "/var/lib/likedocker"
+const DefaultRoot = storage.DefaultRoot
 
 // Store is the on-disk image/container data store rooted at Root.
 type Store struct {
@@ -41,17 +47,61 @@ func (s *Store) LayerPath(diffID string) string {
 	return filepath.Join(s.Root, "layers", "sha256", layerHex(diffID))
 }
 
-// ContainerDir returns <root>/containers/<id>.
-func (s *Store) ContainerDir(id string) string {
-	return filepath.Join(s.Root, "containers", id)
+// LockLayers coordinates layer publishers with garbage collection across CLI processes.
+func (s *Store) LockLayers(shared bool) (*os.File, error) {
+	return storage.Lock(filepath.Join(s.Root, "layers.lock"), shared, 0755)
 }
 
-// ParseImageRef splits "name:tag" into name and tag. A missing or empty tag
-// defaults to "latest".
-func ParseImageRef(ref string) (string, string) {
-	i := strings.LastIndex(ref, ":")
-	if i < 0 || i == len(ref)-1 {
-		return strings.TrimSuffix(ref, ":"), "latest"
+type Reference struct{ Repository, Tag, Digest string }
+
+func (r Reference) String() string {
+	if r.Digest != "" {
+		return r.Repository + "@" + r.Digest
 	}
-	return ref[:i], ref[i+1:]
+	return r.Repository + ":" + r.Tag
+}
+
+func (r Reference) key() string {
+	if r.Digest != "" {
+		return "@" + r.Digest
+	}
+	return r.Tag
+}
+
+var tagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+var repositoryPart = regexp.MustCompile(`^[a-z0-9]+(?:(?:[._-]+)[a-z0-9]+)*$`)
+
+func ParseReference(raw string) (Reference, error) {
+	base, digest, byDigest := strings.Cut(raw, "@")
+	r := Reference{Repository: base, Tag: "latest"}
+	if colon := strings.LastIndex(base, ":"); colon > strings.LastIndex(base, "/") {
+		r.Repository = base[:colon]
+		if tag := base[colon+1:]; tag != "" {
+			r.Tag = tag
+		}
+	}
+	if !tagPattern.MatchString(r.Tag) || !filepath.IsLocal(r.Repository) {
+		return Reference{}, fmt.Errorf("invalid image reference %q", raw)
+	}
+	parts := strings.Split(r.Repository, "/")
+	for i, part := range parts {
+		if i == 0 && len(parts) > 1 && strings.ContainsAny(part, ".:") {
+			if _, err := name.NewRegistry(part); err != nil || part == "." || part == ".." {
+				return Reference{}, fmt.Errorf("invalid registry in %q", raw)
+			}
+			continue
+		}
+		if !repositoryPart.MatchString(part) {
+			return Reference{}, fmt.Errorf("invalid repository in %q", raw)
+		}
+	}
+	if byDigest {
+		if !digestPattern.MatchString(digest) {
+			return Reference{}, fmt.Errorf("invalid image digest %q", digest)
+		}
+		r.Tag = ""
+		r.Digest = digest
+	}
+	return r, nil
 }

@@ -3,9 +3,12 @@ package registry
 import (
 	"archive/tar"
 	"bytes"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -35,7 +38,9 @@ func tarLayer(t *testing.T, files map[string]string) v1.Layer {
 	return l
 }
 
-func newTestRegistry(t *testing.T) string {
+func newTestRegistry(t *testing.T) string { return registryWithObserver(t, nil) }
+
+func registryWithObserver(t *testing.T, observe func(*http.Request)) string {
 	t.Helper()
 	// Exercise anonymous pulls independently of the developer's credential helper.
 	configDir := t.TempDir()
@@ -43,7 +48,13 @@ func newTestRegistry(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Setenv("DOCKER_CONFIG", configDir)
-	srv := httptest.NewServer(registry.New())
+	handler := registry.New()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if observe != nil {
+			observe(r)
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	return srv.Listener.Addr().String()
 }
@@ -87,8 +98,11 @@ func TestPullExtractsLayers(t *testing.T) {
 		t.Errorf("missing extracted files: %+v", found)
 	}
 
-	storeName, storeTag := image.ParseImageRef(host + "/test/img:v1")
-	m, err := store.ReadImageManifest(storeName, storeTag)
+	reference, err := image.ParseReference(host + "/test/img:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.Lookup(reference)
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
 	}
@@ -130,8 +144,11 @@ func TestPullCapturesConfig(t *testing.T) {
 	if _, err := Pull(store, host+"/cfg/img:v1", "", auth.Credentials{}); err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
-	storeName, storeTag := image.ParseImageRef(host + "/cfg/img:v1")
-	m, err := store.ReadImageManifest(storeName, storeTag)
+	reference, err := image.ParseReference(host + "/cfg/img:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.Lookup(reference)
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
 	}
@@ -177,8 +194,11 @@ func TestPullThenManifestReadable(t *testing.T) {
 		t.Fatalf("Pull: %v", err)
 	}
 
-	storeName, storeTag := image.ParseImageRef(host + "/demo/app:v1")
-	m, err := store.ReadImageManifest(storeName, storeTag)
+	reference, err := image.ParseReference(host + "/demo/app:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.Lookup(reference)
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
 	}
@@ -201,5 +221,56 @@ func TestPullThenManifestReadable(t *testing.T) {
 		if _, err := os.Stat(fp); err != nil {
 			t.Errorf("expected %s in layer %d: %v", wantFiles[i], i, err)
 		}
+	}
+}
+
+func TestCachedLayerSkipsBlobGETForDigestPull(t *testing.T) {
+	layer := tarLayer(t, map[string]string{"cached": "ok"})
+	blob, err := layer.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gets atomic.Int32
+	host := registryWithObserver(t, func(r *http.Request) {
+		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/blobs/"+blob.String()) {
+			gets.Add(1)
+		}
+	})
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag, err := name.NewTag(host+"/demo/cache:v1", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = remote.Write(tag, img); err != nil {
+		t.Fatal(err)
+	}
+	store := image.NewStore(t.TempDir())
+	if _, err = Pull(store, tag.Name(), "", auth.Credentials{}); err != nil {
+		t.Fatal(err)
+	}
+	if gets.Load() == 0 {
+		t.Fatal("cold pull did not read the layer")
+	}
+	gets.Store(0)
+	digest, err := img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := host + "/demo/cache@" + digest.String()
+	if _, err = Pull(store, ref, "", auth.Credentials{}); err != nil {
+		t.Fatal(err)
+	}
+	if n := gets.Load(); n != 0 {
+		t.Errorf("warm pull fetched the layer %d times", n)
+	}
+	parsed, err := image.ParseReference(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Lookup(parsed); err != nil {
+		t.Fatal(err)
 	}
 }

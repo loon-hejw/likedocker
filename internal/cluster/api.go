@@ -1,0 +1,311 @@
+package cluster
+
+import (
+	"context"
+	"net/http"
+
+	taskid "github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/core/taskstate"
+	"github.com/hejw/likedocker/internal/rpc"
+	"github.com/hejw/likedocker/internal/tools"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func writeError(w http.ResponseWriter, err error) {
+	ae := asAPIError(err)
+	if ae.code == 429 || ae.code == 503 {
+		w.Header().Set("Retry-After", "2")
+	}
+	body := map[string]any{"error": ae.message}
+	if ae.unknown {
+		body["outcome_unknown"] = true
+	}
+	jsonReply(w, ae.code, body)
+}
+
+func (s *server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /internal/nodes/{id}", s.heartbeat)
+	handle := func(pattern, perm string, handler authorizedHandler) {
+		mux.HandleFunc(pattern, s.authorize(perm, handler))
+	}
+	handle("POST /v1/sandboxes/{id}/install", permissionManage, s.installPackages)
+	handle("POST /v1/sandboxes/{id}/fork", permissionManage, s.forkSandbox)
+	handle("POST /v1/sandboxes/{id}/merge", permissionManage, s.mergeSandbox)
+	handle("POST /v1/sandboxes", permissionManage, s.submit)
+	handle("POST /v1/sandboxclaims", permissionManage, s.submitClaim)
+	handle("DELETE /v1/sandboxclaims/{id}", permissionManage, s.releaseClaim)
+	handle("GET /v1/sandboxes", permissionRead, s.listSandboxes)
+	handle("GET /v1/sandboxes/{id}", permissionRead, s.getSandbox)
+	for op, pattern := range map[string]string{opStart: "POST /v1/sandboxes/{id}/start", opStop: "POST /v1/sandboxes/{id}/stop", "delete": "DELETE /v1/sandboxes/{id}"} {
+		handle(pattern, permissionManage, s.lifecycle(op))
+	}
+	handle("POST /v1/sandboxes/{id}/call", "", s.callTool)
+	handle("/v1/sandboxes/{id}/mcp", "", s.serveMCP)
+	handle("/v1/sandboxes/{id}/stage", permissionExecute, s.stage)
+	handle("GET /v1/nodes", permissionNodes, s.listNodes)
+	return mux
+}
+
+func (s *server) availability(ctx context.Context, t *Task) error {
+	switch t.State {
+	case forkState, bindingState, taskstate.Starting, taskstate.Running, taskstate.Executing, taskstate.Stopping, taskstate.Removing, taskstate.Recovery:
+		ok, err := s.store.online(ctx, t.Node)
+		if err != nil {
+			return err
+		}
+		if !ok || s.clients[t.Node] == nil {
+			t.State = taskstate.Unknown
+			t.Failure = "worker unavailable; awaiting reconciliation"
+		}
+	}
+	return nil
+}
+
+func (s *server) show(w http.ResponseWriter, ctx context.Context, status int, t Task) error {
+	if err := s.availability(ctx, &t); err != nil {
+		return err
+	}
+	jsonReply(w, status, t)
+	return nil
+}
+
+func (s *server) call(ctx context.Context, p Principal, id string, req rpc.Request) (rpc.Result, error) {
+	var empty rpc.Result
+	if req.Op == rpc.OpInstall {
+		if err := rpc.ValidatePackages(req.Args); err != nil {
+			return empty, problem(400, err.Error())
+		}
+	} else if err := req.ValidateTool(); err != nil {
+		return empty, problem(400, err.Error())
+	}
+	perm := permissionExecute
+	if req.ReadOnly() {
+		perm = permissionRead
+	}
+	if req.Op == rpc.OpInstall {
+		perm = permissionManage
+	}
+	if !p.allows(perm) {
+		return empty, problem(403, "permission required: "+perm)
+	}
+	if _, err := s.store.owned(ctx, p, id); err != nil {
+		return empty, err
+	}
+	release, ok := s.locks.Enter(ctx, id, true)
+	if !ok {
+		return empty, ctx.Err()
+	}
+	defer release()
+	t, err := s.store.owned(ctx, p, id)
+	if err != nil {
+		return empty, err
+	}
+	if err = s.availability(ctx, &t); err != nil {
+		return empty, err
+	}
+	if t.State == taskstate.Unknown {
+		return empty, problem(503, "worker unavailable")
+	}
+	if t.State != taskstate.Running || t.Spec.Kind != "session" || t.Deleting {
+		return empty, conflict(t.State)
+	}
+	if req.Op == rpc.OpInstall && !t.Spec.AllowPackageInstall {
+		return empty, problem(403, "package installation is disabled")
+	}
+	if req.IsWorkspace() && t.Spec.Workspace == "" {
+		return empty, problem(400, "sandbox has no project workspace")
+	}
+	if err = s.store.touch(ctx, id, false); err != nil {
+		return empty, err
+	}
+	out, err := s.rpc(ctx, t, opCall, req)
+	if err != nil {
+		return empty, unknownOutcome("worker reply unavailable; tool outcome unknown, request was not replayed")
+	}
+	if out.Error != "" || out.Result == nil {
+		if (req.Op == rpc.OpInstall || req.Op == rpc.OpExec) && out.State == taskstate.Running {
+			return empty, unknownOutcome("command outcome unknown; request was not replayed: " + out.Error)
+		}
+		return empty, problem(502, "sandbox tool: "+out.Error)
+	}
+	if err = s.store.touch(ctx, id, req.Op == rpc.OpExec && out.Result.ExitCode == 0 && !out.Result.TimedOut); err != nil {
+		return empty, unknownOutcome("result accounting failed; request was not replayed")
+	}
+	return *out.Result, nil
+}
+
+func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := s.cfg.Workers[id]; !ok || !peer(r, id) {
+		http.Error(w, "registered worker certificate required", 403)
+		return
+	}
+	var rep Report
+	if err := decode(http.MaxBytesReader(w, r.Body, 1<<20), &rep); err != nil || !rep.valid() {
+		http.Error(w, "invalid worker report", 400)
+		return
+	}
+	if err := s.store.heartbeat(r.Context(), id, rep); err != nil {
+		writeError(w, err)
+		return
+	}
+	jsonReply(w, 200, struct{}{})
+}
+
+func (s *server) submit(w http.ResponseWriter, r *http.Request, p Principal) error {
+	key := r.Header.Get("Idempotency-Key")
+	if len(key) == 0 || len(key) > 128 {
+		return problem(400, "provide an Idempotency-Key of 1..128 bytes")
+	}
+	var spec Spec
+	if err := decode(http.MaxBytesReader(w, r.Body, 64<<10), &spec); err != nil {
+		return problem(400, "invalid sandbox specification")
+	}
+	if err := s.admitPolicy(&spec, p); err != nil {
+		return problem(400, err.Error())
+	}
+	if spec.Kind != "session" && !p.allows(permissionExecute) {
+		return problem(403, "execute permission required for jobs")
+	}
+	t, err := s.store.submit(r.Context(), p, key, spec)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Location", "/v1/sandboxes/"+t.ID)
+	return s.show(w, r.Context(), 202, t)
+}
+
+func (s *server) listSandboxes(w http.ResponseWriter, r *http.Request, p Principal) error {
+	after := r.URL.Query().Get("after")
+	if after != "" && !taskid.Valid(after) {
+		return problem(400, "invalid pagination cursor")
+	}
+	rows, err := s.store.list(r.Context(), p, after)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		if err := s.availability(r.Context(), &rows[i]); err != nil {
+			return err
+		}
+	}
+	jsonReply(w, 200, rows)
+	return nil
+}
+
+func (s *server) getSandbox(w http.ResponseWriter, r *http.Request, p Principal) error {
+	t, err := s.store.owned(r.Context(), p, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	return s.show(w, r.Context(), 200, t)
+}
+
+func (s *server) installPackages(w http.ResponseWriter, r *http.Request, p Principal) error {
+	var body struct {
+		Packages []string `json:"packages"`
+	}
+	if err := decode(http.MaxBytesReader(w, r.Body, 16<<10), &body); err != nil {
+		return problem(400, "invalid package list")
+	}
+	out, err := s.call(r.Context(), p, r.PathValue("id"), rpc.Request{Op: rpc.OpInstall, Args: body.Packages})
+	if err != nil {
+		return err
+	}
+	jsonReply(w, 200, out)
+	return nil
+}
+
+func (s *server) callTool(w http.ResponseWriter, r *http.Request, p Principal) error {
+	var req rpc.Request
+	if err := decode(http.MaxBytesReader(w, r.Body, rpc.MaxMessage), &req); err != nil {
+		return problem(400, "invalid tool request")
+	}
+	if req.Op == rpc.OpInstall {
+		return problem(400, "use the package management endpoint")
+	}
+	out, err := s.call(r.Context(), p, r.PathValue("id"), req)
+	if err != nil {
+		return err
+	}
+	jsonReply(w, 200, out)
+	return nil
+}
+
+func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, p Principal) error {
+	if !p.allows(permissionRead) && !p.allows(permissionExecute) {
+		return problem(403, "tool permission required")
+	}
+	t, err := s.store.owned(r.Context(), p, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if t.Spec.Kind != "session" || t.State == taskstate.Deleted {
+		return conflict(t.State)
+	}
+	stream, err := tools.ProgressRequest(w, r)
+	if err != nil {
+		return problem(413, "MCP request exceeds message limit")
+	}
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return tools.Server(func(ctx context.Context, req rpc.Request) (rpc.Result, error) { return s.call(ctx, p, t.ID, req) }, t.Spec.Workspace != "", t.ID)
+	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: !stream})
+	h.ServeHTTP(w, r)
+	return nil
+}
+
+func (s *server) listNodes(w http.ResponseWriter, r *http.Request, _ Principal) error {
+	out, err := s.store.nodes(r.Context())
+	if err != nil {
+		return err
+	}
+	jsonReply(w, 200, out)
+	return nil
+}
+
+func (s *server) lifecycle(op string) authorizedHandler {
+	return func(w http.ResponseWriter, r *http.Request, p Principal) error {
+		id := r.PathValue("id")
+		if _, err := s.store.owned(r.Context(), p, id); err != nil {
+			return err
+		}
+		release, ok := s.locks.Enter(r.Context(), id, true)
+		if !ok {
+			return r.Context().Err()
+		}
+		defer release()
+		if err := s.store.action(r.Context(), p, id, op); err != nil {
+			return err
+		}
+		t, err := s.store.owned(r.Context(), p, id)
+		if err != nil {
+			return err
+		}
+		return s.show(w, r.Context(), 202, t)
+	}
+}
+
+type authorizedHandler func(http.ResponseWriter, *http.Request, Principal) error
+
+func (s *server) authorize(perm string, f authorizedHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, ok := s.cfg.authenticate(r)
+		if !ok {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeError(w, problem(401, "verified identity required"))
+			return
+		}
+		if perm != "" && !p.allows(perm) {
+			writeError(w, problem(403, "permission required: "+perm))
+			return
+		}
+		if id := r.PathValue("id"); id != "" && !taskid.Valid(id) {
+			writeError(w, problem(404, "sandbox not found"))
+			return
+		}
+		if err := f(w, r, p); err != nil {
+			writeError(w, err)
+		}
+	}
+}

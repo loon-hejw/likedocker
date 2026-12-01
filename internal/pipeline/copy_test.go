@@ -88,3 +88,20 @@ func TestCopyTreeSymlink(t *testing.T) {
 		t.Errorf("link.txt content = %q, want %q", string(got), "alpha")
 	}
 }
+
+func TestCopyTreeBoundsContextLinks(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	outside := filepath.Join(t.TempDir(), "fixture")
+	if err := os.WriteFile(outside, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(src, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyTree(src, dst); err == nil {
+		t.Fatal("accepted an out-of-context file")
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "alias")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected copied entry: %v", err)
+	}
+}

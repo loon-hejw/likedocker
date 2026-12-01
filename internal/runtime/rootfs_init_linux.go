@@ -97,7 +97,7 @@ func makeDevNodes() error {
 // Idempotent: a host-rootfs container already inherits the host cgroup2 mount
 // and is skipped.
 func maybeMountCgroup2() error {
-	if os.Getenv("LIKEDOCKER_PRIVILEGED") != "1" {
+	if os.Getenv(envPrivileged) != "1" {
 		return nil
 	}
 	data, err := os.ReadFile("/proc/mounts")

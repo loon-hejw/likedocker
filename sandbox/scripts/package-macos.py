@@ -63,7 +63,7 @@ def copy_runtime(runtime):
     shutil.copy2(LOCK, runtime / "sources.lock")
 
 
-def licenses(dest):
+def licenses(dest, packages, env):
     dest.mkdir()
     for record in LOCK.read_text().splitlines():
         name, _, _, url = record.split()
@@ -80,7 +80,7 @@ def licenses(dest):
                 shutil.copytree(p, out)
             else:
                 shutil.copy2(p, out)
-    copy_go_notices(BASE, dest, ["./cmd/likedocker-sandbox"])
+    copy_go_notices(BASE.parent, dest, packages, env)
 
 
 def audit(folder):
@@ -114,10 +114,11 @@ def package():
         root = Path(tmp) / NAME
         root.mkdir()
         copy_runtime(root / "runtime")
+        packages = ["./cmd/likedocker"]
+        env = {**os.environ, "GOOS": "darwin", "GOARCH": "arm64", "CGO_ENABLED": "0"}
         subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-ldflags=-s -w", "-o",
-                        root / "likedocker-sandbox", "./cmd/likedocker-sandbox"], cwd=BASE, check=True,
-                       env={**os.environ, "GOOS": "darwin", "GOARCH": "arm64", "CGO_ENABLED": "0"})
-        licenses(root / "licenses")
+                        str(root) + "/", *packages], cwd=BASE.parent, check=True, env=env)
+        licenses(root / "licenses", packages, env)
         shutil.copy2(BASE / "README.md", root)
         audit(root)
         archive = Path(tmp) / (NAME + ".tar.gz")

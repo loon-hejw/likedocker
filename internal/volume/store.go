@@ -3,14 +3,20 @@
 package volume
 
 import (
+	"errors"
 	"fmt"
+	"github.com/hejw/likedocker/internal/core/userns"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
+
+	"github.com/hejw/likedocker/internal/core/storage"
 )
 
 // DefaultRoot is the default on-disk location, matching the other stores.
-const DefaultRoot = "/var/lib/likedocker"
+const DefaultRoot = storage.DefaultRoot
 
 // Store manages named volumes under <root>/volumes/<name>/.
 type Store struct {
@@ -36,13 +42,46 @@ func (s *Store) Path(name string) string {
 	return filepath.Join(s.volumesDir(), name)
 }
 
+var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+// checkedPath accepts only direct volume directories, including a new name.
+func (s *Store) checkedPath(name string) (string, error) {
+	if !validName.MatchString(name) {
+		return "", fmt.Errorf("invalid volume name %q", name)
+	}
+	path := s.Path(name)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("volume %q is not a directory", name)
+	}
+	return path, nil
+}
+
 // Create makes the named volume's directory. It is idempotent.
 func (s *Store) Create(name string) error {
-	if name == "" {
-		return fmt.Errorf("volume name must not be empty")
+	path, err := s.checkedPath(name)
+	if err != nil {
+		return err
 	}
-	if err := os.MkdirAll(s.Path(name), 0755); err != nil {
+	if err := os.MkdirAll(s.volumesDir(), 0755); err != nil {
+		return err
+	}
+	if err := os.Mkdir(path, 0755); errors.Is(err, os.ErrExist) {
+		_, err = s.checkedPath(name)
+		return err
+	} else if err != nil {
 		return fmt.Errorf("create volume %q: %w", name, err)
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		if err := os.Chown(path, userns.ServiceUID, userns.ServiceUID); err != nil {
+			return errors.Join(err, os.Remove(path))
+		}
 	}
 	return nil
 }
@@ -69,7 +108,11 @@ func (s *Store) List() ([]string, error) {
 
 // Remove deletes a named volume and its data.
 func (s *Store) Remove(name string) error {
-	if err := os.RemoveAll(s.Path(name)); err != nil {
+	path, err := s.checkedPath(name)
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(path); err != nil {
 		return fmt.Errorf("remove volume %q: %w", name, err)
 	}
 	return nil

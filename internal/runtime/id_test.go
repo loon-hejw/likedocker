@@ -1,15 +1,18 @@
 package runtime
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/hejw/likedocker/internal/core/id"
+)
 
 func TestNewContainerID(t *testing.T) {
 	id1, err := newContainerID()
 	if err != nil {
 		t.Fatalf("newContainerID error: %v", err)
 	}
-	// 6 random bytes hex-encoded = 12 chars.
-	if len(id1) != 12 {
-		t.Errorf("id length = %d, want 12 (got %q)", len(id1), id1)
+	if !id.Valid(id1) {
+		t.Errorf("expected a 24-character hex instance ID, got %q", id1)
 	}
 
 	id2, err := newContainerID()

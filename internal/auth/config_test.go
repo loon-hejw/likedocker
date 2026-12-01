@@ -1,7 +1,10 @@
 package auth
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -48,5 +51,28 @@ func TestRemove(t *testing.T) {
 	got := Resolve(path, "ghcr.io", Credentials{}, nil)
 	if got.Username != "" {
 		t.Errorf("after remove = %+v, want empty", got)
+	}
+}
+
+func TestConcurrentSavesKeepEveryRegistry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	var writers sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		host := fmt.Sprintf("registry-%d.test", i)
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			if err := Save(path, host, Credentials{Username: host, Password: "fixture"}); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	writers.Wait()
+	config, err := load(path)
+	if err != nil || len(config.Auths) != 12 {
+		t.Fatalf("found %d credentials, %v", len(config.Auths), err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("credential permissions: %v %v", info, err)
 	}
 }

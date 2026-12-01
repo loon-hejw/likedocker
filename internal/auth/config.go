@@ -4,11 +4,12 @@ package auth
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/hejw/likedocker/internal/core/storage"
 )
 
 // Credentials is a username/password pair. Empty means anonymous.
@@ -38,15 +39,11 @@ func DefaultPath() string {
 
 func load(path string) (configFile, error) {
 	cf := configFile{Auths: map[string]authEntry{}}
-	data, err := os.ReadFile(path)
-	if err != nil {
+	if err := storage.ReadJSON(path, &cf); err != nil {
 		if os.IsNotExist(err) {
 			return cf, nil
 		}
-		return cf, err
-	}
-	if err := json.Unmarshal(data, &cf); err != nil {
-		return cf, fmt.Errorf("parse %s: %w", path, err)
+		return cf, fmt.Errorf("read credentials %s: %w", path, err)
 	}
 	if cf.Auths == nil {
 		cf.Auths = map[string]authEntry{}
@@ -56,6 +53,11 @@ func load(path string) (configFile, error) {
 
 // Save stores creds for registry into the config file (0600).
 func Save(path, registry string, creds Credentials) error {
+	lock, err := storage.Lock(path+".lock", false, 0700)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	cf, err := load(path)
 	if err != nil {
 		return err
@@ -67,6 +69,11 @@ func Save(path, registry string, creds Credentials) error {
 
 // Remove deletes stored creds for registry.
 func Remove(path, registry string) error {
+	lock, err := storage.Lock(path+".lock", false, 0700)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	cf, err := load(path)
 	if err != nil {
 		return err
@@ -76,14 +83,7 @@ func Remove(path, registry string) error {
 }
 
 func write(path string, cf configFile) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(cf, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0600)
+	return storage.WriteJSON(path, cf, 0700, 0600)
 }
 
 // Resolve returns the effective credentials for registry. Precedence:
