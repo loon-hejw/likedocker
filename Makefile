@@ -40,7 +40,7 @@ MAC_S3_TEST_SERVER := $(MAC_BUILD)/test-s3/node_modules/.bin/s3rver
 .PHONY: macos-release macos-e2e
 macos-release: $(MAC_RELEASE).sha256
 
-$(MAC_RELEASE): $(addprefix $(MAC_STAMPS)/,$(MAC_TOOLS)) $(MAC_SOURCES) go.mod go.sum sandbox/README.md sandbox/scripts/package-macos.py sandbox/scripts/go_notices.py
+$(MAC_RELEASE): $(addprefix $(MAC_STAMPS)/,$(MAC_TOOLS)) $(MAC_SOURCES) go.mod go.sum LICENSE sandbox/README.md sandbox/scripts/package-macos.py sandbox/scripts/go_notices.py
 	PYTHONDONTWRITEBYTECODE=1 $(BUILD_PYTHON) sandbox/scripts/package-macos.py
 
 $(MAC_RELEASE).sha256: $(MAC_RELEASE)

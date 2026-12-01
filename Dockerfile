@@ -14,5 +14,6 @@ FROM alpine:latest
 RUN apk add --no-cache iptables util-linux
 
 COPY likedocker /usr/local/bin/likedocker
+COPY LICENSE /usr/share/licenses/likedocker/LICENSE
 
 ENTRYPOINT ["/usr/local/bin/likedocker"]

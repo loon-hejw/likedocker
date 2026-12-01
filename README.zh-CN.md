@@ -62,4 +62,4 @@ likedocker 最初是一个学习 Linux 容器原理的项目。它按内容存�
 
 ## 许可
 
-保留所有权利。如需复用代码，请在仓库中创建 issue 联系维护者。
+likedocker 采用 [Apache 许可证 2.0](LICENSE)。离线发行包的 `licenses/` 目录包含项目许可证和第三方许可声明。

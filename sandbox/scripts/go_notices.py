@@ -1,4 +1,4 @@
-"""Include notices for the Go modules actually linked on the target platform."""
+"""Collect the project license and notices for Go code linked on the target platform."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +19,7 @@ def copy_go_notices(base, dest, packages, env=None):
         folder.mkdir(parents=True)
         for p in notices:
             shutil.copy2(p, folder / p.name)
+    shutil.copy2(base / "LICENSE", dest / "LICENSE")
     shutil.copy2(base / "go.sum", dest / "go.sum")
     go_root = Path(subprocess.check_output(["go", "env", "GOROOT"], text=True).strip())
     shutil.copy2(go_root / "LICENSE", dest / "go/LICENSE")

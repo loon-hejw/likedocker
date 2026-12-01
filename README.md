@@ -62,4 +62,4 @@ Direct multi-layer mounts, lazy image pulls, memory-state resume, PTYs, authenti
 
 ## License
 
-All rights reserved. To request permission to reuse the code, open a repository issue.
+likedocker is licensed under the [Apache License, Version 2.0](LICENSE). Offline bundles include the project license and third-party notices in `licenses/`.
