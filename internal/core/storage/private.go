@@ -48,7 +48,8 @@ func privateDirectory(path string, stateRoot bool) error {
 			names, err := f.Readdirnames(32)
 			for _, name := range names {
 				switch name {
-				case "volumes", "containers", "images", "layers", "layers.lock", "roots", "image-roots", "service-subids", "network", "networks", "sandboxes", "tasks", "dependency-caches", "cluster-stages":
+				case "volumes", "containers", "images", "layers", "layers.lock", "roots", "image-roots", "service-subids", "network", "networks", "sandboxes", "tasks", "sessions", "cluster-sessions", "dependency-caches", "cluster-stages",
+					"image-pins", "vm-images", "rootfs-cache", "pipelines":
 				default:
 					return fmt.Errorf("refusing to chmod non-dedicated state root %s (contains %s)", path, name)
 				}
