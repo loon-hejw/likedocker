@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hejw/likedocker/internal/cachemount"
+	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -131,6 +132,10 @@ func (w sessionWorker) apply(ctx context.Context, c command) observation {
 	return out
 }
 
-func (w sessionWorker) stage(rw http.ResponseWriter, r *http.Request, id string) {
+func (w sessionWorker) stage(rw http.ResponseWriter, r *http.Request, id string, store filetree.BlobStore, limit int64) {
+	if store != "" {
+		w.b.Manager.ServeStageDelta(rw, r, id, store, limit)
+		return
+	}
 	w.b.Manager.ServeStage(rw, r, id)
 }

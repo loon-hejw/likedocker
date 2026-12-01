@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -323,8 +324,25 @@ func (s *server) listNodes(w http.ResponseWriter, r *http.Request, _ Principal) 
 func (s *server) lifecycle(op string) authorizedHandler {
 	return func(w http.ResponseWriter, r *http.Request, p Principal) error {
 		id := r.PathValue("id")
-		if _, err := s.store.owned(r.Context(), p, id); err != nil {
+		t, err := s.store.owned(r.Context(), p, id)
+		if err != nil {
 			return err
+		}
+		if op == "delete" && t.State == bindingState && s.pools != nil {
+			// The reconcile goroutine holds the task gate while importing the
+			// workspace. Persist cancellation before waiting for that gate.
+			t, err = scanTask(s.pools.store.db.QueryRowContext(r.Context(),
+				"UPDATE lksb_tasks SET deleting=true WHERE id=$1 AND tenant=$2 AND owner=$3 AND state='binding' RETURNING "+columns,
+				id, p.Tenant, p.Owner))
+			if err == nil {
+				if cancel, ok := s.bindCancels.Load(id); ok {
+					cancel.(context.CancelFunc)()
+				}
+				return s.show(w, r.Context(), http.StatusAccepted, t)
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 		}
 		release, ok := s.locks.Enter(r.Context(), id, true)
 		if !ok {
@@ -334,7 +352,7 @@ func (s *server) lifecycle(op string) authorizedHandler {
 		if err := s.store.action(r.Context(), p, id, op); err != nil {
 			return err
 		}
-		t, err := s.store.owned(r.Context(), p, id)
+		t, err = s.store.owned(r.Context(), p, id)
 		if err != nil {
 			return err
 		}

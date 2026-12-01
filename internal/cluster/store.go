@@ -400,7 +400,7 @@ func (s store) transition(ctx context.Context, t Task, next, reason string) erro
 	update, err := s.db.ExecContext(ctx, `UPDATE lksb_tasks SET state=$4,failure=$5,provisioned=$6,result=CASE WHEN $4='deleted' THEN NULL ELSE COALESCE($7::bytea,result) END,
 	recovery_from=CASE WHEN $4='recovery' THEN state ELSE '' END,
 	disk_ms=$8,boot_ms=$9,ready=CASE WHEN (state IN ('starting','binding','forking') OR recovery_from='starting') AND $4='running' THEN now() ELSE ready END,last_used=now()
-	WHERE id=$1 AND node_id=$2 AND state=$3`, t.ID, t.Node, t.State, next, reason, t.Provisioned, result, t.DiskMS, t.BootMS)
+	WHERE id=$1 AND node_id=$2 AND state=$3 AND (state<>'binding' OR deleting=$10)`, t.ID, t.Node, t.State, next, reason, t.Provisioned, result, t.DiskMS, t.BootMS, t.Deleting)
 	if err == nil {
 		var count int64
 		count, err = update.RowsAffected()
@@ -467,8 +467,13 @@ func (s store) nextDeadline(ctx context.Context) (time.Duration, error) {
 	return time.Duration(seconds * float64(time.Second)), err
 }
 
-func (s store) due(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT t.id FROM lksb_tasks t LEFT JOIN lksb_nodes n ON t.node_id=n.id
+type dueTask struct {
+	id, state, failure string
+	deleting           bool
+}
+
+func (s store) due(ctx context.Context) ([]dueTask, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.state,t.deleting,t.failure FROM lksb_tasks t LEFT JOIN lksb_nodes n ON t.node_id=n.id
 	WHERE t.state='removing' OR (n.seen>now()-$1*interval '1 second' AND n.id=ANY($3) AND (
 	t.state IN ('forking','binding','starting','executing','stopping','recovery')
 	OR (t.state='running' AND (t.spec->>'kind'='job' OR t.deleting OR
@@ -478,13 +483,13 @@ func (s store) due(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
+	var out []dueTask
 	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
+		var row dueTask
+		if err = rows.Scan(&row.id, &row.state, &row.deleting, &row.failure); err != nil {
 			return nil, err
 		}
-		out = append(out, id)
+		out = append(out, row)
 	}
 	return out, rows.Err()
 }
@@ -558,7 +563,7 @@ type taskStore interface {
 	transition(ctx context.Context, t Task, next, reason string) error
 	nextCleanup(context.Context, Task) (string, string, error)
 	ackCleanup(context.Context, string, string, string) error
-	due(ctx context.Context) ([]string, error)
+	due(ctx context.Context) ([]dueTask, error)
 	idle(ctx context.Context, id string) (bool, error)
 	touch(ctx context.Context, id string, exec bool) error
 	task(ctx context.Context, id string) (Task, error)

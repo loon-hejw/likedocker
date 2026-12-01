@@ -26,6 +26,7 @@ type server struct {
 	reports      map[string]nodeReport
 	health       func(context.Context) error
 	pools        *poolManager
+	bindCancels  sync.Map // task ID -> context.CancelFunc for an active warm import
 	cfg          ServerConfig
 	store        taskStore
 	clients      map[string]*http.Client
@@ -140,7 +141,11 @@ const rescanInterval = 15 * time.Second
 func (s *server) loop(ctx context.Context, checkSession func(context.Context) error) error {
 	timer := time.NewTimer(rescanInterval)
 	defer timer.Stop()
-	retryAt := make(map[string]time.Time)
+	type retry struct {
+		observation dueTask
+		at          time.Time
+	}
+	retryAt := make(map[string]retry)
 	slots := make(chan struct{}, maxConcurrentReconciles)
 	available := make(chan struct{}, 1)
 	last := ""
@@ -179,18 +184,19 @@ func (s *server) loop(ctx context.Context, checkSession func(context.Context) er
 		}
 		now := time.Now()
 		for id, when := range retryAt {
-			if !when.After(now) {
+			if !when.at.After(now) {
 				delete(retryAt, id)
 			}
 		}
-		start := slices.Index(ids, last) + 1
+		start := slices.IndexFunc(ids, func(t dueTask) bool { return t.id == last }) + 1
 		for offset := range len(ids) {
-			id := ids[(start+offset)%len(ids)]
+			task := ids[(start+offset)%len(ids)]
+			id := task.id
 			if len(slots) == cap(slots) {
 				break
 			}
-			if next, found := retryAt[id]; found {
-				delay = min(delay, next.Sub(now))
+			if next, found := retryAt[id]; found && next.observation == task {
+				delay = min(delay, next.at.Sub(now))
 				continue
 			}
 			release, ok := s.locks.Enter(ctx, id, false)
@@ -199,7 +205,7 @@ func (s *server) loop(ctx context.Context, checkSession func(context.Context) er
 			}
 			// Repeated observations of the same pending state get a short
 			// retry delay. Finishing a slot still admits other tasks immediately.
-			retryAt[id] = now.Add(1500 * time.Millisecond)
+			retryAt[id] = retry{task, now.Add(1500 * time.Millisecond)}
 			last = id
 			slots <- struct{}{}
 			active.Add(1)

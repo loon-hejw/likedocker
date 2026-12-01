@@ -422,14 +422,10 @@ def main():
             sample([apis[0], apis[2]], n, {"storage":args.profile, "cpus":1, "memory_mib":768, "disk_gib":3}, 120)
         log.flush()
         lines = Path(log.name).read_text().splitlines()
-        waits = sorted(int(line.rsplit("pilot_advisory_acquire_us=", 1)[1])
-                       for line in lines if "pilot_advisory_acquire_us=" in line)
         active = [int(line.rsplit("pilot_reconcile_active=", 1)[1])
                   for line in lines if "pilot_reconcile_active=" in line]
-        if waits and active:
-            print(json.dumps({"lock_samples": len(waits),
-                              "p95_advisory_acquire_us": waits[(95 * len(waits) - 1) // 100],
-                              "peak_reconciles": max(active)}), flush=True)
+        if active:
+            print(json.dumps({"peak_reconciles": max(active)}), flush=True)
 
 
 if __name__ == "__main__":

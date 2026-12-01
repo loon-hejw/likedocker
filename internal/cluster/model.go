@@ -176,6 +176,9 @@ func (s *Spec) normalize(p Principal) error {
 	if s.Arch != "" && s.Arch != "amd64" && s.Arch != "arm64" {
 		return errors.New("invalid architecture")
 	}
+	if s.Kind == "stage" && s.Workspace != "" {
+		return errors.New("stages cannot bind a project workspace")
+	}
 	if s.Workspace != "" {
 		if _, err := (workspace.Ref{Tenant: p.Tenant, Owner: p.Owner, Name: s.Workspace}).Bind(0); err != nil {
 			return err

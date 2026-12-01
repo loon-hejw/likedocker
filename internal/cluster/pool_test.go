@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -192,7 +194,7 @@ func TestFailedWarmBindRequiresAbsenceBeforeColdStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = st.db.Exec("UPDATE lksb_tasks SET state='binding',node_id='a',provisioned=true WHERE id=$1", task.ID); err != nil {
+	if _, err = st.db.Exec("UPDATE lksb_tasks SET state='binding',node_id='a',arch='arm64',kernel='old-kernel',template='old-template',placed=now(),disk_ms=51,boot_ms=27,provisioned=true WHERE id=$1", task.ID); err != nil {
 		t.Fatal(err)
 	}
 	var expires time.Time
@@ -210,11 +212,87 @@ func TestFailedWarmBindRequiresAbsenceBeforeColdStart(t *testing.T) {
 		}
 	}
 	got, hot, err := s.pools.claim(ctx, p, "same-request", claim)
-	if err != nil || hot || got.ID != task.ID || got.State != taskstate.Queued || got.Node != "" || got.Provisioned {
+	if err != nil || hot || got.ID != task.ID || got.State != taskstate.Queued || got.Node != "" || got.Provisioned || got.Arch != "" || got.Kernel != "" || got.Template != "" || got.DiskMS != 0 || got.BootMS != 0 || got.Placed != nil {
 		t.Fatalf("cold fallback: %s hot=%v state=%s: %v", got.ID, hot, got.State, err)
 	}
 	var after time.Time
 	if err = st.db.QueryRow("SELECT expires_at FROM lksb_sandbox_claims WHERE sandbox_id=$1", got.ID).Scan(&after); err != nil || !expires.Equal(after) {
 		t.Fatalf("claim expiry changed: %v", err)
+	}
+}
+
+func TestReleaseDuringWarmImportCancelsWorker(t *testing.T) {
+	st := testStore(t)
+	ctx := t.Context()
+	entered := make(chan struct{})
+	node := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var c command
+		if err := decode(r.Body, &c); err != nil {
+			t.Error(err)
+			return
+		}
+		if c.Task.Deleting {
+			jsonReply(w, 200, observation{State: taskstate.Absent})
+			return
+		}
+		close(entered)
+		<-r.Context().Done()
+	}))
+	defer node.Close()
+	s := &server{store: st, clients: map[string]*http.Client{"a": node.Client()}, cfg: ServerConfig{
+		Workers:   map[string]string{"a": node.URL},
+		Templates: map[string]SandboxTemplate{"build": {Version: "1", TTLSeconds: 600, Spec: Spec{Storage: "nfs"}}},
+	}}
+	if err := s.configurePools(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	p := Principal{Tenant: "tenant", Owner: "alice"}
+	task, _, err := s.pools.claim(ctx, p, "request", SandboxClaim{Template: "build", Workspace: "project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.db.Exec("UPDATE lksb_tasks SET state='binding',node_id='a',provisioned=true WHERE id=$1", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	task, err = st.task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		unlock, ok := s.locks.Enter(active, task.ID, true)
+		if !ok {
+			done <- active.Err()
+			return
+		}
+		defer unlock()
+		done <- s.reconcileClaim(active, task)
+	}()
+	select {
+	case <-entered:
+	case <-active.Done():
+		t.Fatal("worker did not start binding")
+	}
+	req := httptest.NewRequestWithContext(active, http.MethodDelete, "/", nil)
+	req.SetPathValue("id", task.ID)
+	rec := httptest.NewRecorder()
+	if err := s.releaseClaim(rec, req, p); err != nil || rec.Code != 202 {
+		t.Fatalf("release: %v / %d", err, rec.Code)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("binding returned %v", err)
+	}
+	current, err := st.task(ctx, task.ID)
+	if err != nil || !current.Deleting {
+		t.Fatalf("deletion not persisted: %v", err)
+	}
+	if err := s.reconcileClaim(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	current, err = st.task(ctx, task.ID)
+	if err != nil || current.State != taskstate.Deleted {
+		t.Fatal(current.State, err)
 	}
 }

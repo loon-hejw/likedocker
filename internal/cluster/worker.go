@@ -28,7 +28,7 @@ type nodeBackend interface {
 	forkFiles(http.ResponseWriter, *http.Request, string)
 	describe(*Report) error
 	apply(context.Context, command) observation
-	stage(http.ResponseWriter, *http.Request, string)
+	stage(http.ResponseWriter, *http.Request, string, filetree.BlobStore, int64)
 }
 
 func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
@@ -222,7 +222,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 				return
 			}
 			limit, _ := strconv.ParseInt(r.Header.Get(rpc.StageLimitHeader), 10, 64)
-			limit = min(limit, stageBytes/2) // allow room for a retained generation and new blobs
+			if limit > stageBytes/2 {
+				w.Header().Set(rpc.StageSyncHeader, "full")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				return
+			}
 			if r.Method != http.MethodOptions {
 				if limit <= 0 {
 					http.Error(w, "invalid stage limit", 400)
@@ -234,20 +238,21 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 				}
 				hold, err := stageBudget.Reserve("", []string{scope}, reserve)
 				if err != nil {
+					if errors.Is(err, storage.ErrCacheBusy) || errors.Is(err, storage.ErrCacheCapacity) {
+						w.Header().Set(rpc.StageSyncHeader, "full")
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						return
+					}
 					http.Error(w, err.Error(), http.StatusInsufficientStorage)
 					return
 				}
 				defer hold.Close()
 			}
 			store := filetree.BlobStore(filepath.Join(stageBudget.Root, scope))
-			if sessions, ok := b.(sessionWorker); ok {
-				sessions.b.Manager.ServeStageDelta(w, r, key, store, limit)
-				return
-			}
-			rpc.ServeStageDelta(w, r, store, limit, "", http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) { b.stage(out, req, key) }))
+			b.stage(w, r, key, store, limit)
 			return
 		}
-		b.stage(w, r, key)
+		b.stage(w, r, key, "", 0)
 	})
 	return serve(ctx, cfg.Listen, t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !peer(r, controllerName) {

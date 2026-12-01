@@ -73,10 +73,26 @@ func TestForkReservesAnIdempotentBatchOnItsParentsNode(t *testing.T) {
 	requireCode(t, err, 404)
 
 	var requests atomic.Int32
+	var partial atomic.Bool
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var c command
-		if err := json.NewDecoder(r.Body).Decode(&c); err != nil || c.Op != "fork" || c.Task.ID != parent.ID || !slices.Equal(c.Children, children) {
-			t.Errorf("unexpected provision request %v: %v", c, err)
+		if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
+			t.Error(err)
+			return
+		}
+		if partial.Load() {
+			switch {
+			case c.Op == "fork":
+				jsonReply(w, 200, observation{Error: "batch interrupted"})
+			case c.Op == opStatus && c.Task.ID == children[0]:
+				jsonReply(w, 200, observation{State: "absent"})
+			default:
+				jsonReply(w, 200, observation{State: "running"})
+			}
+			return
+		}
+		if c.Op != "fork" || c.Task.ID != parent.ID || !slices.Equal(c.Children, children) {
+			t.Errorf("unexpected provision request %v", c)
 		}
 		requests.Add(1)
 		jsonReply(w, 200, observation{State: "running"})
@@ -99,4 +115,18 @@ func TestForkReservesAnIdempotentBatchOnItsParentsNode(t *testing.T) {
 			t.Fatal(state, err)
 		}
 	}
+	partial.Store(true)
+	if _, err := st.db.Exec("UPDATE lksb_tasks SET state='forking',deleting=(id=$1) WHERE id=$1 OR id=$2", children[0], children[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err = control.reconcileFork(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"deleted", "running"} {
+		got, err := st.task(ctx, children[i])
+		if err != nil || got.State != want || got.Failure != "" {
+			t.Fatalf("child %d: %s %s %v", i, got.State, got.Failure, err)
+		}
+	}
+
 }

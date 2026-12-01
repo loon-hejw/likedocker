@@ -215,18 +215,21 @@ func (s *server) reconcileFork(ctx context.Context, child Task) error {
 			switch o.State {
 			case taskstate.Absent:
 				state = taskstate.Failed
+				if t.Deleting {
+					state = taskstate.Deleted
+				}
 			case taskstate.Running, taskstate.Stopped:
 				state = o.State
 			default:
 				state = taskstate.Recovery
 			}
 		}
-		t.Provisioned = state != taskstate.Failed
+		t.Provisioned = state != taskstate.Failed && state != taskstate.Deleted
 		reason := ""
 		if state == taskstate.Failed || state == taskstate.Recovery {
 			reason = out.Error
 		}
-		if state == taskstate.Failed && t.Spec.backend() != driver.MicroVM {
+		if !t.Provisioned && t.Spec.backend() != driver.MicroVM {
 			if err = s.store.ackCleanup(ctx, t.ID, t.Node, opRemove); err != nil {
 				return err
 			}

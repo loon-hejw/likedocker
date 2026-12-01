@@ -7,11 +7,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/hejw/likedocker/internal/core/filetree"
 	taskid "github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/core/netutil"
 	"github.com/hejw/likedocker/internal/core/taskstate"
@@ -152,14 +155,14 @@ func (w *worker) describe(r *Report) error {
 	return nil
 }
 
-func (w *worker) stage(rw http.ResponseWriter, r *http.Request, id string) {
+func (w *worker) stage(rw http.ResponseWriter, r *http.Request, id string, store filetree.BlobStore, limit int64) {
 	st, t, err := w.host.Find(id)
 	if err != nil {
 		http.Error(rw, "unknown stage", 404)
 		return
 	}
 	st.Close()
-	if !t.ClusterManaged || t.Host != w.hostname || t.State != taskstate.Running || t.Spec == nil || t.Spec.Mode != driver.ModeJob {
+	if !t.ClusterManaged || t.Host != w.hostname || t.State != taskstate.Running || t.Spec == nil || t.Spec.Mode != driver.ModeJob || t.Workspace != nil || t.Spec.Workspace != nil {
 		http.Error(rw, "stage unavailable", 409)
 		return
 	}
@@ -168,7 +171,12 @@ func (w *worker) stage(rw http.ResponseWriter, r *http.Request, id string) {
 		http.Error(rw, err.Error(), 400)
 		return
 	}
-	rpc.Local(path).Stage().Forward(rw, r)
+	forward := rpc.Local(path).Stage().Forward
+	if store != "" {
+		rpc.ServeStageDelta(rw, r, store, min(limit, int64(t.Disk)<<30), "", http.HandlerFunc(forward))
+		return
+	}
+	forward(rw, r)
 }
 
 func socketReady(id string) bool {
@@ -223,7 +231,19 @@ func (w *worker) apply(ctx context.Context, c command) observation {
 	if c.Op == bindClaim {
 		if t.Deleting {
 			if disk, e := w.host.Inspect(t.Spec.Storage, t.ID); e == nil && disk != nil && (disk.Binding || disk.State == taskstate.Faulted) {
-				if e = w.host.DiscardConsumed(t.Spec.Storage, t.workload()); e != nil {
+				expected := t.workload()
+				if e = driver.ApplyPolicy(&expected); e != nil {
+					return observation{Error: e.Error()}
+				}
+				if disk.Binding && (disk.State == taskstate.Running || disk.State == taskstate.Starting) {
+					if disk.Host != w.hostname || !disk.ClusterManaged || disk.Spec == nil || !reflect.DeepEqual(*disk.Spec, expected) {
+						return observation{Error: "consumed VM assignment differs"}
+					}
+					if e = w.stop(t.ID); e != nil && !errors.Is(e, os.ErrNotExist) && !errors.Is(e, syscall.ECONNREFUSED) {
+						return observation{Error: e.Error()}
+					}
+				}
+				if e = w.host.DiscardConsumed(t.Spec.Storage, expected); e != nil && !errors.Is(e, os.ErrNotExist) {
 					return observation{Error: e.Error()}
 				}
 			}

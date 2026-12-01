@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 
 	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -17,6 +18,7 @@ import (
 type remoteForkView struct {
 	url    string
 	client *http.Client
+	budget map[string]filetree.ArchiveUsage
 }
 
 func (v remoteForkView) fetch(ctx context.Context, part string, f *os.File) (string, error) {
@@ -32,7 +34,26 @@ func (v remoteForkView) fetch(ctx context.Context, part string, f *os.File) (str
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("fork export: worker HTTP %d", resp.StatusCode)
 	}
-	err = filetree.CopyLimited(f, resp.Body, filetree.DefaultArchiveBytes)
+	cap := filetree.DefaultArchiveBytes
+	reserved, measured := v.budget[part]
+	if measured {
+		cap = reserved.Bytes
+	}
+	if err = filetree.CopyLimited(f, resp.Body, cap); err != nil {
+		if measured && errors.Is(err, filetree.ErrArchiveLimit) {
+			return "", errForkChanged
+		}
+		return "", err
+	}
+	if measured {
+		var actual filetree.ArchiveUsage
+		if _, err = f.Seek(0, 0); err == nil {
+			actual, err = filetree.MeasureArchive(f)
+		}
+		if err == nil && (actual.Bytes > reserved.Bytes || actual.Paths > reserved.Paths) {
+			return "", errForkChanged
+		}
+	}
 	return resp.Header.Get(rpc.BaseHeader), err
 }
 func (v remoteForkView) Export(ctx context.Context, f *os.File) (string, error) {
@@ -55,32 +76,108 @@ func (v remoteForkView) Install(ctx context.Context, f *os.File, rev string) err
 	return nil
 }
 
-// Reserve space for both the archives and their expanded working copies.
-var forkScratch = semaphore.NewWeighted(8 << 30)
+const forkCapacity = 8 * filetree.DefaultArchiveBytes
+
+var forkScratch = semaphore.NewWeighted(forkCapacity)
+var errForkChanged = errors.New("fork workspace grew after sizing")
+
+func (v remoteForkView) measure(ctx context.Context, part string) (filetree.ArchiveUsage, bool, error) {
+	var u filetree.ArchiveUsage
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, v.url+part, nil)
+	if err != nil {
+		return u, false, err
+	}
+	resp, err := v.client.Do(req)
+	if err != nil {
+		return u, false, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case 404, 405, 501:
+		return u, false, nil // Workers preceding size negotiation.
+	case 200:
+	default:
+		return u, false, fmt.Errorf("size fork snapshot: %s", resp.Status)
+	}
+	if resp.Header.Get("X-Likedocker-Fork-Bytes") == "" {
+		return u, false, nil
+	}
+	u.Bytes, err = strconv.ParseInt(resp.Header.Get("X-Likedocker-Fork-Bytes"), 10, 64)
+	if err != nil || u.Bytes <= 0 || u.Bytes > filetree.DefaultArchiveBytes {
+		return u, false, filetree.ErrArchiveLimit
+	}
+	u.Paths, err = strconv.ParseInt(resp.Header.Get("X-Likedocker-Fork-Paths"), 10, 64)
+	if err != nil || u.Paths < 0 || u.Paths > filetree.MaxArchiveEntries {
+		return u, false, filetree.ErrArchiveLimit
+	}
+	v.budget[part] = u
+	return u, true, nil
+}
+
+func mergeScratch(ctx context.Context, c, p remoteForkView) (int64, error) {
+	var sizes []filetree.ArchiveUsage
+	for _, part := range []struct {
+		v    remoteForkView
+		part string
+	}{{c, "base"}, {c, "workspace"}, {p, "workspace"}} {
+		u, ok, err := part.v.measure(ctx, part.part)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			clear(c.budget)
+			clear(p.budget)
+			return forkCapacity, nil
+		}
+		sizes = append(sizes, u)
+	}
+	tree := func(u filetree.ArchiveUsage) int64 { return u.Bytes + 8192*u.Paths }
+	base, child, parent := sizes[0], sizes[1], sizes[2]
+	// Materialization hardlinks regular files. Allow for new directories and
+	// links, plus a full output archive while the two source trees are live.
+	return (1 << 20) + max(base.Bytes+tree(base), child.Bytes+tree(child), tree(child)+parent.Bytes+tree(parent),
+		tree(child)+tree(parent)+8192*(child.Paths+parent.Paths)+filetree.DefaultArchiveBytes), nil
+}
 
 func (s *server) mergeRemote(ctx context.Context, w http.ResponseWriter, parent, child Task) error {
-	const scratch = 8 * filetree.DefaultArchiveBytes
-	if err := forkScratch.Acquire(ctx, scratch); err != nil {
-		return err
-	}
-	defer forkScratch.Release(scratch)
 	view := func(t Task) remoteForkView {
-		return remoteForkView{s.cfg.Workers[t.Node] + "/internal/fork-files/" + t.Spec.backend() + "/" + t.ID + "/", s.clients[t.Node]}
+		return remoteForkView{url: s.cfg.Workers[t.Node] + "/internal/fork-files/" + t.Spec.backend() + "/" + t.ID + "/", client: s.clients[t.Node], budget: map[string]filetree.ArchiveUsage{}}
 	}
+	for attempt := 0; attempt < 2; attempt++ {
+		c, p := view(child), view(parent)
+		scratch, err := mergeScratch(ctx, c, p)
+		if err != nil {
+			return err
+		}
+		if err = forkScratch.Acquire(ctx, scratch); err != nil {
+			return err
+		}
+		err = func() error {
+			defer forkScratch.Release(scratch)
+			return transferMerge(ctx, w, c, p)
+		}()
+		if !errors.Is(err, errForkChanged) {
+			return err
+		}
+	}
+	return errForkChanged
+}
+
+func transferMerge(ctx context.Context, w http.ResponseWriter, c, p remoteForkView) error {
 	base, err := os.CreateTemp("", "likedocker-merge-base-")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(base.Name())
-	defer base.Close()
-	c := view(child)
+	if err = os.Remove(base.Name()); err != nil {
+		return errors.Join(err, base.Close())
+	}
 	if _, err = c.fetch(ctx, "base", base); err != nil {
-		return err
+		return errors.Join(err, base.Close())
 	}
 	if _, err = base.Seek(0, 0); err != nil {
-		return err
+		return errors.Join(err, base.Close())
 	}
-	report, err := workspace.MergeFork(ctx, base, c, view(parent))
+	report, err := workspace.MergeFork(ctx, base, c, p)
 	if err != nil {
 		return err
 	}
@@ -97,7 +194,7 @@ func (s *server) mergeRemote(ctx context.Context, w http.ResponseWriter, parent,
 func serveForkFiles(w http.ResponseWriter, r *http.Request, view workspace.View, baseFile string) {
 	switch r.PathValue("part") {
 	case "base":
-		if r.Method != http.MethodGet || baseFile == "" {
+		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || baseFile == "" {
 			http.NotFound(w, r)
 			return
 		}
@@ -107,6 +204,10 @@ func serveForkFiles(w http.ResponseWriter, r *http.Request, view workspace.View,
 			return
 		}
 		defer f.Close()
+		if r.Method == http.MethodHead {
+			forkSizeReply(w, f)
+			return
+		}
 		if err = filetree.CopyLimited(w, f, filetree.DefaultArchiveBytes); err != nil {
 			panic(http.ErrAbortHandler)
 		}
@@ -119,12 +220,16 @@ func serveForkFiles(w http.ResponseWriter, r *http.Request, view workspace.View,
 		defer os.Remove(f.Name())
 		defer f.Close()
 		switch r.Method {
-		case http.MethodGet:
+		case http.MethodHead, http.MethodGet:
 			var base string
 			base, err = view.Export(r.Context(), f)
 			w.Header().Set(rpc.BaseHeader, base)
 			if err == nil {
 				_, err = f.Seek(0, 0)
+			}
+			if err == nil && r.Method == http.MethodHead {
+				forkSizeReply(w, f)
+				return
 			}
 			if err == nil {
 				if err = filetree.CopyLimited(w, f, filetree.DefaultArchiveBytes); err != nil {
@@ -161,4 +266,15 @@ func (w sessionWorker) forkFiles(out http.ResponseWriter, r *http.Request, id st
 	if err != nil {
 		http.Error(out, err.Error(), 409)
 	}
+}
+
+func forkSizeReply(w http.ResponseWriter, f *os.File) {
+	u, err := filetree.MeasureArchive(f)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	w.Header().Set("X-Likedocker-Fork-Bytes", strconv.FormatInt(u.Bytes, 10))
+	w.Header().Set("X-Likedocker-Fork-Paths", strconv.FormatInt(u.Paths, 10))
+	w.WriteHeader(http.StatusOK)
 }

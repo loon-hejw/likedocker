@@ -28,7 +28,7 @@ func (m *Manager) serveStage(w http.ResponseWriter, r *http.Request, id string, 
 	}
 	defer lease.Close()
 	t, err := m.Running(id)
-	if err != nil || t.Workload == nil || t.Workload.Spec.Mode != driver.ModeJob || t.Workload.Spec.Tenant == "" {
+	if err != nil || t.Workload == nil || t.Workload.Spec.Mode != driver.ModeJob || t.Workload.Spec.Tenant == "" || t.Workload.Spec.Workspace != nil {
 		http.Error(w, "stage unavailable", 409)
 		return
 	}

@@ -444,7 +444,13 @@ type queuedReconciles struct {
 
 func (q *queuedReconciles) place(context.Context) (bool, error) { return false, nil }
 
-func (q *queuedReconciles) due(context.Context) ([]string, error) { return q.ids, nil }
+func (q *queuedReconciles) due(context.Context) ([]dueTask, error) {
+	var out []dueTask
+	for _, id := range q.ids {
+		out = append(out, dueTask{id: id})
+	}
+	return out, nil
+}
 
 func (q *queuedReconciles) task(ctx context.Context, id string) (Task, error) {
 	q.entered <- id

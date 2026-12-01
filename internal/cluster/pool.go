@@ -394,7 +394,21 @@ func (s *server) reconcileClaim(ctx context.Context, t Task) error {
 	if t.Failure != "" {
 		assignment.Deleting = true
 	}
-	o, err := s.rpc(ctx, assignment, bindClaim, rpc.Request{})
+	bindCtx := ctx
+	if !assignment.Deleting {
+		var cancel context.CancelFunc
+		bindCtx, cancel = context.WithCancel(ctx)
+		s.bindCancels.Store(t.ID, cancel)
+		defer func() { s.bindCancels.Delete(t.ID); cancel() }()
+		current, err := s.store.task(ctx, t.ID)
+		if err != nil {
+			return err
+		}
+		if current.Deleting {
+			return nil
+		}
+	}
+	o, err := s.rpc(bindCtx, assignment, bindClaim, rpc.Request{})
 	if err != nil {
 		return err
 	}
@@ -416,7 +430,7 @@ func (s *server) reconcileClaim(ctx context.Context, t Task) error {
 			return err
 		}
 		defer tx.Rollback()
-		if _, err = tx.ExecContext(ctx, "UPDATE lksb_tasks SET state='queued',queued=now(),node_id='',failure='',provisioned=false,ready=NULL WHERE id=$1 AND state='binding' AND NOT deleting", t.ID); err != nil {
+		if _, err = tx.ExecContext(ctx, "UPDATE lksb_tasks SET state='queued',queued=now(),node_id='',arch='',kernel='',template='',failure='',provisioned=false,placed=NULL,ready=NULL,first_exec=NULL,disk_ms=0,boot_ms=0 WHERE id=$1 AND state='binding' AND NOT deleting", t.ID); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, "UPDATE lksb_sandbox_claims SET warm=false WHERE sandbox_id=$1", t.ID); err != nil {

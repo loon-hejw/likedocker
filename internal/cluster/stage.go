@@ -35,7 +35,7 @@ func (s *server) stage(w http.ResponseWriter, r *http.Request, p Principal) erro
 	if err != nil {
 		return err
 	}
-	if t.Spec.Kind != "stage" || t.Deleting || t.State != taskstate.Running {
+	if t.Spec.Kind != "stage" || t.Spec.Workspace != "" || t.Deleting || t.State != taskstate.Running {
 		return conflict(t.State)
 	}
 	if err = s.availability(ctx, &t); err != nil {
@@ -50,6 +50,9 @@ func (s *server) stage(w http.ResponseWriter, r *http.Request, p Principal) erro
 	r.Header.Set(rpc.StageScopeHeader, fmt.Sprintf("%x", scope))
 	if r.Header.Get(rpc.StageSyncHeader) != "" && r.Method != http.MethodOptions && r.Method != http.MethodPut {
 		return problem(400, "invalid stage sync method")
+	}
+	if r.Method == http.MethodOptions {
+		r.Header.Set(rpc.StageLimitHeader, strconv.FormatInt(int64(t.Spec.Disk)<<30, 10))
 	}
 	if r.Method == http.MethodPut {
 		limit := int64(t.Spec.Disk) << 30

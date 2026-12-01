@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/workspace"
 )
 
@@ -68,5 +69,30 @@ func TestMergeForkFromAnotherWorkerPreservesParentDraft(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(string(parentView), "shared"))
 	if err != nil || string(data) != "parent's newer draft" {
 		t.Fatal(string(data), err)
+	}
+}
+
+func TestMergeScratchSharesCapacityAndHandlesOlderWorkers(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead {
+				t.Errorf("unexpected request %s", r.Method)
+			}
+			if legacy {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("X-Likedocker-Fork-Bytes", "16384")
+			w.Header().Set("X-Likedocker-Fork-Paths", "4")
+		}))
+		view := func() remoteForkView {
+			return remoteForkView{url: node.URL + "/", client: node.Client(), budget: map[string]filetree.ArchiveUsage{}}
+		}
+		c, p := view(), view()
+		n, err := mergeScratch(t.Context(), c, p)
+		node.Close()
+		if err != nil || n <= 0 || legacy && n != forkCapacity || !legacy && 2*n > forkCapacity {
+			t.Fatalf("legacy=%v, capacity=%d err=%v", legacy, n, err)
+		}
 	}
 }
