@@ -42,6 +42,8 @@ sudo ./bin/native/likedocker rm "$container_id"
 
 `run -d` 输出容器 ID。`exec` 用这个 ID 在容器内读取 Alpine 版本，随后 `stop` 和 `rm` 停止并删除容器。需要对外提供服务时，可使用默认的 bridge 网络和 `-p 宿主端口:容器端口` 映射端口，宿主需安装 `iptables`。使用 `-v` 可以挂载命名卷或宿主目录。
 
+每个受限服务容器从 `/etc/subuid` 和 `/etc/subgid` 各保留一段 65,536 个 ID 的独立范围。宿主需为 `root` 或 `likedocker` 委派范围，并避开沙箱镜像使用的 100000–165535。命名卷通过 idmapped mount 在各容器中呈现正确的文件所有者。使用旧版宿主 UID 65534 的服务，须先停机，迁移或导出私有 upper 层与命名卷中的数据和文件属主，再重新创建容器。
+
 ## 文件、权限与网络
 
 - **可写 OCI 根盘。** 创建 Linux `container` 或 `microvm` 沙箱时加上 `--writable-root`，每个实例都有自己的 OverlayFS 可写层。普通命令以 UID 1000 运行，能写哪些目录取决于镜像内的文件权限。如果节点已配置客机软件包安装功能，创建微虚拟机时再加上 `--allow-package-install`，即可通过 `sandbox install` 安装系统软件包。 [客机配置与软件包安装](sandbox/README.md#可写-oci-根盘与磁盘配额)

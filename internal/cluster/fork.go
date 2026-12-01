@@ -19,11 +19,18 @@ import (
 const forkState = "forking"
 const forkSchema = `
 ALTER TABLE lksb_tasks ADD COLUMN IF NOT EXISTS fork_parent text NOT NULL DEFAULT '';
+ALTER TABLE lksb_tasks ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+CREATE INDEX IF NOT EXISTS lksb_tasks_expiry ON lksb_tasks(expires_at) WHERE expires_at IS NOT NULL AND NOT deleting;
 CREATE INDEX IF NOT EXISTS lksb_tasks_fork_parent ON lksb_tasks(fork_parent) WHERE fork_parent<>'';
 CREATE TABLE IF NOT EXISTS lksb_fork_batches (
  tenant text NOT NULL, owner text NOT NULL, request_key text NOT NULL, parent text NOT NULL REFERENCES lksb_tasks(id),
  children text[] NOT NULL, PRIMARY KEY(tenant,owner,request_key)
 );
+WITH RECURSIVE expiry(id, deadline) AS (
+ SELECT sandbox_id,expires_at FROM lksb_sandbox_claims WHERE expires_at IS NOT NULL
+ UNION ALL SELECT t.id,e.deadline FROM lksb_tasks t JOIN expiry e ON t.fork_parent=e.id
+)
+UPDATE lksb_tasks t SET expires_at=e.deadline FROM expiry e WHERE t.id=e.id AND t.expires_at IS DISTINCT FROM e.deadline;
 `
 
 type forkStore interface {
@@ -37,6 +44,9 @@ func (s store) reserveFork(ctx context.Context, p Principal, parent, key string,
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err = lockScope(ctx, tx, "tenant/"+p.Tenant); err != nil {
+		return nil, err
+	}
 	var prior string
 	var children []string
 	err = tx.QueryRowContext(ctx, "SELECT parent,children FROM lksb_fork_batches WHERE tenant=$1 AND owner=$2 AND request_key=$3", p.Tenant, p.Owner, key).Scan(&prior, pq.Array(&children))
@@ -58,6 +68,9 @@ func (s store) reserveFork(ctx context.Context, p Principal, parent, key string,
 	}
 	if t.Spec.Kind != "session" || t.State != taskstate.Running || t.Deleting {
 		return nil, conflict(t.State)
+	}
+	if err = lockScope(ctx, tx, "node/"+t.Node); err != nil {
+		return nil, err
 	}
 	var cpu float64
 	var memory int
@@ -88,8 +101,8 @@ func (s store) reserveFork(ctx context.Context, p Principal, parent, key string,
 		if err != nil {
 			return nil, err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO lksb_tasks(id,tenant,owner,request_key,spec,state,node_id,arch,kernel,template,placed,fork_parent)
-		 VALUES($1,$2,$3,$4,$5,'forking',$6,$7,$8,$9,now(),$10)`, id, p.Tenant, p.Owner, "fork-"+id, string(spec), t.Node, t.Arch, t.Kernel, t.Template, parent)
+		_, err = tx.ExecContext(ctx, `INSERT INTO lksb_tasks(id,tenant,owner,request_key,spec,state,node_id,arch,kernel,template,placed,fork_parent,expires_at)
+		 VALUES($1,$2,$3,$4,$5,'forking',$6,$7,$8,$9,now(),$10,(SELECT expires_at FROM lksb_tasks WHERE id=$10))`, id, p.Tenant, p.Owner, "fork-"+id, string(spec), t.Node, t.Arch, t.Kernel, t.Template, parent)
 		if err != nil {
 			return nil, err
 		}
@@ -209,7 +222,16 @@ func (s *server) reconcileFork(ctx context.Context, child Task) error {
 			}
 		}
 		t.Provisioned = state != taskstate.Failed
-		if err = s.store.transition(ctx, t, state, out.Error); err != nil {
+		reason := ""
+		if state == taskstate.Failed || state == taskstate.Recovery {
+			reason = out.Error
+		}
+		if state == taskstate.Failed && t.Spec.backend() != driver.MicroVM {
+			if err = s.store.ackCleanup(ctx, t.ID, t.Node, opRemove); err != nil {
+				return err
+			}
+		}
+		if err = s.store.transition(ctx, t, state, reason); err != nil {
 			return err
 		}
 	}

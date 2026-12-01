@@ -23,6 +23,7 @@ tmp=$(mktemp "$out.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 used_kib=$(du --apparent-size -sk "$root" | cut -f1)
 truncate -s "$((used_kib + used_kib / 4 + 65536))K" "$tmp"
+find "$root" -xdev -type f -perm /6000 -exec chmod a-s {} +
 mkfs.ext4 -q -F -d "$root" "$tmp"
 # e2fsck returns 1 when it repairs metadata successfully.
 e2fsck -fp "$tmp" || [[ $? == 1 ]]

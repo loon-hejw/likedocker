@@ -30,6 +30,7 @@ const (
 	OpWrite    = "write"
 	OpHealth   = "health"
 	OpShutdown = "shutdown"
+	Sealed     = "sealed"
 	OpStop     = "stop"
 	// These wire values and the streaming path are shared with earlier guest templates.
 	OpWorkspaceEnabled = "project_enabled"
@@ -72,7 +73,9 @@ type WorkspaceResult = workspace.Report
 func (r Request) IsWorkspace() bool { return r.Op == WorkspaceSave || r.Op == WorkspaceSync }
 
 type Result struct {
-	ExecutionID string `json:"execution_id,omitempty"`
+	// TakeReply transfers the single shutdown connection to the guest's PID 1.
+	TakeReply   func(net.Conn) error `json:"-"`
+	ExecutionID string               `json:"execution_id,omitempty"`
 	// AfterSend is local to the serving process. Guest shutdown needs to send
 	// its completed sync acknowledgement before PID 1 shuts down the transport.
 	AfterSend      func()           `json:"-"`
@@ -177,9 +180,9 @@ func NewServer(handler Handler, workspaceFiles http.Handler, stage ...http.Handl
 			return
 		}
 		if req.Op == OpExec && r.Header.Get("Accept") == ExecStreamType {
-			ServeExecStream(w, func(stdout, stderr io.Writer) any {
+			ServeExecStream(r.Context(), w, func(ctx context.Context, stdout, stderr io.Writer) any {
 				req.Stdout, req.Stderr = stdout, stderr
-				res, err := handler(r.Context(), req)
+				res, err := handler(ctx, req)
 				if err != nil {
 					res.Error = err.Error()
 				}
@@ -190,6 +193,16 @@ func NewServer(handler Handler, workspaceFiles http.Handler, stage ...http.Handl
 		res, err := handler(r.Context(), req)
 		if err != nil {
 			res = Result{Error: err.Error()}
+		}
+		if res.TakeReply != nil {
+			conn, _, e := http.NewResponseController(w).Hijack()
+			if e == nil {
+				defer conn.Close()
+				if e = res.TakeReply(conn); e != nil {
+					fmt.Fprint(conn, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+				}
+			}
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		data, err := json.Marshal(res)

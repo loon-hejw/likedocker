@@ -1,6 +1,7 @@
 """Client for a likedocker controller's HTTPS v1 API."""
 import base64
 import json
+from http.client import HTTPException
 import re
 import ssl
 import time
@@ -30,8 +31,10 @@ class Client:
         self._timeout = timeout
         self._http = request.build_opener(_NoRedirect(), request.HTTPSHandler(context=tls))
 
-    def _request(self, method, path, body=None, key=None, *, timeout=None):
+    def _request(self, method, path, body=None, key=None, *, timeout=None, on_output=None):
         headers = {"Authorization": "Bearer " + self._token, "Accept": "application/json"}
+        if on_output is not None:
+            headers["Accept"] = "application/vnd.likedocker.exec-ndjson"
         if key is not None:
             headers["Idempotency-Key"] = key
         data = None
@@ -41,6 +44,8 @@ class Client:
         req = request.Request(self._base + path, data=data, headers=headers, method=method)
         try:
             with self._http.open(req, timeout=self._timeout if timeout is None else timeout) as response:
+                if on_output is not None:
+                    return self._frames(response, on_output)
                 return json.load(response)
         except error.HTTPError as exc:
             with exc:
@@ -51,7 +56,13 @@ class Client:
                 result = {}
             if not isinstance(result, dict):
                 result = {}
+            if path.endswith("/merge") and exc.code == 409 and result.get("status") == "conflict":
+                return result
             raise APIError(exc.code, result.get("error", str(exc)), result.get("outcome_unknown", False)) from exc
+        except (OSError, HTTPException) as exc:
+            if on_output is not None:
+                raise APIError(502, "exec outcome unknown after disconnect", True) from exc
+            raise
 
     @staticmethod
     def _id(sandbox_id):
@@ -99,6 +110,60 @@ class Client:
             raise TypeError("pass an argument vector")
         return self._request("POST", self._task(sandbox_id) + "/call",
                              {"op": "exec", "args": list(args), "timeout_seconds": timeout_seconds})
+
+    def fork(self, sandbox_id: str, count=1, *, idempotency_key=None):
+        return self._request("POST", self._task(sandbox_id) + "/fork", {"count": count}, idempotency_key or uuid.uuid4().hex)
+
+    def merge(self, child: str):
+        return self._request("POST", self._task(child) + "/merge")
+
+    def _workspace(self, sandbox_id, op, revision, resolve):
+        body = {"op": op}
+        if revision is not None:
+            body["revision"] = revision
+        if resolve is not None:
+            body["resolve"] = list(resolve)
+        return self._request("POST", self._task(sandbox_id) + "/call", body)["workspace"]
+
+    def workspace_save(self, sandbox_id: str, *, revision=None, resolve=None):
+        return self._workspace(sandbox_id, "workspace_save", revision, resolve)
+
+    def workspace_sync(self, sandbox_id: str, *, revision=None, resolve=None):
+        return self._workspace(sandbox_id, "workspace_sync", revision, resolve)
+
+    @staticmethod
+    def _frames(response, on_output):
+        limit = 12 << 20
+        while True:
+            try:
+                line = response.readline(limit + 1)
+            except (OSError, HTTPException) as exc:
+                raise APIError(502, "exec outcome unknown after disconnect", True) from exc
+            if not line or len(line) > limit:
+                raise APIError(502, "incomplete exec stream", True)
+            try:
+                frame = json.loads(line)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise APIError(502, "invalid exec frame", True) from exc
+            if not isinstance(frame, dict):
+                raise APIError(502, "invalid exec frame", True)
+            channel = frame.get("channel")
+            if channel == "result":
+                result = frame.get("result")
+                if not isinstance(result, dict) or type(result.get("exit_code")) is not int:
+                    raise APIError(502, "invalid terminal exec result", True)
+                if result.get("error"):
+                    raise APIError(502, result["error"], bool(result.get("outcome_unknown")))
+                return result
+            if channel not in ("stdout", "stderr"):
+                raise APIError(502, "invalid exec frame", True)
+            on_output(channel, base64.b64decode(frame.get("data", ""), validate=True))
+
+    def exec_stream(self, sandbox_id: str, args, on_output, *, timeout_seconds=0):
+        if isinstance(args, (str, bytes)) or not callable(on_output):
+            raise TypeError("pass an argument vector and an output callback")
+        return self._request("POST", self._task(sandbox_id) + "/call",
+                             {"op": "exec", "args": list(args), "timeout_seconds": timeout_seconds}, on_output=on_output)
 
     def put(self, sandbox_id: str, path: str, data: bytes):
         self._request("POST", self._task(sandbox_id) + "/call",

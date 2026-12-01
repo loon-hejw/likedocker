@@ -32,6 +32,15 @@ func (p Principal) valid() bool {
 
 func (p Principal) allows(action string) bool { return slices.Contains(p.Permissions, action) }
 
+func (p Principal) cachePermission(spec Spec) error {
+	for _, m := range spec.CacheMounts {
+		if m.Mode == "locked" && !p.allows("cache_publish") {
+			return problem(403, "cache_publish permission required for a locked dependency cache")
+		}
+	}
+	return nil
+}
+
 type Spec struct {
 	WritableRoot        bool                 `json:"writable_root,omitempty"`
 	AllowPackageInstall bool                 `json:"allow_package_install,omitempty"`

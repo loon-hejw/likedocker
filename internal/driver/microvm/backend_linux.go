@@ -50,8 +50,8 @@ func (b *Backend) Create(ctx context.Context, s driver.Spec) (driver.Instance, e
 	if err := egress.CheckCredentials(s.Policy, s.Tenant, s.Owner); err != nil {
 		return driver.Instance{}, err
 	}
-	if s.WritableRoot && !b.Config.GuestWritableRoot {
-		return driver.Instance{}, errors.New("writable_root requires an upgraded boot template with guest_writable_root enabled")
+	if s.WritableRoot && (!b.Config.GuestWritableRoot || !b.Config.GuestInit) {
+		return driver.Instance{}, errors.New("writable_root requires an upgraded boot template with guest_init and guest_writable_root enabled")
 	}
 	if s.Policy != nil && !b.Config.GuestInit {
 		return driver.Instance{}, errors.New("policy requires a guest_init capable template")

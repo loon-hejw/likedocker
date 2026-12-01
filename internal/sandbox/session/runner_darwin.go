@@ -11,14 +11,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"syscall"
 
 	"github.com/hejw/likedocker/internal/core/netutil"
 	"github.com/hejw/likedocker/internal/core/process"
 	sandboxpolicy "github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/rpc"
-	"golang.org/x/sys/unix"
 )
 
 //go:embed task.sb
@@ -95,7 +93,7 @@ func (m *Manager) runCommand(ctx context.Context, dir string, t Task, opts execu
 		if err != nil {
 			return rpc.Result{}, err
 		}
-		proxy, ca, err := m.serveProxy(listener, t)
+		proxy, ca, err := m.serveProxy(ctx, listener, t)
 		if err != nil {
 			return rpc.Result{}, err
 		}
@@ -143,23 +141,8 @@ func (m *Manager) runCommand(ctx context.Context, dir string, t Task, opts execu
 	}
 	cmd.Env = netutil.ProxyEnv(restrictions.TrustEnv(env, caPath), proxyAddress)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	killGroup := sync.OnceValue(func() error {
-		err := unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
-		if errors.Is(err, unix.ESRCH) {
-			return nil
-		}
-		return err
-	})
-	cmd.Cancel = killGroup
-	result, err := process.RunLimited(ctx, cmd, restrictions.OutputLimit())
-	if err != nil {
-		return rpc.ProcessResult(result), err
-	}
-	// Background children in the command's group must finish with their invocation.
-	if e := killGroup(); e != nil {
-		return rpc.Result{}, fmt.Errorf("stop task process group: %w", e)
-	}
-	return rpc.ProcessResult(result), nil
+	result, err := process.RunGroup(ctx, cmd, restrictions.OutputLimit())
+	return rpc.ProcessResult(result), err
 }
 
 func (m *Manager) toolBin() string { return filepath.Join(m.runtimeDir, "bin") }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -19,11 +20,16 @@ import (
 )
 
 type server struct {
-	pools   *poolManager
-	cfg     ServerConfig
-	store   taskStore
-	clients map[string]*http.Client
-	locks   keylock.Gates
+	wake         chan struct{}
+	nextDeadline func(context.Context) (time.Duration, error)
+	reportsMu    sync.Mutex
+	reports      map[string]nodeReport
+	health       func(context.Context) error
+	pools        *poolManager
+	cfg          ServerConfig
+	store        taskStore
+	clients      map[string]*http.Client
+	locks        keylock.Gates
 }
 
 func RunServer(ctx context.Context, cfg ServerConfig, db *sql.DB) error {
@@ -68,8 +74,8 @@ func RunServer(ctx context.Context, cfg ServerConfig, db *sql.DB) error {
 		return err
 	}
 	t.ClientAuth = tls.VerifyClientCertIfGiven
-	s := &server{cfg: cfg, clients: map[string]*http.Client{}}
-	storage := store{db: db, limits: *l}
+	s := &server{wake: make(chan struct{}, 1), health: db.PingContext, cfg: cfg, clients: map[string]*http.Client{}}
+	storage := store{changed: s.notify, db: db, limits: *l}
 	for id, addr := range cfg.Workers {
 		if !endpoint(addr) || !validWorker(id) {
 			return fmt.Errorf("invalid worker %q", id)
@@ -80,6 +86,7 @@ func RunServer(ctx context.Context, cfg ServerConfig, db *sql.DB) error {
 	}
 
 	s.store = storage
+	s.nextDeadline = storage.nextDeadline
 	db.SetMaxOpenConns(24)
 	conn, err := leader(ctx, db)
 	if err != nil {
@@ -101,12 +108,41 @@ func RunServer(ctx context.Context, cfg ServerConfig, db *sql.DB) error {
 	return errors.Join(err, <-finished)
 }
 
+func (s *server) notify() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+type nodeReport struct {
+	report Report
+	seen   time.Time
+}
+
+func (s *server) reportChanged(id string, report Report) bool {
+	s.reportsMu.Lock()
+	defer s.reportsMu.Unlock()
+	if s.reports == nil {
+		s.reports = make(map[string]nodeReport)
+	}
+	previous := s.reports[id]
+	report.AvailableMemory = 0 // placement uses allocatable resources and reservations.
+	slices.Sort(report.Live)
+	now := time.Now()
+	s.reports[id] = nodeReport{report, now}
+	return now.Sub(previous.seen) >= offlineAfter || !reflect.DeepEqual(previous.report, report)
+}
+
 const maxConcurrentReconciles = 8
+const rescanInterval = 15 * time.Second
 
 func (s *server) loop(ctx context.Context, checkSession func(context.Context) error) error {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(rescanInterval)
+	defer timer.Stop()
+	retryAt := make(map[string]time.Time)
 	slots := make(chan struct{}, maxConcurrentReconciles)
+	available := make(chan struct{}, 1)
 	last := ""
 	var active sync.WaitGroup
 	defer active.Wait()
@@ -135,22 +171,47 @@ func (s *server) loop(ctx context.Context, checkSession func(context.Context) er
 		if err != nil {
 			log.Printf("sandbox reconciliation: %v", err)
 		}
+		delay := rescanInterval
+		if s.nextDeadline != nil {
+			if until, e := s.nextDeadline(ctx); e == nil {
+				delay = min(delay, until)
+			}
+		}
+		now := time.Now()
+		for id, when := range retryAt {
+			if !when.After(now) {
+				delete(retryAt, id)
+			}
+		}
 		start := slices.Index(ids, last) + 1
 		for offset := range len(ids) {
 			id := ids[(start+offset)%len(ids)]
 			if len(slots) == cap(slots) {
 				break
 			}
+			if next, found := retryAt[id]; found {
+				delay = min(delay, next.Sub(now))
+				continue
+			}
 			release, ok := s.locks.Enter(ctx, id, false)
 			if !ok {
 				continue
 			}
+			// Repeated observations of the same pending state get a short
+			// retry delay. Finishing a slot still admits other tasks immediately.
+			retryAt[id] = now.Add(1500 * time.Millisecond)
 			last = id
 			slots <- struct{}{}
 			active.Add(1)
 			go func() {
 				defer active.Done()
-				defer func() { <-slots }()
+				defer func() {
+					<-slots
+					select {
+					case available <- struct{}{}:
+					default:
+					}
+				}()
 				defer release()
 				defer observeReconcile()()
 				if err := s.reconcile(ctx, id); err != nil && ctx.Err() == nil {
@@ -158,10 +219,13 @@ func (s *server) loop(ctx context.Context, checkSession func(context.Context) er
 				}
 			}()
 		}
+		timer.Reset(max(10*time.Millisecond, delay))
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-ticker.C:
+		case <-available:
+		case <-s.wake:
+		case <-timer.C:
 		}
 	}
 	return nil

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -191,8 +192,8 @@ func sandboxDispatch(ctx context.Context, args []string, opts local.Options, str
 		if err := flags.Parse(rest); err != nil {
 			return err
 		}
-		if flags.NArg() != 1 || *profile == "" {
-			return errors.New("restore requires --storage PROFILE and one task ID")
+		if flags.NArg() != 1 {
+			return errors.New("start requires one task ID")
 		}
 		uid, err := operatorUID(name)
 		if err != nil {
@@ -218,6 +219,9 @@ func sandboxDispatch(ctx context.Context, args []string, opts local.Options, str
 			}
 			current, err := b.Inspect(ctx, assignment.ID)
 			if errors.Is(err, os.ErrNotExist) {
+				if *profile == "" {
+					return errors.New("cold restore requires --storage PROFILE")
+				}
 				restore, ok := b.(interface {
 					Restore(context.Context, driver.Spec) (driver.Instance, error)
 				})
@@ -230,9 +234,18 @@ func sandboxDispatch(ctx context.Context, args []string, opts local.Options, str
 			if err != nil {
 				return err
 			}
-			if current.Spec.Image != assignment.Image || current.Spec.WritableRoot != assignment.WritableRoot || current.Spec.DiskGiB != assignment.DiskGiB || current.Spec.PolicyDigest != assignment.PolicyDigest {
+			given := map[string]bool{}
+			flags.Visit(func(f *flag.Flag) { given[f.Name] = true })
+			if given["image"] && current.Spec.Image != assignment.Image || given["writable-root"] && current.Spec.WritableRoot != assignment.WritableRoot || given["disk"] && current.Spec.DiskGiB != assignment.DiskGiB || given["policy"] && current.Spec.PolicyDigest != assignment.PolicyDigest {
 				return errors.New("restore configuration differs from the existing session")
 			}
+			if *profile != "" && current.Spec.Storage != assignment.Storage || r != nil && !reflect.DeepEqual(current.Spec.Workspace, assignment.Workspace) {
+				return errors.New("restore storage or workspace differs from the existing session")
+			}
+			return b.Start(ctx, assignment.ID)
+		}
+		if *profile == "" {
+			return errors.New("cold restore requires --storage PROFILE")
 		}
 		if *restorePolicy != "" {
 			p, err := policyfile.Load(*restorePolicy)

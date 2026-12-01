@@ -64,14 +64,30 @@ func installPackages(req rpc.StageCommand) error {
 		return err
 	}
 	env := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "DEBIAN_FRONTEND=noninteractive", "LANG=C"}
+	ca := ""
 	for _, v := range req.Env {
 		k, value, _ := strings.Cut(v, "=")
 		switch k {
+		case "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "PIP_CERT", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "npm_config_cafile":
+			if value == policy.GuestCA {
+				env = append(env, v)
+				ca = value
+			}
 		case "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy":
 			if value == "http://127.0.0.1:3128" {
 				env = append(env, v)
 			}
 		}
+	}
+	var trustArgs []string
+	if ca != "" {
+		switch path {
+		case "/usr/bin/apt-get":
+			trustArgs = []string{"-o", "Acquire::https::CaInfo=" + ca}
+		case "/usr/bin/dnf", "/usr/bin/yum":
+			trustArgs = []string{"--setopt=sslcacert=" + ca}
+		}
+		args = append([]string{path}, append(trustArgs, args[1:]...)...)
 	}
 	if path == "/usr/bin/apt-get" {
 		// Minimal OCI images commonly clear package indexes during their build.
@@ -80,7 +96,7 @@ func installPackages(req rpc.StageCommand) error {
 			return err
 		}
 		if len(lists) == 0 {
-			update := exec.Command(path, "-o", "APT::Update::Error-Mode=any", "update")
+			update := exec.Command(path, append(trustArgs, "-o", "APT::Update::Error-Mode=any", "update")...)
 			update.Env, update.Stdout, update.Stderr = env, os.Stdout, os.Stderr
 			if err = update.Run(); err != nil {
 				return err

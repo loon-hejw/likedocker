@@ -16,6 +16,7 @@ import (
 	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/core/keylock"
+	"github.com/hejw/likedocker/internal/core/storage"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/driver/container"
 	"github.com/hejw/likedocker/internal/driver/local"
@@ -125,6 +126,25 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 			}
 		}
 	}()
+	stageBytes, err := storage.ByteLimit("LIKEDOCKER_STAGE_CACHE_BYTES", 16<<30)
+	if err != nil {
+		return err
+	}
+	stageBudget := storage.CacheBudget{Root: filepath.Join(root, "cluster-stages", cfg.ID), Node: stageBytes, Tenant: stageBytes, Idle: 7 * 24 * time.Hour}
+	go func() {
+		tick := time.NewTicker(time.Hour)
+		defer tick.Stop()
+		for {
+			if err := stageBudget.Sweep(); err != nil {
+				log.Printf("stage cache cleanup: %v", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
 	var locks keylock.Gates
 	starts := make(chan struct{}, cfg.StartSlots)
 	mux := http.NewServeMux()
@@ -139,7 +159,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 			http.Error(w, "worker does not offer assigned driver", 409)
 			return
 		}
-		release, ok := locks.Enter(r.Context(), c.Task.ID, true)
+		enter := locks.Enter
+		if c.Op == opCall && (c.Tool.ReadOnly() || c.Tool.Op == rpc.OpExec) {
+			enter = locks.Shared
+		}
+		release, ok := enter(r.Context(), c.Task.ID, true)
 		if !ok {
 			return
 		}
@@ -153,15 +177,16 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 			}
 		}
 		if c.Op == opCall && c.Tool.Op == rpc.OpExec && r.Header.Get("Accept") == rpc.ExecStreamType {
-			rpc.ServeExecStream(w, func(stdout, stderr io.Writer) any {
+			rpc.ServeExecStream(r.Context(), w, func(ctx context.Context, stdout, stderr io.Writer) any {
 				c.Tool.Stdout, c.Tool.Stderr = stdout, stderr
-				return b.apply(r.Context(), c)
+				return b.apply(ctx, c)
 			})
 			return
 		}
 		jsonReply(w, 200, b.apply(r.Context(), c))
 	})
 	mux.HandleFunc("/internal/fork-files/{driver}/{id}/{part}", func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 		key := r.PathValue("id")
 		b := backends[r.PathValue("driver")]
 		if !id.Valid(key) || b == nil {
@@ -173,7 +198,9 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 			return
 		}
 		defer release()
-		b.forkFiles(w, r, key)
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+		defer cancel()
+		b.forkFiles(w, r.WithContext(ctx), key)
 	})
 	mux.HandleFunc("/internal/stage/{driver}/{id}", func(w http.ResponseWriter, r *http.Request) {
 		key := r.PathValue("id")
@@ -195,9 +222,26 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 				return
 			}
 			limit, _ := strconv.ParseInt(r.Header.Get(rpc.StageLimitHeader), 10, 64)
-			store := filetree.BlobStore(filepath.Join(root, "cluster-stages", cfg.ID, scope))
+			limit = min(limit, stageBytes/2) // allow room for a retained generation and new blobs
+			if r.Method != http.MethodOptions {
+				if limit <= 0 {
+					http.Error(w, "invalid stage limit", 400)
+					return
+				}
+				reserve := limit
+				if r.Header.Get(rpc.StageSyncHeader) == "offer" {
+					reserve = 0
+				}
+				hold, err := stageBudget.Reserve("", []string{scope}, reserve)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInsufficientStorage)
+					return
+				}
+				defer hold.Close()
+			}
+			store := filetree.BlobStore(filepath.Join(stageBudget.Root, scope))
 			if sessions, ok := b.(sessionWorker); ok {
-				sessions.b.Manager.ServeStageDelta(w, r, key, store)
+				sessions.b.Manager.ServeStageDelta(w, r, key, store, limit)
 				return
 			}
 			rpc.ServeStageDelta(w, r, store, limit, "", http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) { b.stage(out, req, key) }))

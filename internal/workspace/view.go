@@ -65,7 +65,7 @@ func (s Slot) Export(_ context.Context, f *os.File) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return b, filetree.PackFiltered(f, s.Work(), FilesFormat, Private)
+	return b, filetree.PackLimited(f, s.Work(), FilesFormat, Private, filetree.DefaultArchiveBytes)
 }
 
 func (s Slot) Install(_ context.Context, f *os.File, base string) error {
@@ -124,7 +124,7 @@ func Stage(data io.Reader, live, dest string) error {
 	if err != nil {
 		return err
 	}
-	return filetree.Unpack(data, dest, FilesFormat)
+	return filetree.UnpackLimited(data, dest, FilesFormat, filetree.DefaultArchiveBytes)
 }
 
 func linkPrivate(src, dst string, d fs.DirEntry) error {

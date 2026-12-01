@@ -22,6 +22,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const MaxEntryBytes int64 = 1 << 30
+
 const Format = "likedocker-dependencies-v1"
 
 type Mount struct {
@@ -78,14 +80,19 @@ type Scope struct{ Tenant, Owner, Project, Runtime string }
 
 type Lease struct {
 	Mount
-	Dir  string
-	key  string
-	lock *os.File
+	Dir    string
+	key    string
+	digest string
+	lock   *os.File
 }
 
 type Set struct {
-	Entries  []Lease
-	checkout string
+	Entries    []Lease
+	checkout   string
+	digest     func(string) (string, error)
+	EntryBytes int64
+	hold       *storage.CacheHold
+	detach     func() error
 }
 
 func FileDigest(workspace string, permitted func(string) bool) func(string) (string, error) {
@@ -134,24 +141,41 @@ func Acquire(ctx context.Context, base string, scope Scope, mounts []Mount, dige
 	if err := Validate(scope.Project, mounts); err != nil {
 		return nil, err
 	}
-	s := &Set{}
+	return acquire(ctx, base, scope, mounts, digest, false)
+}
+
+// AcquireMounted exposes only a filesystem with a kernel-enforced size limit to the command.
+func AcquireMounted(ctx context.Context, base string, scope Scope, mounts []Mount, digest func(string) (string, error)) (*Set, error) {
+	if err := Validate(scope.Project, mounts); err != nil {
+		return nil, err
+	}
+	return acquire(ctx, base, scope, mounts, digest, true)
+}
+
+func acquire(ctx context.Context, base string, scope Scope, mounts []Mount, digest func(string) (string, error), mounted bool) (*Set, error) {
+	s := &Set{digest: digest}
 	if len(mounts) == 0 {
 		return s, nil
 	}
-	if err := os.MkdirAll(base, 0700); err != nil {
-		return nil, err
-	}
-	tmp, err := os.MkdirTemp(base, "checkout-")
+	entryLimit, err := storage.ByteLimit("LIKEDOCKER_CACHE_ENTRY_BYTES", MaxEntryBytes)
 	if err != nil {
 		return nil, err
 	}
-	s.checkout = tmp
-	done := false
-	defer func() {
-		if !done {
-			s.Close()
-		}
-	}()
+	nodeLimit, err := storage.ByteLimit("LIKEDOCKER_CACHE_NODE_BYTES", 16<<30)
+	if err != nil {
+		return nil, err
+	}
+	tenantLimit, err := storage.ByteLimit("LIKEDOCKER_CACHE_TENANT_BYTES", 4<<30)
+	if err != nil {
+		return nil, err
+	}
+	// Reserve one checkout and one incoming or outgoing generation per tool.
+	s.EntryBytes = min(entryLimit, MaxEntryBytes, tenantLimit/(2*int64(len(mounts))+1), nodeLimit/(2*int64(len(mounts))+1))
+	if s.EntryBytes <= 0 {
+		return nil, errors.New("insufficient cache checkout budget")
+	}
+	owner := fmt.Sprintf("%x", sha256.Sum256([]byte(scope.Tenant)))
+	var names []string
 	ordered := slices.Clone(mounts)
 	slices.SortFunc(ordered, func(a, b Mount) int { return strings.Compare(a.Tool, b.Tool) })
 	for _, m := range ordered {
@@ -163,25 +187,65 @@ func Acquire(ctx context.Context, base string, scope Scope, mounts []Mount, dige
 			return nil, errors.New("invalid cache lockfile digest")
 		}
 		parts := []string{scope.Tenant, scope.Owner, scope.Project, runtime.GOOS, runtime.GOARCH, scope.Runtime, m.Tool, m.Lockfile, sum}
-		key := filepath.Join(base, fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(parts, "\x00")))))
-		if err = os.MkdirAll(key, 0700); err != nil {
-			return nil, err
+		name := fmt.Sprintf("%s-%x", owner, sha256.Sum256([]byte(strings.Join(parts, "\x00"))))
+		names = append(names, name)
+		s.Entries = append(s.Entries, Lease{Mount: m, digest: sum, key: filepath.Join(base, name)})
+	}
+	budget := storage.CacheBudget{Root: base, Node: nodeLimit, Tenant: tenantLimit, Cleanup: recoverScratch}
+	for {
+		s.hold, err = budget.Reserve(owner, names, 2*s.EntryBytes*int64(len(mounts)))
+		if !errors.Is(err, storage.ErrCacheBusy) {
+			break
 		}
-		entry := Lease{Mount: m, Dir: filepath.Join(tmp, m.Tool), key: key}
-		mode := unix.LOCK_SH
-		if m.Mode == "locked" {
-			mode = unix.LOCK_EX
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(40 * time.Millisecond):
 		}
-		lock, err := lockKey(ctx, filepath.Join(key, "lock"), mode)
+	}
+	if err != nil {
+		return nil, err
+	}
+	hold := s.hold
+	done := false
+	defer func() {
+		if !done {
+			s.Close()
+		}
+	}()
+	s.checkout = filepath.Join(hold.Dir, "tree")
+	if err = os.Mkdir(s.checkout, 0700); err != nil {
+		return nil, err
+	}
+	if mounted {
+		s.detach, err = mountScratch(ctx, hold.Dir, s.checkout, s.EntryBytes*int64(len(mounts)))
 		if err != nil {
 			return nil, err
 		}
-		if m.Mode == "locked" {
+	}
+	for i := range s.Entries {
+		entry := &s.Entries[i]
+		entry.Dir = filepath.Join(s.checkout, entry.Tool)
+		if err = os.MkdirAll(entry.key, 0700); err != nil {
+			return nil, err
+		}
+		now := time.Now()
+		if err = os.Chtimes(entry.key, now, now); err != nil {
+			return nil, err
+		}
+		mode := unix.LOCK_SH
+		if entry.Mode == "locked" {
+			mode = unix.LOCK_EX
+		}
+		lock, err := lockKey(ctx, filepath.Join(entry.key, "lock"), mode)
+		if err != nil {
+			return nil, err
+		}
+		if entry.Mode == "locked" {
 			entry.lock = lock
 		}
-		s.Entries = append(s.Entries, entry)
-		err = entry.restore()
-		if m.Mode == "readonly" {
+		err = entry.restore(s.EntryBytes)
+		if entry.Mode == "readonly" {
 			err = errors.Join(err, lock.Close())
 		}
 		if err != nil {
@@ -192,7 +256,7 @@ func Acquire(ctx context.Context, base string, scope Scope, mounts []Mount, dige
 	return s, nil
 }
 
-func (e Lease) restore() error {
+func (e Lease) restore(limit int64) error {
 	if err := os.Mkdir(e.Dir, 0700); err != nil {
 		return err
 	}
@@ -213,7 +277,7 @@ func (e Lease) restore() error {
 		return err
 	}
 	h := sha256.New()
-	err = filetree.Unpack(io.TeeReader(obj, h), e.Dir, Format)
+	err = filetree.UnpackLimited(io.TeeReader(obj, h), e.Dir, Format, limit)
 	if err = errors.Join(err, obj.Close()); err != nil {
 		return err
 	}
@@ -225,12 +289,19 @@ func (e Lease) restore() error {
 
 func (s *Set) Close() error {
 	var err error
-	if s.checkout != "" {
-		err = filetree.RemoveTree(s.checkout)
+	if s.detach != nil {
+		err = s.detach()
 	}
 	for _, e := range s.Entries {
 		if e.lock != nil {
 			err = errors.Join(err, e.lock.Close())
+		}
+	}
+	if s.hold != nil {
+		if err == nil {
+			err = s.hold.Close()
+		} else {
+			err = errors.Join(err, s.hold.ReleaseLock())
 		}
 	}
 	return err
@@ -239,7 +310,14 @@ func (s *Set) Close() error {
 func (s *Set) Publish() error {
 	for _, entry := range s.Entries {
 		if entry.Mode == "locked" {
-			if err := entry.publish(); err != nil {
+			sum, err := s.digest(entry.Lockfile)
+			if err != nil {
+				return err
+			}
+			if sum != entry.digest {
+				return fmt.Errorf("dependency lockfile %s changed during execution", entry.Lockfile)
+			}
+			if err := entry.publish(s.EntryBytes); err != nil {
 				return err
 			}
 		}
@@ -247,14 +325,14 @@ func (s *Set) Publish() error {
 	return nil
 }
 
-func (e Lease) publish() error {
+func (e Lease) publish(limit int64) error {
 	tmp, err := os.CreateTemp(e.key, ".generation-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
 	h := sha256.New()
-	if err = filetree.Pack(io.MultiWriter(tmp, h), e.Dir, Format); err == nil {
+	if err = filetree.PackLimited(io.MultiWriter(tmp, h), e.Dir, Format, nil, limit); err == nil {
 		err = tmp.Sync()
 	}
 	if err = errors.Join(err, tmp.Close()); err != nil {

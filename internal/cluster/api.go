@@ -2,7 +2,13 @@ package cluster
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
+	"strings"
+	"time"
 
 	taskid "github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/core/taskstate"
@@ -25,6 +31,21 @@ func writeError(w http.ResponseWriter, err error) {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if s.health != nil && s.health(ctx) != nil {
+			http.Error(w, "database unavailable", 503)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /metrics", s.authorize(permissionNodes, func(w http.ResponseWriter, r *http.Request, p Principal) error {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, err := fmt.Fprintf(w, "# TYPE likedocker_reconciles_active gauge\nlikedocker_reconciles_active %d\n# TYPE likedocker_reconciles_total counter\nlikedocker_reconciles_total %d\n", activeReconciles.Load(), totalReconciles.Load())
+		return err
+	}))
 	mux.HandleFunc("POST /internal/nodes/{id}", s.heartbeat)
 	handle := func(pattern, perm string, handler authorizedHandler) {
 		mux.HandleFunc(pattern, s.authorize(perm, handler))
@@ -92,11 +113,22 @@ func (s *server) call(ctx context.Context, p Principal, id string, req rpc.Reque
 	if _, err := s.store.owned(ctx, p, id); err != nil {
 		return empty, err
 	}
-	release, ok := s.locks.Enter(ctx, id, true)
+	enter := s.locks.Enter
+	if req.ReadOnly() || req.Op == rpc.OpExec {
+		enter = s.locks.Shared
+	}
+	release, ok := enter(ctx, id, true)
 	if !ok {
 		return empty, ctx.Err()
 	}
 	defer release()
+	if req.Op == rpc.OpExec {
+		done, ok := s.locks.Enter(ctx, "exec/"+id, true)
+		if !ok {
+			return empty, ctx.Err()
+		}
+		defer done()
+	}
 	t, err := s.store.owned(ctx, p, id)
 	if err != nil {
 		return empty, err
@@ -109,6 +141,11 @@ func (s *server) call(ctx context.Context, p Principal, id string, req rpc.Reque
 	}
 	if t.State != taskstate.Running || t.Spec.Kind != "session" || t.Deleting {
 		return empty, conflict(t.State)
+	}
+	if req.Op == rpc.OpExec {
+		if err := p.cachePermission(t.Spec); err != nil {
+			return empty, err
+		}
 	}
 	if req.Op == rpc.OpInstall && !t.Spec.AllowPackageInstall {
 		return empty, problem(403, "package installation is disabled")
@@ -150,6 +187,9 @@ func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if s.reportChanged(id, rep) {
+		s.notify()
+	}
 	jsonReply(w, 200, struct{}{})
 }
 
@@ -164,6 +204,9 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request, p Principal) err
 	}
 	if err := s.admitPolicy(&spec, p); err != nil {
 		return problem(400, err.Error())
+	}
+	if err := p.cachePermission(spec); err != nil {
+		return err
 	}
 	if spec.Kind != "session" && !p.allows(permissionExecute) {
 		return problem(403, "execute permission required for jobs")
@@ -225,6 +268,12 @@ func (s *server) callTool(w http.ResponseWriter, r *http.Request, p Principal) e
 	if req.Op == rpc.OpInstall {
 		return problem(400, "use the package management endpoint")
 	}
+	if req.Op == rpc.OpExec && r.Header.Get("Accept") == rpc.ExecStreamType {
+		return rpc.StreamTool(r.Context(), w, func(ctx context.Context, stdout, stderr io.Writer) (rpc.Result, error) {
+			req.Stdout, req.Stderr = stdout, stderr
+			return s.call(ctx, p, r.PathValue("id"), req)
+		})
+	}
 	out, err := s.call(r.Context(), p, r.PathValue("id"), req)
 	if err != nil {
 		return err
@@ -246,11 +295,18 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, p Principal) e
 	}
 	stream, err := tools.ProgressRequest(w, r)
 	if err != nil {
-		return problem(413, "MCP request exceeds message limit")
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			return problem(413, "MCP request exceeds message limit")
+		}
+		if r.Context().Err() != nil {
+			return r.Context().Err()
+		}
+		return problem(400, "could not read MCP request")
 	}
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return tools.Server(func(ctx context.Context, req rpc.Request) (rpc.Result, error) { return s.call(ctx, p, t.ID, req) }, t.Spec.Workspace != "", t.ID)
-	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: !stream})
+	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: !stream, MaxRequestBodyBytes: rpc.MaxMessage})
 	h.ServeHTTP(w, r)
 	return nil
 }
@@ -304,7 +360,14 @@ func (s *server) authorize(perm string, f authorizedHandler) http.HandlerFunc {
 			writeError(w, problem(404, "sandbox not found"))
 			return
 		}
-		if err := f(w, r, p); err != nil {
+		err := f(w, r, p)
+		if r.Method != http.MethodGet && r.Method != http.MethodOptions {
+			slog.InfoContext(r.Context(), "sandbox request", "operation", r.Pattern, "tenant", p.Tenant, "owner", p.Owner, "sandbox", r.PathValue("id"), "ok", err == nil)
+			if err == nil && (perm == permissionManage || strings.HasSuffix(r.Pattern, "/fork")) {
+				s.notify()
+			}
+		}
+		if err != nil {
 			writeError(w, err)
 		}
 	}

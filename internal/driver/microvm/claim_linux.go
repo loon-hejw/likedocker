@@ -12,11 +12,13 @@ import (
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/egress"
 	"github.com/hejw/likedocker/internal/rpc"
+	"github.com/hejw/likedocker/internal/snapshot"
 )
 
 const opBindWarm = "bind-warm-member"
 
 type bindingRequest struct {
+	ctx   context.Context
 	spec  driver.Spec
 	reply chan error
 }
@@ -38,6 +40,9 @@ func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) error {
 	defer store.Close()
 	if !t.ClusterManaged || t.Spec == nil {
 		return errors.New("warm disk is not cluster managed")
+	}
+	if t.Binding {
+		return errors.New("warm member is being consumed")
 	}
 	bound := reflect.DeepEqual(*t.Spec, s)
 	if !bound && !reflect.DeepEqual(*t.Spec, s.WarmSource()) {
@@ -69,40 +74,69 @@ func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) error {
 		lease.Close()
 		return errors.New("warm disk assignment changed")
 	}
+	disk.Binding = true
 	disk.Spec, disk.Workspace = &s, s.Workspace
 	err = save(store.task(s.ID), disk)
 	err = errors.Join(err, lease.Close())
 	if err != nil {
 		return err
 	}
-	return b.Config.Start(s.ID)
+	if b.Config.launch == nil {
+		return errors.New("supervisor launcher is required")
+	}
+	return b.Config.launch(disk.Storage, s.ID, 0)
 }
 
-func (s *supervisor) bindTools(next driver.Spec, tools **toolServer) error {
-	if !s.task.ClusterManaged || s.task.Spec == nil || !reflect.DeepEqual(*s.task.Spec, next.WarmSource()) {
-		return errors.New("warm disk assignment changed")
+// Reserve the writer's manifest before importing any tenant data. A failed bind
+// is retired with its disk, including if the original HTTP caller has gone away.
+func (s *supervisor) bindTools(req bindingRequest, old *toolServer, stops <-chan chan error) (*toolServer, error) {
+	ctx, cancel := context.WithTimeout(req.ctx, toolDrainTimeout)
+	defer cancel()
+	old.stopAccepting()
+	s.task.Spec, s.task.Workspace, s.task.Binding = &req.spec, req.spec.Workspace, true
+	if err := save(s.store.task(s.task.ID), s.task); err != nil {
+		return nil, err
 	}
-	if err := (*tools).drain(toolDrainTimeout); err != nil {
-		return err
+	target := *s
+	type imported struct {
+		revisions snapshot.Backend
+		err       error
 	}
-	(*tools).close()
-	previous := s.task
-	s.task.Spec, s.task.Workspace = &next, next.Workspace
-	fresh, err := s.startTools()
-	if err == nil {
-		err = save(s.store.task(s.task.ID), s.task)
-		if err == nil {
-			*tools = fresh
-			return nil
+	ready := make(chan imported, 1)
+	go func() {
+		if err := old.drainContext(ctx); err != nil {
+			ready <- imported{err: err}
+			return
 		}
-		fresh.close()
+		old.close()
+		revisions, err := target.prepareWorkspace(ctx)
+		ready <- imported{revisions, err}
+	}()
+	// Only this goroutine can publish a new socket or clear the consumed marker.
+	// A stalled import cannot delay Stop or publish after its caller disconnects.
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case s.reply = <-stops:
+		return nil, errors.New("VM stopping")
+	case <-s.machine.done:
+		return nil, errors.New("VM exited during binding")
+	case result := <-ready:
+		if err := errors.Join(result.err, ctx.Err()); err != nil {
+			return nil, err
+		}
+		fresh, err := target.listenTools(result.revisions)
+		if err != nil {
+			return nil, err
+		}
+		s.task.Binding = false
+		if err := save(s.store.task(s.task.ID), s.task); err != nil {
+			s.task.Binding = true
+			fresh.close()
+			return nil, err
+		}
+		return fresh, nil
 	}
-	s.task = previous
-	restored, reopen := s.startTools()
-	if reopen == nil {
-		*tools = restored
-	}
-	return errors.Join(err, reopen)
 }
 
 func claimAdmin(stop rpc.Handler, bind chan<- bindingRequest, closing <-chan struct{}) rpc.Handler {
@@ -114,7 +148,7 @@ func claimAdmin(stop rpc.Handler, bind chan<- bindingRequest, closing <-chan str
 		if err := json.Unmarshal(r.Data, &spec); err != nil {
 			return rpc.Result{}, err
 		}
-		req := bindingRequest{spec: spec, reply: make(chan error, 1)}
+		req := bindingRequest{ctx: ctx, spec: spec, reply: make(chan error, 1)}
 		select {
 		case bind <- req:
 		case <-ctx.Done():

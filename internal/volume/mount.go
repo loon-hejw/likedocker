@@ -8,6 +8,7 @@ import (
 // Mount is a resolved bind mount: a host-side Source directory bound to the
 // container path Target.
 type Mount struct {
+	Named  bool   `json:"named,omitempty"`
 	Source string `json:"source"`
 	Target string `json:"target"`
 }
@@ -39,5 +40,5 @@ func (s *Store) Resolve(spec string) (Mount, error) {
 	if err := s.Create(src); err != nil {
 		return Mount{}, err
 	}
-	return Mount{Source: s.Path(src), Target: target}, nil
+	return Mount{Named: true, Source: s.Path(src), Target: target}, nil
 }

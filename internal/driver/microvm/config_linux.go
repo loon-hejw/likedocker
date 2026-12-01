@@ -38,6 +38,7 @@ type Config struct {
 	Kernel            string             `json:"kernel"`
 	Template          string             `json:"template"`
 	GuestWritableRoot bool               `json:"guest_writable_root,omitempty"`
+	GuestConsole      string             `json:"guest_console,omitempty"`
 	GuestInit         bool               `json:"guest_init,omitempty"`
 	TemplateVersion   string             `json:"template_version"`
 	HostTools         string             `json:"host_tools,omitempty"`
@@ -56,6 +57,11 @@ func LoadConfigAt(path string, launch func(string, string, int) error) (Config, 
 	}
 	if !filepath.IsAbs(c.Kernel) || !filepath.IsAbs(c.Template) || c.TemplateVersion == "" || len(c.Profiles) == 0 {
 		return c, errors.New("incomplete sandbox configuration")
+	}
+	switch c.GuestConsole {
+	case "", "ttyS0", "ttyAMA0", "hvc0":
+	default:
+		return c, errors.New("unsupported guest_console")
 	}
 	if c.CacheRoot == "" {
 		c.CacheRoot = "/var/lib/likedocker/dependency-caches"

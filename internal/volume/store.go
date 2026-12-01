@@ -5,11 +5,9 @@ package volume
 import (
 	"errors"
 	"fmt"
-	"github.com/hejw/likedocker/internal/core/userns"
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 
 	"github.com/hejw/likedocker/internal/core/storage"
@@ -77,11 +75,6 @@ func (s *Store) Create(name string) error {
 		return err
 	} else if err != nil {
 		return fmt.Errorf("create volume %q: %w", name, err)
-	}
-	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		if err := os.Chown(path, userns.ServiceUID, userns.ServiceUID); err != nil {
-			return errors.Join(err, os.Remove(path))
-		}
 	}
 	return nil
 }

@@ -264,6 +264,10 @@ func (b *Backend) WithForkView(ctx context.Context, id string, use func(workspac
 		return err
 	}
 	defer f.Close()
+	t, err = s.load(id)
+	if err != nil {
+		return err
+	}
 	if !t.ClusterManaged || t.State != taskstate.Running {
 		return errors.New("expected a running managed VM")
 	}

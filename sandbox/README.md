@@ -41,7 +41,7 @@ b=$(./likedocker sandbox --driver container create --workspace sales --tenant ac
 - 原生后端用 `--storage PROFILE` 选择目录或 S3，默认使用发行目录下的本地存储。远程目录须支持跨客户端的 POSIX 文件锁及原子替换。直接使用 S3 时，服务须支持 `If-Match` 和 `If-None-Match` 条件写入。Firecracker 默认将项目版本保存在已经验证的 NFS 或 JuiceFS 挂载中。也可以在相应磁盘 profile 下配置 `workspace_storage`，其字段与原生目录或 S3 profile 相同。
 - `workspace save` 发布项目文件。`stop` 和原生的 `sync ID` 保存该任务自己的运行环境与草稿。其他会话只能取得已发布的版本。原生任务从远程备份在新机器上恢复时，用 `start --storage PROFILE --workspace NAME --tenant TENANT --owner USER ID` 重新指定相同归属。删除任务后，发布过的工作区仍可用于创建新会话。
 
-分叉已准备好环境的会话时，使用 `sandbox fork --count 3 ID`。通过 `sandbox merge CHILD` 将选中的项目改动合入父会话。用法、集群 API 和模板实测见[分叉与 Firecracker 启动](guest-fork.md)。
+分叉已准备好环境的会话时，使用 `sandbox fork --count 3 ID`。通过 `sandbox merge CHILD` 将选中的项目改动合入父会话。子沙箱继承 Claim 到期时间。合并时每份传输归档的压缩与展开大小上限均为 1 GiB，最多容纳 100,000 个条目。控制面在同一时刻处理一个跨节点合并，为临时归档和展开目录预留 8 GiB 预算。[分叉与 Firecracker 启动](guest-fork.md)
 
 ### 选择驱动和镜像
 
@@ -53,11 +53,11 @@ likedocker sandbox create --driver native --template bundle
 
 Linux 的 `container` 可使用离线 Bundle 或 OCI 镜像，`microvm` 可使用配置中的 `development` 模板或 OCI 工作负载盘。Firecracker 从可信模板启动 guest，另挂只读 ext4 镜像盘。使用 OCI 或 Pipeline 时，请安装本版发行包附带的 guest。镜像的 Env、WorkingDir 和默认命令随 OCI 清单加载。通过 `LIKEDOCKER_ROOT` 可指定本机镜像与 Pipeline 记录目录，通过 `LIKEDOCKER_BUNDLE` 可指定解包目录。
 
-Linux 沙箱默认隔离网络。加入 `--network egress` 后，任务通过自身命名空间中的 `127.0.0.1:3128` 访问过滤代理。可通过 `allow_domains` 限定域名，参见[沙箱策略](POLICY.md)。前台作业也支持 `likedocker run --image alpine:latest --network egress -- COMMAND`。常驻服务使用 `run -d`、bridge 和端口映射。新建 Linux 用户命名空间任务的进程上限为 512，策略可用 `pids_max` 收紧。普通用户应将 `LIKEDOCKER_CGROUP_ROOT` 指向已委派 pids 控制器的可写空子树。设置 CPU 或内存上限时还需委派对应控制器。
+Linux 沙箱默认隔离网络。加入 `--network egress` 后，任务通过自身命名空间中的 `127.0.0.1:3128` 访问过滤代理。可通过 `allow_domains` 限定域名，参见[沙箱策略](POLICY.md)。前台作业也支持 `likedocker run --image alpine:latest --network egress -- COMMAND`。常驻服务使用 `run -d`、bridge 和端口映射。新建 Linux 用户命名空间任务和 MicroVM 命令默认最多使用 512 个进程和线程，显式的 `pids_max` 取策略校验后的值。普通用户应将 `LIKEDOCKER_CGROUP_ROOT` 指向已委派 pids 控制器的可写空子树。设置 CPU 或内存上限时还需委派对应控制器。
 
 ### 可写 OCI 根盘与磁盘配额
 
-`container` 和 `microvm` 均可在创建时加 `--writable-root`。每个实例的 OverlayFS 私有层保存系统目录中的改动，底层镜像可供其他实例复用。普通 `exec` 以 UID 1000 运行，写入受镜像中目录所有者与权限约束。升级 Firecracker 启动模板中的 guest，并在节点配置启用 `guest_writable_root` 后，可通过独立管理入口安装操作系统软件包。
+`container` 和 `microvm` 均可在创建时加 `--writable-root`。每个实例的 OverlayFS 私有层保存系统目录中的改动，底层镜像可供其他实例复用。普通 `exec` 以 UID 1000 运行，写入受镜像中目录所有者与权限约束。先更新 Firecracker 可信启动模板和需继续使用的旧任务根盘中的 guest，再升级 Worker。可写 OCI 任务需要启用 `guest_init` 和 `guest_writable_root`。Worker 在接收工具调用前验证 guest 的封盘协议，停机完成后才允许复制或迁移根盘。启用装包的任务通过独立管理入口运行包管理器。arm64 默认使用 Firecracker 的 `ttyS0` 并保留早期控制台，自定义内核可通过 `guest_console` 选择 `ttyAMA0` 或 `hvc0`。
 
 ```sh
 id=$(sudo likedocker sandbox --driver microvm create --storage nfs --image debian:bookworm-slim \
@@ -290,7 +290,7 @@ sudo likedocker sandbox start "$id"
 
 长命令可在 `tools/call.params._meta.progressToken` 中提供字符串或数字。客户端会在命令运行时收到带相同 token 的 `notifications/progress`。其中 `message` 以 `stdout` 或 `stderr` 标识输出来源，`progress` 为递增的通知序号。最终响应保留退出码、超时和截断标志，并返回 `structuredContent.execution_id`。远程 MCP 使用 Streamable HTTP 客户端接收 SSE。省略 token 时仍然只返回最终结果。
 
-`resources/list` 列出当前沙箱的工作区目录和命令日志索引。使用 `resources/read` 读取 `likedocker://sandbox/TASK_ID/workspace?path=src` 可查看子目录清单，使用 `likedocker://sandbox/TASK_ID/logs/EXECUTION_ID` 可读取该命令的最终输出。目录清单和日志索引每页最多 256 条，响应中的 `next` 可作为下一页的 `after` 参数。文件树遵守工作区读取策略，将符号链接显示为独立条目。
+`resources/list` 列出当前沙箱的工作区目录和命令日志索引。使用 `resources/read` 读取 `likedocker://sandbox/TASK_ID/workspace?path=src` 可查看子目录清单，使用 `likedocker://sandbox/TASK_ID/logs/EXECUTION_ID` 可读取该命令的最终输出。目录清单和日志索引每页最多 256 条，响应中的 `next` 可作为下一页的 `after` 参数。文件树遵守工作区读取策略，将符号链接显示为独立条目。每任务最多保留 1,000 条或 32 MiB 命令日志，任一限额先达到时淘汰最早记录。HTTP MCP 接受最多 12 MiB 的请求，单文件写入上限为 8 MiB。
 
 从 Mac 连接远程 Linux/KVM 主机时，MCP 客户端可以直接启动 SSH 子进程。使用在计算节点创建或启动该任务的账号，`-T` 保留 MCP 所需的标准输入输出。此方式无需在 Mac 安装 Lima。
 
@@ -375,7 +375,9 @@ likedocker sandbox --driver container create --cache-project payments \
 
 会话首次执行命令前，使用 `sandbox put ID 本地文件 requirements.txt` 或绑定工作区提供锁文件。具有 `--workspace` 的会话默认按工作区名称划分缓存。缓存键包含租户、所有者、项目、平台、运行时或镜像、工具、锁文件路径及其 SHA-256。锁文件内容变化时会建立新缓存。不同节点上的缓存独立。
 
-`locked` 在同一键上串行执行写入，成功退出后以原子操作发布按内容寻址的归档。失败或超时会丢弃本次写入。`readonly` 通过独立的只读目录使用已发布内容。临时检出目录随执行结束清理，覆盖同一键后回收旧归档。建议需要向缓存写入索引的包管理器使用 `locked`。集群的 `disk_gib` 还用于限制阶段传输量。要为 container 配置外部缓存以外的硬磁盘限额，请设置 `hard_disk_quota: true` 或声明策略 `disk_gib`，此时需使用支持 XFS 项目配额的 Worker，并将外部缓存设为 `readonly`。缓存存放在 Worker 状态目录旁的 `dependency-caches` 中，Firecracker 宿主配置的 `cache_root` 默认为 `/var/lib/likedocker/dependency-caches`。Firecracker 需要包含当前 guest 程序且启用了 `guest_init` 的启动模板。不同锁文件版本各保留一个归档。
+`locked` 在同一键上串行执行写入，成功退出后以原子操作发布按内容寻址的归档。失败或超时会丢弃本次写入。`readonly` 通过独立的只读目录使用已发布内容。临时检出目录随执行结束清理，覆盖同一键后回收旧归档。建议需要向缓存写入索引的包管理器使用 `locked`。集群的 `disk_gib` 还用于限制阶段传输量。要为 container 配置外部缓存以外的硬磁盘限额，请设置 `hard_disk_quota: true` 或声明策略 `disk_gib`，此时需使用支持 XFS 项目配额的 Worker，并将外部缓存设为 `readonly`。缓存存放在 Worker 状态目录旁的 `dependency-caches` 中，Firecracker 宿主配置的 `cache_root` 默认为 `/var/lib/likedocker/dependency-caches`。Firecracker 需要包含当前 guest 程序且启用了 `guest_init` 的启动模板。系统在发布前复核锁文件摘要。集群令牌需显式具有 `cache_publish` 权限才能使用 `locked`。普通构建可用 `readonly` 复用已发布的内容。
+
+宿主依赖缓存默认单项 1 GiB、每租户 4 GiB、整节点 16 GiB。Worker 可用 `LIKEDOCKER_CACHE_ENTRY_BYTES`、`LIKEDOCKER_CACHE_TENANT_BYTES` 和 `LIKEDOCKER_CACHE_NODE_BYTES` 设置字节预算。活动检出占用预留额度，空间不足时优先回收最久未用的空闲项。Linux 缓存检出使用 XFS 项目配额或有大小上限的 ext4 磁盘。普通用户运行的 Linux Worker 需要可用的 `/dev/fuse`、`mke2fs`、`fuse2fs` 和 `fusermount3`。macOS 使用限容稀疏磁盘。MicroVM 在单独的 ext4 盘上展开缓存。Worker 的增量 Stage 缓存默认共用 16 GiB，可通过 `LIKEDOCKER_STAGE_CACHE_BYTES` 调整，Worker 每小时清理空闲满七天的作用域。
 
 ### 预热池和模板认领
 
@@ -484,6 +486,8 @@ curl --cacert ca.pem -H "Authorization: Bearer $SANDBOX_TOKEN" \
 | `GET /v1/nodes` | 使用 `nodes` 权限查询注册节点、心跳、启动槽位、可分配资源、宿主可用内存及运行 ID。 |
 
 短作业提交示例为 `{"kind":"job","storage":"nfs","args":["python3","-c","print(42)"],"timeout_seconds":30}`，需要 `manage` 和 `execute` 权限。Server 在回收 VM 和临时盘前记录退出码、超时标志和有界标准输出。状态为 `completed` 时读取 `result`，用 `exit_code`、`timed_out` 或 `error` 判断执行结果。命令发出后若结果丢失，响应包含 `outcome_unknown: true`。重新提交有副作用的命令由调用方决定。
+
+控制面提供 `GET /healthz` 进程探针、`GET /readyz` 数据库就绪探针，以及需要 `nodes` 权限的 `GET /metrics`。审核日志记录调用身份、沙箱 ID、操作和执行状态。暖池成员开始绑定工作区后只属于本次 Claim，绑定失败会回收成员并在收到清理回执后以原 Claim ID 冷启动。
 
 也可以直接使用仓库中的 [Python 和 TypeScript SDK](../sdk/README.md)，连接相同的 HTTPS 控制面。
 

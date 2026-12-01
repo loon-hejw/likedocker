@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"time"
@@ -20,6 +21,7 @@ import (
 )
 
 type Task struct {
+	Binding         bool           `json:"binding,omitempty"`
 	ForkParent      string         `json:"fork_parent,omitempty"`
 	Spec            *driver.Spec   `json:"workload,omitempty"`
 	ImageKey        string         `json:"image_key,omitempty"`
@@ -125,6 +127,10 @@ func (c Config) List() ([]Task, error) {
 }
 
 func (s *Store) claim(id string) (Task, *os.File, error) {
+	return s.claimWriter(id, false)
+}
+
+func (s *Store) claimWriter(id string, starting bool) (Task, *os.File, error) {
 	var t Task
 	f, err := os.OpenFile(filepath.Join(s.task(id), "writer.lock"), os.O_RDWR, 0)
 	if err != nil {
@@ -135,6 +141,9 @@ func (s *Store) claim(id string) (Task, *os.File, error) {
 		return t, nil, fmt.Errorf("cannot acquire remote writer lock: %w", err)
 	}
 	t, err = s.load(id)
+	if err == nil && t.Binding && !starting {
+		err = errors.New("consumed warm member requires retirement")
+	}
 	if err == nil && t.State != taskstate.Stopped {
 		err = fmt.Errorf("task is %s on %s: %s", t.State, t.Host, t.Failure)
 	}
@@ -167,6 +176,41 @@ func (s *Store) finish(t Task, disk *os.File, outcome error) error {
 	return errors.Join(outcome, save(s.task(t.ID), t))
 }
 
+// DiscardConsumed recovers a bind interrupted before its supervisor could retire the disk.
+func (c Config) DiscardConsumed(profile string, expected driver.Spec) error {
+	if err := driver.ApplyPolicy(&expected); err != nil {
+		return err
+	}
+	s, err := c.Open(profile)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if !taskid.Valid(expected.ID) {
+		return errors.New("invalid task ID")
+	}
+	f, err := os.OpenFile(filepath.Join(s.task(expected.ID), "writer.lock"), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	t, err := s.load(expected.ID)
+	if err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if !t.ClusterManaged || t.Spec == nil {
+		return errors.Join(errors.New("disk does not belong to a cluster assignment"), f.Close())
+	}
+	consumed := (t.Binding || t.State == taskstate.Faulted) && reflect.DeepEqual(*t.Spec, expected)
+	failedSource := t.State == taskstate.Faulted && reflect.DeepEqual(*t.Spec, expected.WarmSource())
+	if !consumed && !failedSource {
+		return errors.Join(errors.New("consumed disk assignment changed"), f.Close())
+	}
+	return s.retire(expected.ID, f)
+}
+
 func (c Config) Remove(id string) error {
 	s, _, err := c.Find(id)
 	if err != nil {
@@ -177,16 +221,21 @@ func (c Config) Remove(id string) error {
 	if err != nil {
 		return err
 	}
+	return s.retire(id, lock)
+}
+
+// retire drops the public name under the writer lease, then closes the lease
+// before unlink so an NFS client cannot leave a silly-renamed open lock file.
+func (s *Store) retire(id string, lock *os.File) error {
 	retired := filepath.Join(s.path, ".removed-"+id)
-	if err = os.Rename(s.task(id), retired); err != nil {
-		lock.Close()
-		return err
+	if err := os.Rename(s.task(id), retired); err != nil {
+		return errors.Join(err, lock.Close())
 	}
 	// The task name is gone. Release the lock before unlinking its inode on NFS.
-	if err = lock.Close(); err != nil {
+	if err := lock.Close(); err != nil {
 		return err
 	}
-	if err = os.RemoveAll(retired); err != nil {
+	if err := os.RemoveAll(retired); err != nil {
 		return err
 	}
 	return s.dir.Sync()

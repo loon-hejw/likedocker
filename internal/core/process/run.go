@@ -3,10 +3,14 @@ package process
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type Result struct {
@@ -29,6 +33,15 @@ func Run(ctx context.Context, cmd *exec.Cmd) (Result, error) {
 }
 
 func RunLimited(ctx context.Context, cmd *exec.Cmd, limit int) (Result, error) {
+	return run(ctx, cmd, limit, false)
+}
+
+// RunGroup kills background children while the leader's PID is still reserved.
+func RunGroup(ctx context.Context, cmd *exec.Cmd, limit int) (Result, error) {
+	return run(ctx, cmd, limit, true)
+}
+
+func run(ctx context.Context, cmd *exec.Cmd, limit int, group bool) (Result, error) {
 	cmd.WaitDelay = 500 * time.Millisecond
 	var stdout, stderr Capture
 	if limit > 0 {
@@ -46,7 +59,35 @@ func RunLimited(ctx context.Context, cmd *exec.Cmd, limit int) (Result, error) {
 	} else {
 		cmd.Stderr = io.MultiWriter(cmd.Stderr, &stderr)
 	}
-	err := cmd.Run()
+	var err error
+	if group {
+		kill := sync.OnceValue(func() error {
+			err := killProcessGroup(cmd.Process.Pid)
+			if errors.Is(err, unix.ESRCH) {
+				return nil
+			}
+			return err
+		})
+		cmd.Cancel = kill
+		if err = cmd.Start(); err != nil {
+			return Result{}, err
+		}
+		err = waitExited(cmd.Process.Pid)
+		if err != nil {
+			err = fmt.Errorf("observe process group leader: %w", err)
+		}
+		cleanup := kill()
+		if cleanup != nil {
+			cleanup = fmt.Errorf("retire process group: %w", cleanup)
+		}
+		wait := cmd.Wait()
+		if err = errors.Join(err, cleanup); err != nil {
+			return Result{}, err
+		}
+		err = wait
+	} else {
+		err = cmd.Run()
+	}
 	if cmd.ProcessState == nil {
 		return Result{}, err
 	}

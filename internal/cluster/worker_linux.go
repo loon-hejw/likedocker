@@ -118,7 +118,8 @@ func (w *worker) describe(r *Report) error {
 	r.Kernel = w.kernel
 	r.Template = w.host.TemplateVersion
 	r.Profiles = profiles
-	r.Backends[driver.MicroVM] = Offer{WritableRoot: w.host.GuestWritableRoot, PackageInstall: w.host.GuestWritableRoot, Isolation: "firecracker", Fork: true, CacheMounts: w.host.GuestInit, WarmClaims: true, Policy: w.host.GuestInit, Arch: r.Arch, Profiles: profiles, Template: r.Template, OCI: true, Offline: true, Stages: true}
+	writable := w.host.GuestInit && w.host.GuestWritableRoot
+	r.Backends[driver.MicroVM] = Offer{WritableRoot: writable, PackageInstall: writable, Isolation: "firecracker", Fork: true, CacheMounts: w.host.GuestInit, WarmClaims: true, Policy: w.host.GuestInit, Arch: r.Arch, Profiles: profiles, Template: r.Template, OCI: true, Offline: true, Stages: true}
 	dirs, err := os.ReadDir(netutil.RunDir)
 	if os.IsNotExist(err) {
 		return nil
@@ -221,7 +222,18 @@ func (w *worker) apply(ctx context.Context, c command) observation {
 	t := c.Task
 	if c.Op == bindClaim {
 		if t.Deleting {
-			return discardBinding(ctx, t, func(_ context.Context, task Task) (string, error) { return w.inspect(task) }, w.apply)
+			if disk, e := w.host.Inspect(t.Spec.Storage, t.ID); e == nil && disk != nil && (disk.Binding || disk.State == taskstate.Faulted) {
+				if e = w.host.DiscardConsumed(t.Spec.Storage, t.workload()); e != nil {
+					return observation{Error: e.Error()}
+				}
+			}
+			out := discardBinding(ctx, t, func(_ context.Context, task Task) (string, error) { return w.inspect(task) }, w.apply)
+			if out.State == taskstate.Absent && out.Error == "" {
+				if e := w.disks.FinishRemoval(t.Spec.Storage, t.ID); e != nil {
+					out.Error = e.Error()
+				}
+			}
+			return out
 		}
 		if err := w.backend.BindWarm(ctx, t.workload()); err != nil {
 			return observation{State: taskstate.Unknown, Error: err.Error()}

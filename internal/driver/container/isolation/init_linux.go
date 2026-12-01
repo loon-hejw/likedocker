@@ -39,6 +39,14 @@ func Init() error {
 	if err := policy.MaskProc(); err != nil {
 		return err
 	}
+	var cachePaths []string
+	for _, e := range c.CacheMounts {
+		cachePaths = append(cachePaths, e.Target())
+	}
+	masks := policy.Policy{DenyRead: c.DenyRead}
+	if err := masks.ValidateMasks(c.WritableLayer != "", c.WorkspaceTarget, cachePaths); err != nil {
+		return err
+	}
 	if err := policy.MaskReadPaths(c.DenyRead, c.WorkspaceTarget); err != nil {
 		return err
 	}

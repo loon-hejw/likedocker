@@ -72,7 +72,7 @@ func projectHelper(args []string) error {
 		return errors.New("project files require sandbox identity")
 	}
 	if len(args) == 1 && args[0] == "project-export" {
-		return filetree.PackFiltered(os.Stdout, rpc.Workspace, workspace.FilesFormat, workspace.Private)
+		return filetree.PackLimited(os.Stdout, rpc.Workspace, workspace.FilesFormat, workspace.Private, filetree.DefaultArchiveBytes)
 	}
 	if len(args) == 2 && args[0] == "project-stage" {
 		return workspace.Stage(os.Stdin, guestView.Work(), args[1])

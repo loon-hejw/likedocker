@@ -48,6 +48,11 @@ func (m *Manager) lifecycle(ctx context.Context, op, id, storage string, ref *wo
 	}
 	switch op {
 	case "start":
+		if t.Workload != nil {
+			if err = t.Workload.Spec.CheckPolicy(); err != nil {
+				return err
+			}
+		}
 		if t.State == taskstate.Running {
 			return nil
 		}

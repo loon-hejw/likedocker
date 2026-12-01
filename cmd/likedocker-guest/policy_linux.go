@@ -37,17 +37,24 @@ func configurePolicy(data []byte, group string) error {
 		}
 	}
 	if cfg.Policy.PidsMax > 0 {
-		if err := os.WriteFile(filepath.Join(group, "cgroup.subtree_control"), []byte("+pids"), 0600); err != nil {
-			return err
-		}
-		child := filepath.Join(group, "policy-workloads")
-		if err := os.MkdirAll(child, 0755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(child, "pids.max"), []byte(strconv.Itoa(cfg.Policy.PidsMax)), 0600); err != nil {
+		if err := setGuestPids(group, cfg.Policy.PidsMax); err != nil {
 			return err
 		}
 	}
 	activePolicy.Store(cfg.Policy)
+	return nil
+}
+
+func setGuestPids(group string, limit int) error {
+	if err := os.WriteFile(filepath.Join(group, "cgroup.subtree_control"), []byte("+pids"), 0600); err != nil {
+		return err
+	}
+	child := filepath.Join(group, "policy-workloads")
+	if err := os.MkdirAll(child, 0755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(child, "pids.max"), []byte(strconv.Itoa(limit)), 0600); err != nil {
+		return err
+	}
 	return nil
 }

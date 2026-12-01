@@ -13,7 +13,7 @@ import (
 type Directory string
 
 func (d Directory) Export(_ context.Context, out *os.File) (string, error) {
-	return "", filetree.PackFiltered(out, string(d), FilesFormat, Private)
+	return "", filetree.PackLimited(out, string(d), FilesFormat, Private, filetree.DefaultArchiveBytes)
 }
 
 func (d Directory) Install(_ context.Context, in *os.File, _ string) error {
@@ -81,7 +81,7 @@ func MergeFork(ctx context.Context, forkPoint *os.File, child, parent View) (*Re
 			return nil, err
 		}
 		defer out.Close()
-		if err = filetree.Pack(out, dir, FilesFormat); err != nil {
+		if err = filetree.PackLimited(out, dir, FilesFormat, nil, filetree.DefaultArchiveBytes); err != nil {
 			return nil, err
 		}
 		if _, err = out.Seek(0, 0); err != nil {

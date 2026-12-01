@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hejw/likedocker/internal/core/safefs"
@@ -48,7 +49,7 @@ func privateFile(name string, max int64) ([]byte, error) {
 	if !filepath.IsAbs(name) {
 		return nil, errors.New("credential catalog paths must be absolute")
 	}
-	f, err := os.Open(name)
+	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +58,8 @@ func privateFile(name string, max int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > max {
+	uid := st.Sys().(*syscall.Stat_t).Uid
+	if (uid != 0 && uid != uint32(os.Geteuid())) || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > max {
 		return nil, errors.New("credential catalog and secret files must be private regular files within the size limit")
 	}
 	return safefs.ReadLimited(f, max)
@@ -155,6 +157,11 @@ func (p *Policy) Configure(spec *policy.Policy, tenant, owner string) ([]byte, e
 		return nil, err
 	}
 	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "likedocker sandbox egress"}, NotBefore: now.Add(-time.Minute), NotAfter: now.AddDate(1, 0, 0), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	for domain := range entries {
+		ca.PermittedDNSDomains = append(ca.PermittedDNSDomains, domain)
+	}
+	slices.Sort(ca.PermittedDNSDomains)
+	ca.PermittedDNSDomainsCritical = true
 	root, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
 	if err != nil {
 		return nil, err
@@ -200,6 +207,10 @@ func (b binding) apply(h http.Header) {
 			return
 		}
 		user, password, ok := strings.Cut(string(decoded), ":")
+		if ok && user == marker && password == "" {
+			h.Set(b.Header, "Basic "+base64.StdEncoding.EncodeToString([]byte(b.value+":")))
+			return
+		}
 		if ok && password == marker {
 			h.Set(b.Header, "Basic "+base64.StdEncoding.EncodeToString([]byte(user+":"+b.value)))
 		}

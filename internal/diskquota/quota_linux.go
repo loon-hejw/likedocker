@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"unsafe"
 
+	"github.com/hejw/likedocker/internal/core/storage"
 	"golang.org/x/sys/unix"
 )
 
@@ -21,6 +22,7 @@ const (
 	getQuota        = (('X'<<8 | 3) << 8) | projectQuota
 	setQuota        = (('X'<<8 | 4) << 8) | projectQuota
 	projectEnforced = 1 << 5
+	inodeHardLimit  = 1 << 1
 	blockHardLimit  = 1 << 3
 	projectInherit  = 0x00000200
 )
@@ -79,10 +81,14 @@ func supported(f *os.File) error {
 }
 
 // Assign sets inheritance and the limit on a newly created, empty directory.
-// All allocators sharing this XFS mount serialize ID selection on its root inode.
+// All allocators sharing a device serialize ID selection with a private host lock.
 func Assign(dir string, gib int) error {
 	if gib < 1 || gib > 1024 {
 		return errors.New("disk_gib must be between 1 and 1024")
+	}
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
 	}
 	f, err := os.Open(dir)
 	if err != nil {
@@ -97,26 +103,11 @@ func Assign(dir string, gib int) error {
 	if err = unix.Fstat(fd, &st); err != nil {
 		return err
 	}
-	root := filepath.Clean(dir)
-	for {
-		parent := filepath.Dir(root)
-		var up unix.Stat_t
-		if err := unix.Stat(parent, &up); err != nil {
-			return err
-		}
-		if parent == root || up.Dev != st.Dev {
-			break
-		}
-		root = parent
-	}
-	lock, err := os.Open(root)
+	lock, err := quotaLock(st.Dev)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
-		return err
-	}
 	var a attributes
 	if err = ioctl(fd, fsGetXAttr, &a); err != nil {
 		return err
@@ -150,8 +141,12 @@ func Assign(dir string, gib int) error {
 	return nil
 }
 
+func quotaLock(dev uint64) (*os.File, error) {
+	return storage.Lock(filepath.Join("/run/likedocker-quota", fmt.Sprintf("%x.lock", dev)), false, 0700)
+}
+
 func setLimit(fd int, id uint32, gib int) error {
-	d := diskQuota{Version: 1, Flags: 2, Fields: blockHardLimit, ID: id, Hard: uint64(gib) << 21}
+	d := diskQuota{Version: 1, Flags: 2, Fields: blockHardLimit | inodeHardLimit, ID: id, InodeHard: uint64(gib) * 65536, Hard: uint64(gib) << 21}
 	return quota(fd, setQuota, uintptr(id), unsafe.Pointer(&d))
 }
 
@@ -167,7 +162,7 @@ func Supported(dir string) bool {
 	return supported(f) == nil && unix.Capget(&h, &data[0]) == nil && data[0].Effective&(1<<unix.CAP_SYS_ADMIN) != 0
 }
 
-// Remove clears the reservation only after all charged files are removed.
+// Remove serializes teardown with allocation, retaining the project ID until a failed quota reset can be retried.
 func Remove(dir string, remove func() error) error {
 	f, err := os.Open(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -177,15 +172,63 @@ func Remove(dir string, remove func() error) error {
 		return err
 	}
 	defer f.Close()
+	var fs unix.Statfs_t
+	if err = unix.Fstatfs(int(f.Fd()), &fs); err != nil {
+		return err
+	}
+	if fs.Type != unix.XFS_SUPER_MAGIC {
+		return remove()
+	}
+	var st unix.Stat_t
+	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+		return err
+	}
 	var a attributes
 	if err = ioctl(int(f.Fd()), fsGetXAttr, &a); err != nil {
 		return err
 	}
-	if err = remove(); err != nil {
+	if a.Project == 0 || a.Flags&projectInherit == 0 {
+		return remove()
+	}
+	// Removing an ordinary child of another project must preserve the ancestor's limits.
+	parent, err := os.Open(filepath.Dir(dir))
+	if err != nil {
 		return err
 	}
-	if a.Project == 0 {
-		return nil
+	defer parent.Close()
+	var parentStat unix.Stat_t
+	if err := unix.Fstat(int(parent.Fd()), &parentStat); err != nil {
+		return err
 	}
-	return setLimit(int(f.Fd()), a.Project, 0)
+	if parentStat.Dev == st.Dev {
+		var inherited attributes
+		if err := ioctl(int(parent.Fd()), fsGetXAttr, &inherited); err != nil {
+			return err
+		}
+		if a.Project == inherited.Project {
+			return remove()
+		}
+	}
+	lock, err := quotaLock(st.Dev)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	// Keep the charged inode discoverable until its limit can be reset successfully.
+	fd := int(f.Fd())
+	var prior diskQuota
+	if err := quota(fd, getQuota, uintptr(a.Project), unsafe.Pointer(&prior)); err != nil {
+		return err
+	}
+	if err := setLimit(fd, a.Project, 0); err != nil {
+		return err
+	}
+	if err := remove(); err != nil {
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			prior.Fields = blockHardLimit | inodeHardLimit
+			return errors.Join(err, quota(fd, setQuota, uintptr(a.Project), unsafe.Pointer(&prior)))
+		}
+		return err
+	}
+	return nil
 }

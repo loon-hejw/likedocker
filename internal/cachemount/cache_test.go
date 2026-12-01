@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestGenerationsScopeAndWriterLock(t *testing.T) {
@@ -51,6 +53,11 @@ func TestGenerationsScopeAndWriterLock(t *testing.T) {
 	}
 	s = open(scope, mount)
 	write(filepath.Join(s.Entries[0].Dir, "wheel"), "aborted")
+	write(lockfile, "changed")
+	if err := s.Publish(); err == nil {
+		t.Fatal("cache published with a different lockfile")
+	}
+	write(lockfile, "first")
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -102,5 +109,37 @@ func TestOverwrittenGenerationAndCleanup(t *testing.T) {
 		if _, err = os.Stat(e.Dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestMountedCacheCapacity(t *testing.T) {
+	if os.Getenv("LIKEDOCKER_TEST_CACHE_MOUNT") == "" {
+		t.Skip("requires a configured host cache filesystem")
+	}
+	const budget = int64(64 << 20)
+	dir := t.TempDir()
+	tree := filepath.Join(dir, "tree")
+	if err := os.Mkdir(tree, 0700); err != nil {
+		t.Fatal(err)
+	}
+	detach, err := mountScratch(t.Context(), dir, tree, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := detach(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := os.WriteFile(filepath.Join(tree, "lock"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(tree, &fs); err != nil {
+		t.Fatal(err)
+	}
+	size := int64(fs.Blocks) * int64(fs.Bsize)
+	if size <= 0 || size > budget {
+		t.Fatalf("filesystem capacity %d exceeds budget %d", size, budget)
 	}
 }

@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -66,6 +67,8 @@ func (p *Policy) intercept(w http.ResponseWriter, r *http.Request, host string) 
 	}
 	c := &bufferedConn{Conn: raw, buf: buf.Reader, done: make(chan struct{})}
 	defer c.Close()
+	stop := context.AfterFunc(r.Context(), func() { c.Close() })
+	defer stop()
 	if _, err = buf.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
@@ -85,7 +88,7 @@ func (p *Policy) intercept(w http.ResponseWriter, r *http.Request, host string) 
 	if err != nil {
 		return
 	}
-	server := http.Server{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768, Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	server := http.Server{BaseContext: func(net.Listener) context.Context { return r.Context() }, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768, Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		dest := (&url.URL{Host: req.Host})
 		h, err := policy.Domain(dest.Hostname())
 		if err != nil || h != host || dest.Port() != "" && dest.Port() != "443" || req.URL.IsAbs() || req.Method == http.MethodConnect {
@@ -123,4 +126,36 @@ func (p *Policy) roundTrip(w http.ResponseWriter, req *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+type clientHelloConn struct {
+	net.Conn
+	reader io.Reader
+}
+
+func (c *clientHelloConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
+func (*clientHelloConn) Write([]byte) (int, error)    { return 0, io.ErrClosedPipe }
+
+// Let crypto/tls parse fragmented records. Replay only an accepted handshake.
+func forwardClientHello(ctx context.Context, host string, c net.Conn, r *bufio.Reader, up net.Conn) error {
+	var captured bytes.Buffer
+	const maxHello = 64 << 10
+	probe := &clientHelloConn{c, io.TeeReader(io.LimitReader(r, maxHello), &captured)}
+	accepted := errors.New("validated client hello")
+	conf := &tls.Config{MinVersion: tls.VersionTLS12, GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		name, err := policy.Domain(hello.ServerName)
+		if err != nil || name != host {
+			return nil, errors.New("TLS destination differs from CONNECT")
+		}
+		return nil, accepted
+	}}
+	if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	defer c.SetReadDeadline(time.Time{})
+	if err := tls.Server(probe, conf).HandshakeContext(ctx); !errors.Is(err, accepted) {
+		return errors.New("unverified TLS destination")
+	}
+	_, err := io.Copy(up, &captured)
+	return err
 }

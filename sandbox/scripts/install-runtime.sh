@@ -66,7 +66,7 @@ if [[ -n ${bundle:-} ]]; then
   install -m 0444 "$bundle/firecracker/development.ext4" "$target/development.ext4"
   tools="$target/host-tools"
   install -d "$tools/lib" /etc/likedocker-sandbox
-  for tool in ld.so cp resize2fs mount.nfs; do
+  for tool in ld.so cp resize2fs mke2fs mount.nfs; do
     install -m 0755 "$bundle/runtime/host-tools/$tool" "$tools/$tool"
   done
   install -m 0644 "$bundle"/runtime/host-tools/lib/* "$tools/lib/"

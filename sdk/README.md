@@ -51,6 +51,8 @@ try {
 
 `install` 调用管理端的软件包安装接口，需要在创建 microVM 时启用 `writable_root` 与 `allow_package_install`。普通命令以参数数组传给 `exec`。命令退出码、超时和输出截断状态见响应。控制面报告执行结果未知时，`APIError.outcome_unknown`（Python）或 `APIError.outcomeUnknown`（TypeScript）为真。SDK 对有副作用的工具调用只发送一次请求。
 
+两个 SDK 都提供 `fork` 和 `merge`，Fork 的幂等键用于关联同一批子沙箱。Python 通过 `workspace_save`、`workspace_sync` 和 `exec_stream` 操作工作区与输出流。TypeScript 对应 `workspaceSave`、`workspaceSync` 和 `execStream`。输出回调收到通道名称和字节，最终结果含退出码。提前断开的命令流按执行结果未知处理。默认请求超时为 660 秒，可通过 Python 构造参数 `timeout`（秒）或 TypeScript 构造参数 `timeoutMs`（毫秒）调整。
+
 ## 端到端验证
 
 配置上述地址和令牌，并将 `LIKEDOCKER_TEST_SPEC` 设为该测试集群可以调度的会话 JSON（关闭软件包安装授权）。可选的 `LIKEDOCKER_TEST_TEMPLATE` 用于验证预热认领。以下脚本在控制面创建自己的测试会话，验证执行结果和停机恢复，随后回收会话。

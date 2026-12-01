@@ -82,7 +82,7 @@ func (m *Manager) runCommand(ctx context.Context, dir string, t Task, opts execu
 		if err != nil {
 			return rpc.Result{}, err
 		}
-		server, ca, err := m.serveProxy(l, t)
+		server, ca, err := m.serveProxy(ctx, l, t)
 		if err != nil {
 			return rpc.Result{}, err
 		}

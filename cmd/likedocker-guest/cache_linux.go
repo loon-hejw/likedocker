@@ -29,10 +29,10 @@ func cacheHelper(op string) error {
 		return err
 	}
 	if op == "export" {
-		return filetree.Pack(os.Stdout, ".", cachemount.Format)
+		return filetree.PackLimited(os.Stdout, ".", cachemount.Format, nil, cachemount.MaxEntryBytes)
 	}
 	limit, err := strconv.ParseInt(op, 10, 64)
-	if err != nil || limit <= 0 {
+	if err != nil || limit <= 0 || limit > cachemount.MaxEntryBytes {
 		return errors.New("invalid cache size")
 	}
 	return filetree.UnpackLimited(os.Stdin, ".", cachemount.Format, limit)
@@ -43,6 +43,11 @@ func guestCacheTransfer(w http.ResponseWriter, r *http.Request) {
 	c := rpc.GuestCache{Lease: lease, Tool: tool}
 	if !ok || !c.Valid() {
 		http.NotFound(w, r)
+		return
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(guestCacheBase, &st); err != nil || st.Type != unix.EXT4_SUPER_MAGIC {
+		http.Error(w, "dependency cache disk unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	parent := filepath.Join(guestCacheBase, lease)
@@ -64,7 +69,7 @@ func guestCacheTransfer(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPut {
 		op = r.Header.Get(rpc.StageLimitHeader)
 		limit, err := strconv.ParseInt(op, 10, 64)
-		if err != nil || limit <= 0 {
+		if err != nil || limit <= 0 || limit > cachemount.MaxEntryBytes {
 			http.Error(w, "invalid cache limit", 400)
 			return
 		}
@@ -128,7 +133,7 @@ func mountGuestCaches(root string, image bool, workspaceAt string) error {
 			target = filepath.Join(target, part)
 			st, err := os.Lstat(target)
 			if errors.Is(err, os.ErrNotExist) && !image {
-				err = os.Mkdir(target, 0755)
+				err = physicalDirectory(target)
 			} else if err == nil && !st.IsDir() {
 				return fmt.Errorf("cache target %s must be a directory", target)
 			}

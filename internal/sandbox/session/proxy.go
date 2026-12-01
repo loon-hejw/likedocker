@@ -3,10 +3,9 @@
 package session
 
 import (
+	"context"
 	"net"
-	"net/http"
 	"net/url"
-	"time"
 
 	"github.com/hejw/likedocker/internal/egress"
 	"github.com/hejw/likedocker/internal/policy"
@@ -19,7 +18,7 @@ func (t Task) SecurityPolicy() *policy.Policy {
 	return t.Workload.Spec.Policy
 }
 
-func (m *Manager) serveProxy(l net.Listener, t Task) (*http.Server, []byte, error) {
+func (m *Manager) serveProxy(ctx context.Context, l net.Listener, t Task) (*egress.Server, []byte, error) {
 	var protected []string
 	for _, p := range m.profiles {
 		if p.Endpoint != "" {
@@ -38,7 +37,7 @@ func (m *Manager) serveProxy(l net.Listener, t Task) (*http.Server, []byte, erro
 		l.Close()
 		return nil, nil, err
 	}
-	server := &http.Server{Handler: p, ReadHeaderTimeout: 5 * time.Second}
+	server := egress.NewServer(ctx, p)
 	go server.Serve(l)
 	return server, ca, nil
 }

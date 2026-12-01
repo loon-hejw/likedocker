@@ -91,6 +91,38 @@ func (p *Policy) Normalize() error {
 	return nil
 }
 
+// ValidateMasks checks the Linux path-mask contract before admitting or resuming a sandbox.
+func (p *Policy) ValidateMasks(writableRoot bool, workspaceAt string, caches []string) error {
+	if p == nil {
+		return nil
+	}
+	roots := []string{"/workspace", "/home/sandbox", "/tmp", "/dev/shm"}
+	if workspaceAt != "" && workspaceAt != "/" {
+		roots = append(roots, workspaceAt)
+	}
+	roots = append(roots, caches...)
+	if writableRoot {
+		roots = append(roots, "/")
+	}
+	for _, name := range p.DenyRead {
+		for _, reserved := range []string{"/dev/null", "/proc/self/fd"} {
+			if name == "/" || name == reserved || strings.HasPrefix(reserved, name+"/") {
+				return fmt.Errorf("deny_read %q covers a required mount helper path", name)
+			}
+		}
+		mount := ""
+		for _, root := range roots {
+			if len(root) > len(mount) && (root == "/" || name == root || strings.HasPrefix(name, root+"/")) {
+				mount = root
+			}
+		}
+		if mount != "" && name != mount && path.Dir(name) != mount {
+			return fmt.Errorf("deny_read %q has a replaceable ancestor under writable mount %q", name, mount)
+		}
+	}
+	return nil
+}
+
 func (p *Policy) Clone() *Policy {
 	if p == nil {
 		return nil
@@ -169,8 +201,12 @@ func Restrict(request, ceiling *Policy) (*Policy, error) {
 	if ceiling == nil {
 		return request, request.Normalize()
 	}
+	ceiling = ceiling.Clone()
+	if err := ceiling.Normalize(); err != nil {
+		return nil, err
+	}
 	if request == nil {
-		copy := *ceiling.Clone()
+		copy := *ceiling
 		copy.Secrets = nil
 		copy.AllowLandlock = false
 		return &copy, copy.Normalize()
@@ -197,11 +233,9 @@ func Restrict(request, ceiling *Policy) (*Policy, error) {
 			p.AllowDomains = slices.DeleteFunc(slices.Clone(p.AllowDomains), func(v string) bool { return !slices.Contains(ceiling.AllowDomains, v) })
 		}
 	}
-	if ceiling.Secrets != nil {
-		for _, s := range p.Secrets {
-			if !slices.Contains(ceiling.Secrets, s) {
-				return nil, fmt.Errorf("credential %q is outside operator policy", s)
-			}
+	for _, s := range p.Secrets {
+		if !slices.Contains(ceiling.Secrets, s) {
+			return nil, fmt.Errorf("credential %q is outside operator policy", s)
 		}
 	}
 	return &p, p.Normalize()

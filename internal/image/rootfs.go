@@ -272,18 +272,26 @@ func (v *View) Names() []string {
 // MaterializeRoot publishes an immutable lower directory for OverlayFS. The ext4
 // builder reads the same view's original numeric owners and modes from the layer headers.
 func (s *Store) MaterializeRoot(ctx context.Context, v *View) (string, error) {
-	return s.materialize(ctx, v, "", nil)
+	return s.materialize(ctx, v, "", nil, nil)
 }
 
 func (s *Store) MaterializeSandboxRoot(ctx context.Context, v *View) (string, error) {
-	return s.materialize(ctx, v, "/sandbox-ids-v1", userns.HostOwner)
+	return s.materialize(ctx, v, "/sandbox-ids-v1", userns.HostOwner, userns.HostOwner)
 }
 
-func (s *Store) MaterializeServiceRoot(ctx context.Context, v *View) (string, error) {
-	return s.materialize(ctx, v, "/service-ids-v1", userns.ServiceOwner)
+func (s *Store) MaterializeServiceRoot(ctx context.Context, v *View, uid, gid int) (string, error) {
+	owner := func(base int) func(int, int) (int, error) {
+		return func(id, _ int) (int, error) {
+			if id < 0 || id >= userns.ImageCount {
+				return 0, fmt.Errorf("unmapped image owner %d", id)
+			}
+			return base + id, nil
+		}
+	}
+	return s.materialize(ctx, v, fmt.Sprintf("/service-v2/%d/%d", uid, gid), owner(uid), owner(gid))
 }
 
-func (s *Store) materialize(ctx context.Context, v *View, variant string, owner func(int, int) (int, error)) (string, error) {
+func (s *Store) materialize(ctx context.Context, v *View, variant string, owner, group func(int, int) (int, error)) (string, error) {
 	key := v.Key
 	if variant != "" {
 		key = fmt.Sprintf("%x", sha256.Sum256([]byte(key+variant)))
@@ -343,7 +351,7 @@ func (s *Store) materialize(ctx context.Context, v *View, variant string, owner 
 				if err != nil {
 					return "", err
 				}
-				gid, err = owner(gid, os.Getegid())
+				gid, err = group(gid, os.Getegid())
 				if err != nil {
 					return "", err
 				}
@@ -369,7 +377,7 @@ func (s *Store) materialize(ctx context.Context, v *View, variant string, owner 
 	}
 	if owner != nil && os.Geteuid() == 0 {
 		rootUID, _ := owner(0, os.Geteuid())
-		rootGID, _ := owner(0, os.Getegid())
+		rootGID, _ := group(0, os.Getegid())
 		if err = os.Chown(tmp, rootUID, rootGID); err != nil {
 			return "", err
 		}

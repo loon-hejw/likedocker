@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/hejw/likedocker/internal/cachemount"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hejw/likedocker/internal/cachemount"
 	"github.com/hejw/likedocker/internal/core/filetree"
 	taskid "github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/core/safefs"
@@ -198,6 +198,9 @@ func (m *Manager) load(id string) (Task, error) {
 
 func (m *Manager) Running(id string) (Task, error) {
 	t, err := m.load(id)
+	if err == nil && t.Workload != nil {
+		err = t.Workload.Spec.CheckPolicy()
+	}
 	if err == nil && t.State != taskstate.Running {
 		err = fmt.Errorf("task %s is %s", id, t.State)
 	}
@@ -206,10 +209,14 @@ func (m *Manager) Running(id string) (Task, error) {
 
 // Shared leases cover a complete tool call. Lifecycle and snapshot operations drain them first.
 func (m *Manager) lock(ctx context.Context, id string, mode int) (*os.File, error) {
+	return m.lockFile(ctx, id, "lock", mode, os.O_RDWR)
+}
+
+func (m *Manager) lockFile(ctx context.Context, id, name string, mode, flags int) (*os.File, error) {
 	if !taskid.Valid(id) {
 		return nil, errors.New("invalid task ID")
 	}
-	f, err := os.OpenFile(filepath.Join(m.path(id), "lock"), os.O_RDWR, 0)
+	f, err := os.OpenFile(filepath.Join(m.path(id), name), flags, 0600)
 	if err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/hejw/likedocker/internal/cachemount"
 	"github.com/hejw/likedocker/internal/cgroups"
 	taskid "github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/driver"
@@ -64,6 +65,11 @@ func (b *Backend) prepare(ctx context.Context, s driver.Spec) (*Workload, error)
 	if s.Network == driver.NetBridge || len(s.Ports) > 0 || s.Privileged || len(s.Mounts) > 0 {
 		return nil, errors.New("sandbox sessions require none or egress networking and a private workspace")
 	}
+	if len(s.CacheMounts) > 0 {
+		if err := cachemount.CheckScratch(); err != nil {
+			return nil, err
+		}
+	}
 	if s.Template != "" && s.Template != "bundle" {
 		return nil, fmt.Errorf("unknown offline bundle %q", s.Template)
 	}
@@ -101,13 +107,11 @@ func (b *Backend) prepare(ctx context.Context, s driver.Spec) (*Workload, error)
 		}
 		return nil, err
 	}
-	// The unprivileged offline launcher applies the default process limit with
-	// RLIMIT_NPROC when running without a delegated cgroup. Explicit per-task
-	// limits still require their own cgroup.
+	// A per-task process limit requires a delegated cgroup on the shared-UID runner.
 	explicitQuota := s.CPUs > 0 || s.MemoryMiB > 0 || s.Policy != nil && s.Policy.PidsMax > 0
 	if b.Kind == driver.Container && (w.Isolation != "landlock" || explicitQuota || os.Getenv("LIKEDOCKER_CGROUP_ROOT") != "") {
 		w.PidsMax = cgroups.DefaultPidsMax
-		if p := s.Policy; p != nil && p.PidsMax > 0 && p.PidsMax < w.PidsMax {
+		if p := s.Policy; p != nil && p.PidsMax > 0 {
 			w.PidsMax = p.PidsMax
 		}
 	}

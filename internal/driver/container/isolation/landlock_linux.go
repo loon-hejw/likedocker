@@ -10,11 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
 
-	"github.com/hejw/likedocker/internal/cgroups"
 	"github.com/hejw/likedocker/internal/core/process"
 	"golang.org/x/sys/unix"
 )
@@ -44,6 +44,11 @@ func restrictFiles(grants []grant, offline bool) error {
 		return errors.New("Landlock process isolation requires filesystem ABI 3 or later")
 	}
 	attr := unix.LandlockRulesetAttr{Access_fs: readRights | dirWrite | unix.LANDLOCK_ACCESS_FS_MAKE_CHAR | unix.LANDLOCK_ACCESS_FS_MAKE_BLOCK | unix.LANDLOCK_ACCESS_FS_MAKE_SOCK}
+	// Linux UAPI landlock.h, introduced in ABI 9. Servers within the
+	// calling domain remain reachable without a grant to any host server.
+	if offline && abi >= 9 {
+		attr.Access_fs |= 1 << 16
+	}
 	size := uintptr(8)
 	if offline && abi >= 4 {
 		attr.Access_net = unix.LANDLOCK_ACCESS_NET_BIND_TCP | unix.LANDLOCK_ACCESS_NET_CONNECT_TCP
@@ -66,6 +71,9 @@ func restrictFiles(grants []grant, offline bool) error {
 		rights := uint64(readRights)
 		if g.write {
 			rights |= dirWrite
+			if !offline || abi >= 9 {
+				rights |= unix.LANDLOCK_ACCESS_FS_MAKE_SOCK
+			}
 		}
 		var st unix.Stat_t
 		err = unix.Fstat(f, &st)
@@ -99,7 +107,13 @@ func RunLandlock(ctx context.Context, c Config, group *os.File, stdin io.Reader,
 		return process.Result{}, errors.New("Landlock process mode requires an unprivileged offline bundle without mounts")
 	}
 	if group == nil {
-		c.ProcessLimit = cgroups.DefaultPidsMax
+		if value := os.Getenv("LIKEDOCKER_LANDLOCK_UID_PIDS"); value != "" {
+			n, err := strconv.ParseUint(value, 10, 32)
+			if err != nil || n == 0 {
+				return process.Result{}, errors.New("invalid Landlock OS-user process budget")
+			}
+			c.ProcessLimit = n
+		}
 	}
 	data, err := json.Marshal(c)
 	if err != nil {
@@ -113,21 +127,9 @@ func RunLandlock(ctx context.Context, c Config, group *os.File, stdin io.Reader,
 		sub.SysProcAttr.UseCgroupFD = true
 		sub.SysProcAttr.CgroupFD = int(group.Fd())
 	}
-	kill := func() error {
-		err := unix.Kill(-sub.Process.Pid, unix.SIGKILL)
-		if errors.Is(err, unix.ESRCH) {
-			return nil
-		}
-		return err
-	}
-	sub.Cancel = kill
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	res, err := process.RunLimited(ctx, sub, c.OutputLimit)
-	if sub.Process != nil {
-		err = errors.Join(err, kill())
-	}
-	return res, err
+	return process.RunGroup(ctx, sub, c.OutputLimit)
 }
 
 func mappedPath(s string, c Config) string {
@@ -150,6 +152,7 @@ func LandlockInit() error {
 	if len(c.Args) == 0 || c.ImageRoot != "" || c.ProxySocket != "" {
 		return errors.New("invalid offline process request")
 	}
+	c.WorkingDir = filepath.Clean(c.WorkingDir)
 	if c.WorkingDir != "/workspace" && !strings.HasPrefix(c.WorkingDir, "/workspace/") {
 		return errors.New("Landlock workdir must be in /workspace")
 	}
@@ -170,8 +173,27 @@ func LandlockInit() error {
 		}
 		grants = append(grants, grant{target, strings.HasPrefix(s, "/dev/")})
 	}
+	for i := range grants {
+		grants[i].path, err = filepath.EvalSymlinks(grants[i].path)
+		if err != nil {
+			return err
+		}
+	}
 	for _, v := range c.DenyRead {
 		name := mappedPath(v, c)
+		// Resolve even an absent leaf through its existing ancestors.
+		ancestor := name
+		for {
+			real, e := filepath.EvalSymlinks(ancestor)
+			if e == nil {
+				name = filepath.Join(real, strings.TrimPrefix(name, ancestor))
+				break
+			}
+			if !errors.Is(e, os.ErrNotExist) || ancestor == "/" {
+				return e
+			}
+			ancestor = filepath.Dir(ancestor)
+		}
 		for _, g := range grants {
 			// Landlock grants entire subtrees. Refuse a deny exception inside a granted ancestor.
 			if name == g.path || name == "/" || strings.HasPrefix(name, g.path+"/") || strings.HasPrefix(g.path, name+"/") {
@@ -179,7 +201,23 @@ func LandlockInit() error {
 			}
 		}
 	}
-	if err := os.Chdir(mappedPath(c.WorkingDir, c)); err != nil {
+	root, e := unix.Open(c.Workspace, unix.O_DIRECTORY|unix.O_PATH|unix.O_CLOEXEC, 0)
+	if e != nil {
+		return e
+	}
+	defer unix.Close(root)
+	relative := strings.TrimPrefix(c.WorkingDir, "/workspace")
+	if relative == "" {
+		relative = "."
+	} else {
+		relative = strings.TrimPrefix(relative, "/")
+	}
+	work, e := unix.Openat2(root, relative, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS})
+	if e != nil {
+		return e
+	}
+	defer unix.Close(work)
+	if err := unix.Fchdir(work); err != nil {
 		return err
 	}
 	os.Clearenv()

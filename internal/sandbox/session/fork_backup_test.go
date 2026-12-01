@@ -3,6 +3,7 @@
 package session
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -68,5 +69,43 @@ func TestForkRestoredOnNewHostKeepsItsBaseAndParent(t *testing.T) {
 	data, err = os.ReadFile(filepath.Join(dst.path(task.ID), "workspace", "draft"))
 	if err != nil || string(data) != "child" {
 		t.Fatal(string(data), err)
+	}
+}
+
+func TestRelocateVenvKeepsOtherHardlink(t *testing.T) {
+	work := t.TempDir()
+	bin := filepath.Join(work, ".venv", "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(bin, "tool")
+	alias := filepath.Join(work, "original")
+	const original = "#!/old/.venv/bin/python\n"
+	if err := os.WriteFile(script, []byte(original), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(script, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := relocateVenv(work, "/old", "/new"); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{alias: original, script: "#!/new/.venv/bin/python\n"} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s: %q %v", path, got, err)
+		}
+	}
+	if err := os.WriteFile(alias, append([]byte(original), bytes.Repeat([]byte(" "), 8192)...), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(alias, (1<<20)+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(alias, filepath.Join(bin, "large")); err != nil {
+		t.Fatal(err)
+	}
+	if err := relocateVenv(work, "/old", "/new"); err == nil {
+		t.Fatal("oversize launcher accepted")
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/hejw/likedocker/internal/core/userns"
 	"github.com/hejw/likedocker/internal/policy"
 	"golang.org/x/sys/unix"
 )
@@ -22,7 +21,7 @@ const PayloadExec = "__service_exec"
 
 // The manager has already mounted the root and attached the bridge. Only the
 // trusted supervisor retains host credentials. The workload owns a nested PID
-// and user namespace; namespace UID 0 maps to the unprivileged host nobody ID.
+// and user namespace; each container has its own subordinate UID and GID ranges.
 func supervisePayload(args []string) error {
 	exe, err := os.Open("/proc/self/exe")
 	if err != nil {
@@ -35,12 +34,12 @@ func supervisePayload(args []string) error {
 	cmd.ExtraFiles = []*os.File{exe, ready}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = append(os.Environ(), "LIKEDOCKER_PAYLOAD_READY=1")
-	mapping := []syscall.SysProcIDMap{
-		{ContainerID: 0, HostID: userns.ServiceUID, Size: 1},
-		{ContainerID: 1, HostID: userns.ImageBase + 1, Size: userns.ImageCount - 1},
+	ids, err := serviceMapping()
+	if err != nil {
+		return err
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWUSER | unix.CLONE_NEWPID | unix.CLONE_NEWNS,
-		UidMappings: mapping, GidMappings: mapping, GidMappingsEnableSetgroups: false, Credential: &syscall.Credential{NoSetGroups: true}, Pdeathsig: syscall.SIGKILL}
+		UidMappings: serviceMap(ids.UID), GidMappings: serviceMap(ids.GID), GidMappingsEnableSetgroups: false, Credential: &syscall.Credential{NoSetGroups: true}, Pdeathsig: syscall.SIGKILL}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	// Supplementary host groups survive user namespace creation. Clear them on
@@ -80,6 +79,12 @@ func Payload(args []string, init bool) error {
 	// fd 3 is the trusted executable pinned by the launcher.
 	unix.CloseOnExec(3)
 	if !init {
+		if err := unix.Setresgid(0, 0, 0); err != nil {
+			return err
+		}
+		if err := unix.Setresuid(0, 0, 0); err != nil {
+			return err
+		}
 		unix.CloseOnExec(4)
 	}
 	if init {

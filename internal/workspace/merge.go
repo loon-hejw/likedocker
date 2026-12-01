@@ -26,6 +26,7 @@ func Private(name string) bool {
 
 type entry struct {
 	mode   fs.FileMode
+	size   int64
 	digest [32]byte
 	link   string
 }
@@ -59,7 +60,7 @@ func inspect(dir string) (tree, error) {
 		case st.Mode()&fs.ModeSymlink != 0:
 			e.link, err = root.Readlink(name)
 		case st.Mode().IsRegular():
-			e.digest, _, err = filetree.HashRegular(root, name)
+			e.digest, e.size, err = filetree.HashRegular(root, name)
 		default:
 			return fmt.Errorf("unsupported project file: %s", name)
 		}
@@ -132,6 +133,16 @@ func sameView(selected map[string]choice, t tree) bool {
 }
 
 func materialize(dir string, selected map[string]choice) error {
+	if len(selected) > filetree.MaxArchiveEntries {
+		return filetree.ErrArchiveLimit
+	}
+	left := filetree.DefaultArchiveBytes
+	for _, item := range selected {
+		if item.size > left {
+			return filetree.ErrArchiveLimit
+		}
+		left -= item.size
+	}
 	names := slices.Sorted(maps.Keys(selected))
 	for _, name := range names {
 		item := selected[name]

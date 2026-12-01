@@ -22,10 +22,33 @@ export interface SandboxSpec {
 
 export interface Task {
   id: string;
+  tenant: string;
+  owner: string;
+  node_id?: string;
+  arch?: string;
+  kernel_sha256?: string;
+  template_version?: string;
+  fork_parent?: string;
+  provisioned: boolean;
+  deleting?: boolean;
+  created_at: string;
+  queued_at: string;
+  placed_at?: string;
+  ready_at?: string;
+  first_exec_at?: string;
+  disk_ms: number;
+  boot_ms: number;
   state: string;
-  spec: SandboxSpec;
+  spec: SandboxSpec & { readonly policy_digest?: string };
   error?: string;
   result?: ExecResult;
+}
+
+export interface WorkspaceReport {
+  status: string;
+  revision: string;
+  base_revision: string;
+  conflicts?: string[];
 }
 
 export interface ExecResult {
@@ -48,11 +71,12 @@ export class APIError extends Error {
 export class Client {
   private readonly base: string;
 
-  constructor(url: string, private readonly token: string, private readonly transport: typeof fetch = fetch) {
+  constructor(url: string, private readonly token: string, private readonly transport: typeof fetch = fetch, private readonly timeoutMs = 660_000) {
     const address = new URL(url);
     if (address.protocol !== "https:" || address.username || address.password || address.search || address.hash) {
       throw new TypeError("controller URL must be HTTPS");
     }
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new RangeError("timeoutMs must be positive");
     this.base = url.replace(/\/+$/, "") + "/v1";
   }
 
@@ -63,17 +87,25 @@ export class Client {
 
   private task(id: string) { return "/sandboxes/" + this.id(id); }
 
-  private async request<T>(method: string, path: string, body?: unknown, key?: string, signal?: AbortSignal): Promise<T> {
-    const headers = new Headers({ Authorization: "Bearer " + this.token, Accept: "application/json" });
+  private async send(method: string, path: string, body?: unknown, key?: string, signal?: AbortSignal, accept = "application/json") {
+    const headers = new Headers({ Authorization: "Bearer " + this.token, Accept: accept });
     if (key) headers.set("Idempotency-Key", key);
     if (body !== undefined) headers.set("Content-Type", "application/json");
     const response = await this.transport(this.base + path, {
-      method, headers, body: JSON.stringify(body), redirect: "error", signal,
+      method, headers, body: JSON.stringify(body), redirect: "error", signal: signal ?? AbortSignal.timeout(this.timeoutMs),
     });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
+      if (path.endsWith("/merge") && response.status === 409 && problem?.status === "conflict") {
+        return Response.json(problem);
+      }
       throw new APIError(response.status, problem?.error || response.statusText, Boolean(problem?.outcome_unknown));
     }
+    return response;
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown, key?: string, signal?: AbortSignal): Promise<T> {
+    const response = await this.send(method, path, body, key, signal);
     return response.json() as Promise<T>;
   }
 
@@ -110,6 +142,65 @@ export class Client {
 
   exec(id: string, args: string[], timeoutSeconds = 0) {
     return this.request<ExecResult>("POST", this.task(id) + "/call", { op: "exec", args, timeout_seconds: timeoutSeconds });
+  }
+
+  fork(id: string, count = 1, key: string = crypto.randomUUID()) {
+    return this.request<{children: string[]}>("POST", this.task(id) + "/fork", {count}, key);
+  }
+
+  merge(child: string) { return this.request<WorkspaceReport>("POST", this.task(child) + "/merge"); }
+
+  async workspaceSave(id: string, revision?: string, resolve?: string[]) {
+    const result = await this.request<{workspace: WorkspaceReport}>("POST", this.task(id) + "/call", {op: "workspace_save", revision, resolve});
+    return result.workspace;
+  }
+
+  async workspaceSync(id: string, revision?: string, resolve?: string[]) {
+    const result = await this.request<{workspace: WorkspaceReport}>("POST", this.task(id) + "/call", {op: "workspace_sync", revision, resolve});
+    return result.workspace;
+  }
+
+  async execStream(id: string, args: string[], onOutput: (channel: "stdout" | "stderr", bytes: Uint8Array) => void, timeoutSeconds = 0, signal?: AbortSignal): Promise<ExecResult> {
+    const deadline = AbortSignal.timeout(this.timeoutMs);
+    const response = await this.send("POST", this.task(id) + "/call", {op: "exec", args, timeout_seconds: timeoutSeconds}, undefined,
+      signal ? AbortSignal.any([signal, deadline]) : deadline, "application/vnd.likedocker.exec-ndjson").catch(err => {
+        if (err instanceof APIError) throw err;
+        throw new APIError(502, "exec outcome unknown after disconnect", true);
+      });
+    if (!response.body) throw new APIError(502, "exec stream missing", true);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = "";
+    try {
+      for (;;) {
+        const {done, value} = await reader.read().catch(() => {
+          throw new APIError(502, "exec outcome unknown after disconnect", true);
+        });
+        if (done) throw new APIError(502, "exec outcome unknown after disconnect", true);
+        pending += value;
+        let end: number;
+        while ((end = pending.indexOf("\n")) >= 0) {
+          if (end > 12 * 1024 * 1024) throw new APIError(502, "exec record too large", true);
+          let frame;
+          try {
+            frame = JSON.parse(pending.slice(0, end));
+          } catch {
+            throw new APIError(502, "invalid exec frame", true);
+          }
+          if (!frame || typeof frame !== "object") throw new APIError(502, "invalid exec frame", true);
+          pending = pending.slice(end + 1);
+          if (frame.channel === "result" && frame.result && Number.isInteger(frame.result.exit_code)) {
+            if (frame.result.error) throw new APIError(502, frame.result.error, !!frame.result.outcome_unknown);
+            return frame.result as ExecResult;
+          }
+          if (frame.channel !== "stdout" && frame.channel !== "stderr") throw new APIError(502, "invalid exec frame", true);
+          onOutput(frame.channel, Uint8Array.from(atob(frame.data ?? ""), c => c.charCodeAt(0)));
+        }
+        if (pending.length > 12 * 1024 * 1024) throw new APIError(502, "exec record too large", true);
+      }
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
   }
 
   async put(id: string, path: string, bytes: Uint8Array) {

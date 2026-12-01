@@ -2,13 +2,11 @@ package microvm
 
 import (
 	"context"
-
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/hejw/likedocker/internal/cachemount"
@@ -36,7 +34,7 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 		scope.Tenant = "local"
 		scope.Owner = fmt.Sprintf("uid-%d", s.uid)
 	}
-	cache, err := cachemount.Acquire(ctx, s.config.CacheRoot, scope, spec.CacheMounts, digest)
+	cache, err := cachemount.AcquireMounted(ctx, s.config.CacheRoot, scope, spec.CacheMounts, digest)
 	if err != nil {
 		return result, err
 	}
@@ -45,7 +43,7 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 	if err != nil {
 		return result, err
 	}
-	limit := int64(s.task.Disk) << 30
+	limit := min(int64(s.task.Disk)<<30, cache.EntryBytes)
 	var mounts []rpc.GuestCache
 	defer func() {
 		clean, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -83,7 +81,11 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 func uploadCache(ctx context.Context, c *rpc.Client, m rpc.GuestCache, dir string, limit int64) error {
 	r, w := io.Pipe()
 	done := make(chan error, 1)
-	go func() { err := filetree.Pack(w, dir, cachemount.Format); w.CloseWithError(err); done <- err }()
+	go func() {
+		err := filetree.PackLimited(w, dir, cachemount.Format, nil, limit)
+		w.CloseWithError(err)
+		done <- err
+	}()
 	res, err := c.CacheTransfer(ctx, http.MethodPut, m, limit, r)
 	r.CloseWithError(err)
 	if res != nil {
@@ -98,15 +100,15 @@ func downloadCache(ctx context.Context, c *rpc.Client, m rpc.GuestCache, dir str
 		return err
 	}
 	defer res.Close()
-	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".received-")
-	if err != nil {
+	// The checkout is private to this command. The immutable head is only
+	// replaced by Publish after all returned files and the lockfile validate.
+	if err := filetree.RemoveTree(dir); err != nil {
 		return err
 	}
-	defer filetree.RemoveTree(tmp)
-	if err = filetree.UnpackLimited(res, tmp, cachemount.Format, limit); err != nil {
+	if err := os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
-	return filetree.ExchangeDirs(tmp, dir)
+	return filetree.UnpackLimited(res, dir, cachemount.Format, limit)
 }
 
 func (s *supervisor) runCacheStage(ctx context.Context, c rpc.StageCommand, out, stderr io.Writer) (int, error) {

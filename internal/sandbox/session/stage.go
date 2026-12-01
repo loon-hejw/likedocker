@@ -13,14 +13,14 @@ import (
 )
 
 func (m *Manager) ServeStage(w http.ResponseWriter, r *http.Request, id string) {
-	m.serveStage(w, r, id, "")
+	m.serveStage(w, r, id, "", 0)
 }
 
-func (m *Manager) ServeStageDelta(w http.ResponseWriter, r *http.Request, id string, store filetree.BlobStore) {
-	m.serveStage(w, r, id, store)
+func (m *Manager) ServeStageDelta(w http.ResponseWriter, r *http.Request, id string, store filetree.BlobStore, limit int64) {
+	m.serveStage(w, r, id, store, limit)
 }
 
-func (m *Manager) serveStage(w http.ResponseWriter, r *http.Request, id string, store filetree.BlobStore) {
+func (m *Manager) serveStage(w http.ResponseWriter, r *http.Request, id string, store filetree.BlobStore, limit int64) {
 	lease, err := m.lock(r.Context(), id, unix.LOCK_EX)
 	if err != nil {
 		http.Error(w, "unknown stage", 404)
@@ -35,7 +35,7 @@ func (m *Manager) serveStage(w http.ResponseWriter, r *http.Request, id string, 
 	dir := m.dataPath(id)
 	ws := filepath.Join(dir, "workspace")
 	if store != "" {
-		rpc.ServeStageDelta(w, r, store, int64(t.Workload.Spec.DiskGiB)<<30, ws, nil)
+		rpc.ServeStageDelta(w, r, store, min(limit, int64(t.Workload.Spec.DiskGiB)<<30), ws, nil)
 		return
 	}
 	handler := rpc.StageHandler{
@@ -43,7 +43,9 @@ func (m *Manager) serveStage(w http.ResponseWriter, r *http.Request, id string, 
 		Import: func(_ context.Context, rd io.Reader, limit int64) error {
 			return rpc.ReplaceStageLimited(ws, rd, limit)
 		},
-		Export: func(_ context.Context, out io.Writer) error { return filetree.Pack(out, ws, rpc.StageFormat) },
+		Export: func(_ context.Context, out io.Writer) error {
+			return filetree.PackLimited(out, ws, rpc.StageFormat, nil, int64(t.Workload.Spec.DiskGiB)<<30)
+		},
 		Run: func(ctx context.Context, c rpc.StageCommand, stdout, stderr io.Writer) (int, error) {
 			opts := execution{workdir: c.WorkingDir, env: c.Env, stdin: c.Stdin, stdout: stdout, stderr: stderr}
 			if c.WorkspaceAt != "" {

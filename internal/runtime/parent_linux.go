@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -104,8 +105,19 @@ func (s *startup) rollback() error {
 
 func (s *startup) prepare(spec *ContainerSpec, w io.Writer) error {
 	c := s.container
+	if spec.restricted {
+		ids, err := allocateServiceIDs(storage.ContainerDir(s.store.Root, c.ID))
+		if err != nil {
+			return err
+		}
+		if c.ServiceUID != 0 && (c.ServiceUID != ids.UID || c.ServiceGID != ids.GID) {
+			return errors.New("subordinate ID reservation differs from the existing container")
+		}
+		c.ServiceUID, c.ServiceGID = ids.UID, ids.GID
+		spec.serviceUID, spec.serviceGID = ids.UID, ids.GID
+	}
 	if spec.Image != "" {
-		rootfs, m, cleanup, err := prepareRootfs(image.NewStore(s.store.Root), spec.Image, c.ID, spec.restricted)
+		rootfs, m, cleanup, err := prepareRootfs(image.NewStore(s.store.Root), spec.Image, c.ID, spec.serviceUID, spec.serviceGID)
 		if err != nil {
 			return err
 		}
@@ -126,6 +138,7 @@ func (s *startup) prepare(spec *ContainerSpec, w io.Writer) error {
 	if len(spec.Args) == 0 {
 		return fmt.Errorf("no command to run: image %q has no entrypoint or cmd; specify a command", spec.Image)
 	}
+	c.ImageEnv, c.Env, c.WorkingDir = spec.ImageEnv, spec.Env, spec.WorkingDir
 	c.Cmd = spec.Args
 	if spec.Memory == "" && spec.CPU == "" && !spec.restricted {
 		return nil
@@ -168,6 +181,7 @@ func startContainer(st *state.Store, spec ContainerSpec, ops startupOps) (string
 		return "", err
 	}
 	restarting := false
+	var previousIDs serviceIDs
 	if err = os.Mkdir(dir, 0755); err != nil {
 		if spec.ID == "" || !errors.Is(err, os.ErrExist) {
 			return "", err
@@ -182,12 +196,18 @@ func startContainer(st *state.Store, spec ContainerSpec, ops startupOps) (string
 		if old.Status == state.StatusRunning {
 			return id, nil
 		}
+		if spec.restricted && old.Restricted {
+			if old.ServiceUID == 0 || old.ServiceGID == 0 {
+				return "", errors.New("legacy container ownership requires migration before restarting; retain its upper directory")
+			}
+			previousIDs = serviceIDs{old.ServiceUID, old.ServiceGID}
+		}
 		if e = releaseContainerResources(st, old); e != nil {
 			return "", e
 		}
 		restarting = true
 	}
-	c := &state.Container{Restricted: spec.restricted, ID: id, Name: spec.Name, Image: spec.Image, Ports: spec.Ports, Mounts: spec.Mounts, CreatedAt: time.Now().UTC()}
+	c := &state.Container{ServiceUID: previousIDs.UID, ServiceGID: previousIDs.GID, Restricted: spec.restricted, ID: id, Name: spec.Name, Image: spec.Image, Ports: spec.Ports, Mounts: spec.Mounts, CreatedAt: time.Now().UTC()}
 	if c.Name == "" {
 		c.Name = id
 	}
@@ -209,6 +229,22 @@ func startContainer(st *state.Store, spec ContainerSpec, ops startupOps) (string
 	if spec.Detach {
 		go s.child.Wait()
 		return id, nil
+	}
+	if spec.restricted {
+		sigs := make(chan os.Signal, 2)
+		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		done := make(chan struct{})
+		defer func() { signal.Stop(sigs); close(done) }()
+		go func() {
+			for {
+				select {
+				case sig := <-sigs:
+					_ = s.child.Process.Signal(sig)
+				case <-done:
+					return
+				}
+			}
+		}()
 	}
 	waitErr := s.child.Wait()
 	code := 0
@@ -267,7 +303,23 @@ func (s *startup) launch(spec ContainerSpec, warnings io.Writer) error {
 		defer ready.Close()
 		defer spec.ready.Close()
 	}
+	if spec.restricted {
+		for _, mount := range spec.Mounts {
+			if mount.Named {
+				spec.volumeNS, err = volumeUserNS(serviceIDs{spec.serviceUID, spec.serviceGID})
+				if err != nil {
+					reader.Close()
+					return fmt.Errorf("create named volume mapping: %w", err)
+				}
+				defer spec.volumeNS.Close()
+				break
+			}
+		}
+	}
 	cmd := s.ops.command(spec, c.Rootfs, reader)
+	if spec.restricted {
+		cmd.SysProcAttr.Setsid = true
+	}
 	if spec.Detach {
 		log, err := openLogFile(s.store.Root, c.ID)
 		if err != nil {

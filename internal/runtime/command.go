@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 
 	"github.com/hejw/likedocker/internal/network"
 	"github.com/hejw/likedocker/internal/volume"
@@ -17,28 +18,30 @@ const initSentinel = "__init"
 
 // ContainerSpec describes what to run inside the new namespaces.
 type ContainerSpec struct {
-	restricted     bool
-	ready          *os.File
-	ID             string
-	Context        context.Context
-	Hostname       string
-	Name           string                // human-friendly container name; empty means use the id
-	Image          string                // image ref "name:tag"; empty means use the host rootfs
-	Memory         string                // memory limit like "256m"; empty means no limit
-	CPU            string                // cpu limit like "0.5" or "50%"; empty means no limit
-	Detach         bool                  // run in background and return immediately
-	NetworkMode    string                // "bridge" (default) or "none"
-	Ports          []network.PortMapping // host->container port forwards
-	Mounts         []volume.Mount        // volume bind mounts
-	Args           []string              // user command + args, e.g. ["/bin/sh", "-c", "echo hi"]
-	Env            []string              // explicit env overrides (highest precedence), "K=V"
-	ImageEnv       []string              // env from the image config (middle precedence), "K=V"
-	WorkingDir     string                // working dir inside the container (image WorkingDir or override)
-	requireWorkdir bool
-	Stdin          io.Reader
-	Stdout         io.Writer // foreground stdout; nil uses os.Stdout
-	Stderr         io.Writer // foreground stderr; nil uses os.Stderr
-	Privileged     bool      // trusted local host privileges and nested cgroup access
+	serviceUID, serviceGID int
+	restricted             bool
+	volumeNS               *os.File
+	ready                  *os.File
+	ID                     string
+	Context                context.Context
+	Hostname               string
+	Name                   string                // human-friendly container name; empty means use the id
+	Image                  string                // image ref "name:tag"; empty means use the host rootfs
+	Memory                 string                // memory limit like "256m"; empty means no limit
+	CPU                    string                // cpu limit like "0.5" or "50%"; empty means no limit
+	Detach                 bool                  // run in background and return immediately
+	NetworkMode            string                // "bridge" (default) or "none"
+	Ports                  []network.PortMapping // host->container port forwards
+	Mounts                 []volume.Mount        // volume bind mounts
+	Args                   []string              // user command + args, e.g. ["/bin/sh", "-c", "echo hi"]
+	Env                    []string              // explicit env overrides (highest precedence), "K=V"
+	ImageEnv               []string              // env from the image config (middle precedence), "K=V"
+	WorkingDir             string                // working dir inside the container (image WorkingDir or override)
+	requireWorkdir         bool
+	Stdin                  io.Reader
+	Stdout                 io.Writer // foreground stdout; nil uses os.Stdout
+	Stderr                 io.Writer // foreground stderr; nil uses os.Stderr
+	Privileged             bool      // trusted local host privileges and nested cgroup access
 }
 
 // envSyncWait, when set on the child, tells InitMain to block on fd 3 until the
@@ -107,7 +110,7 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 		env = append(env, envRequireWorkdir+"=1")
 	}
 	if spec.restricted {
-		env = append(env, "LIKEDOCKER_RESTRICTED=1")
+		env = append(env, "LIKEDOCKER_RESTRICTED=1", "LIKEDOCKER_SERVICE_SUBUID="+strconv.Itoa(spec.serviceUID), "LIKEDOCKER_SERVICE_SUBGID="+strconv.Itoa(spec.serviceGID))
 	}
 	if spec.Privileged {
 		env = append(env, envPrivileged+"=1")
@@ -121,6 +124,9 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 
 	if spec.ready != nil {
 		cmd.ExtraFiles = append(cmd.ExtraFiles, spec.ready)
+	}
+	if spec.volumeNS != nil {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, spec.volumeNS)
 	}
 	return cmd
 }

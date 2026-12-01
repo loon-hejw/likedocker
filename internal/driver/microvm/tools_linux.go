@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -53,23 +54,36 @@ func (t *toolServer) drain(timeout time.Duration) error {
 	t.stopAccepting()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return t.server.Shutdown(ctx)
+	return t.drainContext(ctx)
 }
 
-func (s *supervisor) startTools() (*toolServer, error) {
-	var revisions snapshot.Backend
-	if s.task.Workspace != nil {
-		var err error
-		revisions, err = s.prepareWorkspace(context.Background())
-		if err != nil {
-			return nil, err
+func (t *toolServer) drainContext(ctx context.Context) error {
+	t.stopAccepting()
+	if t.server != nil {
+		if err := t.server.Shutdown(ctx); err != nil {
+			return err
 		}
 	}
-	path, err := netutil.ToolsSocket(s.task.ID)
+	done := make(chan struct{})
+	go func() { t.active.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *supervisor) startTools(ctx context.Context) (*toolServer, error) {
+	revisions, err := s.prepareWorkspace(ctx)
 	if err != nil {
 		return nil, err
 	}
-	listener, err := netutil.PrivateListener(path, s.uid)
+	return s.listenTools(revisions)
+}
+
+func (s *supervisor) listenTools(revisions snapshot.Backend) (*toolServer, error) {
+	listener, err := netutil.PrivateListener(filepath.Join(s.local, "tools.sock"), s.uid)
 	if err != nil {
 		return nil, err
 	}
@@ -115,6 +129,9 @@ func (s *supervisor) startTools() (*toolServer, error) {
 }
 
 func (s *supervisor) prepareWorkspace(ctx context.Context) (snapshot.Backend, error) {
+	if s.task.Workspace == nil {
+		return nil, nil
+	}
 	profile := snapshot.Profile{Directory: s.store.path}
 	if configured := s.config.Profiles[s.task.Storage].WorkspaceStorage; configured != nil {
 		profile = *configured
@@ -143,6 +160,7 @@ func (s *supervisor) prepareWorkspace(ctx context.Context) (snapshot.Backend, er
 
 func (s *supervisor) toolHandler(revisions snapshot.Backend) rpc.Handler {
 	var calls sync.RWMutex
+	var mutations sync.Mutex
 	enabled := s.task.Workspace != nil
 	managed := s.task.ClusterManaged
 	guest := s.machine.guest
@@ -161,12 +179,13 @@ func (s *supervisor) toolHandler(revisions snapshot.Backend) rpc.Handler {
 			defer calls.Unlock()
 			return rpc.UpdateWorkspace(ctx, revisions, guest, r)
 		}
-		if managed {
-			calls.Lock()
-			defer calls.Unlock()
-		} else if enabled {
+		if managed || enabled {
 			calls.RLock()
 			defer calls.RUnlock()
+		}
+		if managed && !r.ReadOnly() {
+			mutations.Lock()
+			defer mutations.Unlock()
 		}
 		if r.Op == rpc.OpExec {
 			r.Env = nil

@@ -33,7 +33,7 @@ install -m 0444 /assets/kernel "$fc/kernel"
 
 # The host launches these binaries with their packaged loader and shared libraries.
 install -m 0755 "$loader" "$tools/ld.so"
-for program in /usr/bin/cp /usr/sbin/resize2fs /usr/sbin/mount.nfs; do
+for program in /usr/bin/cp /usr/sbin/resize2fs /usr/sbin/mke2fs /usr/sbin/mount.nfs; do
   install -m 0755 "$program" "$tools/"
   while read -r library; do
     install -m 0644 "$library" "$tools/lib/$(basename "$library")"

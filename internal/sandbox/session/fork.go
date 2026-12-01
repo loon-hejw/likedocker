@@ -193,26 +193,8 @@ func relocateVenv(work, old, target string) error {
 		if err != nil {
 			return err
 		}
-		prefix, err := io.ReadAll(io.LimitReader(f, 8192))
-		info, statErr := f.Stat()
-		if err = errors.Join(err, statErr, f.Close()); err != nil {
-			return err
-		}
-		if bytes.IndexByte(prefix, 0) >= 0 || !bytes.Contains(prefix, []byte(old+"/.venv")) {
-			continue
-		}
-		all, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		if err = os.Chmod(p, 0600); err != nil {
-			return err
-		}
-		all = bytes.ReplaceAll(all, []byte(old+"/.venv"), []byte(target+"/.venv"))
-		if err = os.WriteFile(p, all, 0600); err != nil {
-			return err
-		}
-		if err = os.Chmod(p, info.Mode().Perm()); err != nil {
+		err = rewriteLauncher(f, p, old+"/.venv", target+"/.venv")
+		if err = errors.Join(err, f.Close()); err != nil {
 			return err
 		}
 	}
@@ -276,4 +258,46 @@ func (m *Manager) WithForkView(ctx context.Context, id string, use func(workspac
 	}
 	use(m.forkView(t), base)
 	return nil
+}
+
+func rewriteLauncher(f *os.File, name, old, target string) error {
+	prefix, err := io.ReadAll(io.LimitReader(f, 8192))
+	if err != nil {
+		return err
+	}
+	if bytes.IndexByte(prefix, 0) >= 0 || !bytes.Contains(prefix, []byte(old)) {
+		return nil
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() > 1<<20 {
+		return fmt.Errorf("venv launcher %s exceeds 1 MiB", filepath.Base(name))
+	}
+	mode := st.Mode().Perm()
+	if _, err = f.Seek(0, 0); err != nil {
+		return err
+	}
+	b, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	if err != nil {
+		return err
+	}
+	count := bytes.Count(b, []byte(old))
+	if len(b) > 1<<20 || int64(len(b))+int64(count)*int64(len(target)-len(old)) > 1<<20 {
+		return errors.New("venv launcher exceeds 1 MiB")
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(name), ".launcher-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(bytes.ReplaceAll(b, []byte(old), []byte(target)))
+	if err == nil {
+		err = tmp.Chmod(mode)
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), name)
 }

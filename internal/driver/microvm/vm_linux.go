@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -20,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hejw/likedocker/internal/cachemount"
 	"github.com/hejw/likedocker/internal/core/netutil"
 	"github.com/hejw/likedocker/internal/egress"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -74,19 +74,20 @@ func (t *tail) String() string {
 }
 
 type machine struct {
-	ca       []byte
-	image    bool
-	writable bool
-	install  bool
-	paths    VMPaths
-	jail     string
-	mounted  []string
-	proxy    *http.Server
-	guest    *rpc.Client
-	cmd      *exec.Cmd
-	done     chan struct{}
-	waitErr  error
-	logs     tail
+	requireSeal bool
+	ca          []byte
+	image       bool
+	writable    bool
+	install     bool
+	paths       VMPaths
+	jail        string
+	mounted     []string
+	proxy       *egress.Server
+	guest       *rpc.Client
+	cmd         *exec.Cmd
+	done        chan struct{}
+	waitErr     error
+	logs        tail
 }
 
 func newMachine(id string, paths VMPaths) *machine {
@@ -178,7 +179,15 @@ func (m *machine) prepare(c Config, s *Store, t Task) error {
 		}
 		drives = append(drives, map[string]any{"drive_id": "workload", "path_on_host": "/image.ext4", "is_root_device": false, "is_read_only": true})
 	}
-	bootArgs := "console=ttyS0 reboot=k panic=1 pci=off quiet random.trust_cpu=on"
+	m.requireSeal = t.GuestInit || t.Spec != nil && t.Spec.WritableRoot
+	console := c.GuestConsole
+	if console == "" {
+		console = "ttyS0"
+	}
+	bootArgs := "console=" + console + " reboot=k panic=1 pci=off quiet random.trust_cpu=on"
+	if runtime.GOARCH == "arm64" {
+		bootArgs = "keep_bootcon " + bootArgs
+	}
 	if t.Spec != nil && t.Spec.WritableRoot {
 		m.writable = true
 		bootArgs += " likedocker.writable-root=1"
@@ -186,6 +195,28 @@ func (m *machine) prepare(c Config, s *Store, t Task) error {
 	if t.Spec != nil && t.Spec.AllowPackageInstall {
 		m.install = true
 		bootArgs += " likedocker.package-install=1"
+	}
+	if t.Spec != nil && len(t.Spec.CacheMounts) > 0 {
+		cacheDisk := filepath.Join(m.jail, "cache.ext4")
+		f, err := os.OpenFile(cacheDisk, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		if err = errors.Join(f.Truncate(min(int64(t.Disk)<<30, cachemount.MaxEntryBytes)), f.Close()); err != nil {
+			return err
+		}
+		if err = c.runTool("mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", cacheDisk); err != nil {
+			return err
+		}
+		if err = os.Chown(cacheDisk, vmmUID, vmmUID); err != nil {
+			return err
+		}
+		device := "vdb"
+		if m.image {
+			device = "vdc"
+		}
+		bootArgs += " likedocker.cache=" + device
+		drives = append(drives, map[string]any{"drive_id": "dependencies", "path_on_host": "/cache.ext4", "is_root_device": false, "is_read_only": false})
 	}
 	if t.GuestInit {
 		bootArgs += " init=/usr/local/bin/likedocker-guest"
@@ -242,7 +273,7 @@ func (m *machine) prepare(c Config, s *Store, t Task) error {
 			policy.Protected = append(policy.Protected, u.Hostname())
 		}
 	}
-	m.proxy = &http.Server{Handler: &policy, ReadHeaderTimeout: 8 * time.Second, MaxHeaderBytes: 32768}
+	m.proxy = egress.NewServer(context.Background(), &policy)
 	go m.proxy.Serve(l)
 	return nil
 }
@@ -280,6 +311,9 @@ func (m *machine) boot() error {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			res, err := m.guest.Call(ctx, rpc.Request{Op: rpc.OpHealth})
 			cancel()
+			if err == nil && m.requireSeal && string(res.Data) != rpc.Sealed {
+				return errors.New("guest template must support sealed shutdown; rebuild the trusted boot disk")
+			}
 			if err == nil && m.writable {
 				want := "ready:oci:rw"
 				if m.install {
@@ -303,8 +337,12 @@ func (m *machine) boot() error {
 func (m *machine) stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), guestStopTimeout)
 	defer cancel()
-	if _, err := m.guest.Call(ctx, rpc.Request{Op: rpc.OpShutdown}); err != nil {
+	res, err := m.guest.Call(ctx, rpc.Request{Op: rpc.OpShutdown})
+	if err != nil {
 		return fmt.Errorf("guest flush/shutdown: %w", err)
+	}
+	if m.requireSeal && res.Stdout != rpc.Sealed {
+		return errors.New("missing root disk seal receipt")
 	}
 	select {
 	case <-m.done:

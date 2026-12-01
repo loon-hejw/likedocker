@@ -84,5 +84,5 @@ func writeImageConfig(merged, path, contents string) error {
 		return err
 	}
 	defer root.Close()
-	return safefs.WriteFile(root, path, []byte(contents))
+	return safefs.WriteConfig(root, path, []byte(contents))
 }

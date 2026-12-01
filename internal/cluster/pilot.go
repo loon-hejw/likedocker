@@ -9,10 +9,13 @@ import (
 var pilotEnabled = os.Getenv("LIKEDOCKER_PILOT_METRICS") == "1"
 var activeReconciles atomic.Int64
 
+var totalReconciles atomic.Uint64
+
 func observeReconcile() func() {
-	if !pilotEnabled {
-		return func() {}
+	n := activeReconciles.Add(1)
+	totalReconciles.Add(1)
+	if pilotEnabled {
+		log.Printf("pilot_reconcile_active=%d", n)
 	}
-	log.Printf("pilot_reconcile_active=%d", activeReconciles.Add(1))
 	return func() { activeReconciles.Add(-1) }
 }

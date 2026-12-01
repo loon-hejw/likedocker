@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	taskid "github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/rpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func testStore(t *testing.T) store {
@@ -497,5 +499,59 @@ func TestReconcileBoundsAndRotates(t *testing.T) {
 		if !seen[id] {
 			t.Errorf("starved task %s", id)
 		}
+	}
+}
+
+func TestMCPWritesMaximumFileOverHTTP(t *testing.T) {
+	st := testStore(t)
+	ctx := t.Context()
+	p := Principal{Tenant: "team", Owner: "builder", Permissions: []string{permissionExecute}}
+	spec := Spec{Storage: "nfs"}
+	if err := spec.normalize(p); err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.submit(ctx, p, "mcp", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.db.Exec("UPDATE lksb_tasks SET node_id='a',state='running',provisioned=true WHERE id=$1", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.heartbeat(ctx, "a", vmReport()); err != nil {
+		t.Fatal(err)
+	}
+	var written atomic.Int64
+	worker := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var c command
+		if err := decode(http.MaxBytesReader(w, r.Body, rpc.MaxMessage), &c); err != nil {
+			t.Error(err)
+			return
+		}
+		if c.Tool.Op != rpc.OpWrite || c.Tool.Path != "fixture" {
+			t.Error("expected worker file write")
+			return
+		}
+		written.Store(int64(len(c.Tool.Data)))
+		jsonReply(w, 200, observation{State: taskstate.Running, Result: &rpc.Result{}})
+	}))
+	defer worker.Close()
+	token := sha256.Sum256([]byte("test-token"))
+	s := server{store: st, clients: map[string]*http.Client{"a": worker.Client()}, cfg: ServerConfig{
+		Credentials: map[string]Principal{hex.EncodeToString(token[:]): p}, Workers: map[string]string{"a": worker.URL}}}
+	handler := s.routes()
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("Authorization", "Bearer test-token")
+		handler.ServeHTTP(w, r)
+	}))
+	defer controller.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: controller.URL + "/v1/sandboxes/" + task.ID + "/mcp", HTTPClient: controller.Client(), DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "write_file", Arguments: map[string]string{"path": "fixture", "text": strings.Repeat("x", rpc.MaxFile)}})
+	if err != nil || result == nil || result.IsError || written.Load() != rpc.MaxFile {
+		t.Fatalf("write_file delivered %d bytes: %v", written.Load(), err)
 	}
 }

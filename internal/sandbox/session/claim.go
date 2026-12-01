@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) error {
+func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) (err error) {
 	if err := driver.ApplyPolicy(&s); err != nil {
 		return err
 	}
@@ -43,6 +43,19 @@ func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) error {
 	}
 	t.Workload.Spec = s
 	t.Workspace = s.Workspace
+	t.State = "binding"
+	if err = save(m.path(s.ID), t); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			if clean := removeQuota(s.ID, t.Workload); clean != nil {
+				err = errors.Join(err, clean)
+				return
+			}
+			err = errors.Join(err, removeTaskDirectory(m.path(s.ID)))
+		}
+	}()
 	if s.Workspace != nil {
 		revisions, err := m.workspaceStorage(t)
 		if err != nil {
@@ -58,5 +71,6 @@ func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) error {
 			return err
 		}
 	}
+	t.State = "running"
 	return save(m.path(s.ID), t)
 }

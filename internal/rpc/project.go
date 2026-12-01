@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/hejw/likedocker/internal/core/filetree"
 	taskid "github.com/hejw/likedocker/internal/core/id"
 )
 
@@ -42,7 +43,7 @@ func (c *Client) Export(ctx context.Context, f *os.File) (string, error) {
 	if base != "" && !taskid.Valid(base) {
 		return "", errors.New("invalid guest workspace base")
 	}
-	_, err = io.Copy(f, resp.Body)
+	err = filetree.CopyLimited(f, resp.Body, filetree.DefaultArchiveBytes)
 	return base, err
 }
 

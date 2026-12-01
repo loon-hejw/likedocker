@@ -222,16 +222,7 @@ func (m *Manager) RestoreAssigned(ctx context.Context, id, storage, network stri
 
 func (m *Manager) runJob(ctx context.Context, id string, opts execution, req rpc.Request) (rpc.Result, error) {
 	run := func() (rpc.Result, error) {
-		current, err := m.load(id)
-		if err != nil {
-			return rpc.Result{}, err
-		}
-		mode := unix.LOCK_SH
-		// OverlayFS requires exclusive use of a persistent upper/work pair.
-		if current.Workload != nil && current.Workload.Spec.WritableRoot {
-			mode = unix.LOCK_EX
-		}
-		lease, err := m.lock(ctx, id, mode)
+		lease, err := m.lock(ctx, id, unix.LOCK_SH)
 		if err != nil {
 			return rpc.Result{}, err
 		}
@@ -239,6 +230,15 @@ func (m *Manager) runJob(ctx context.Context, id string, opts execution, req rpc
 		t, err := m.Running(id)
 		if err != nil {
 			return rpc.Result{}, err
+		}
+		// Only writable execs share the overlay upper/work pair. Resource reads
+		// need the lifecycle lease, but never mount that overlay.
+		if t.Workload != nil && t.Workload.Spec.WritableRoot {
+			overlay, err := m.lockFile(ctx, id, "overlay.lock", unix.LOCK_EX, os.O_CREATE|os.O_RDWR)
+			if err != nil {
+				return rpc.Result{}, err
+			}
+			defer overlay.Close()
 		}
 		opts.sharedLease = true
 		exec := func() (rpc.Result, error) { return m.run(ctx, m.dataPath(id), t, opts, req) }

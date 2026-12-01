@@ -53,7 +53,7 @@ def stop_process(process):
 
 
 class Node:
-    def __init__(self, lima, name, directory, worker_bin, control_port, tag, guest_bin, profile, *, driver="microvm", image_cache=None):
+    def __init__(self, lima, name, directory, worker_bin, control_port, tag, guest_bin, profile, *, driver="microvm", image_cache=None, writable_fork=False):
         self.lima, self.name = lima, name
         self.host_port, self.local_port, self.uplink = port(), port(), port()
         self.unit = "lksb-pilot-" + tag
@@ -61,10 +61,11 @@ class Node:
         self.tunnel = None
         self.control_port = control_port
         self.project_dir = None
+        self.writable_fork = writable_fork
         self.ssh_config = Path(os.environ.get("LIMA_HOME", Path.home() / ".lima")) / lima / "ssh.config"
         issue(directory, name)
         cfg = {"id": name, "listen": f"127.0.0.1:{self.local_port}", "server": f"https://127.0.0.1:{self.uplink}",
-               "cpus": 1, "memory_mib": 768, "start_slots": 1,
+               "cpus": 2 if writable_fork else 1, "memory_mib": 768, "start_slots": 1,
                "tls": {k: f"{self.remote}/{v}" for k, v in
                        {"cert": name + ".pem", "key": name + ".key", "ca": "ca.pem"}.items()}}
         cfg.update(drivers=[driver], state_root=self.remote+"/state")
@@ -107,7 +108,7 @@ class Node:
         script = """
 import json,os,subprocess,sys
 from pathlib import Path
-root,tag,profile,node=sys.argv[1:]
+root,tag,profile,node,writable=sys.argv[1:]
 cfg=json.load(open('/etc/likedocker-sandbox/config.json'))
 disk=root+'/test.ext4'
 subprocess.run(['cp','--sparse=always','--reflink=auto',cfg['template'],disk],check=True)
@@ -115,6 +116,8 @@ for op in ['rm /usr/local/bin/likedocker-guest','write '+root+'/guest /usr/local
            'set_inode_field /usr/local/bin/likedocker-guest mode 0100755']:
     subprocess.run(['debugfs','-w','-R',op,disk],check=True,stdout=subprocess.DEVNULL)
 cfg.update(template=disk,template_version='cluster-pilot-'+tag)
+if writable=='1':
+    cfg.update(guest_init=True,guest_writable_root=True)
 shared=Path(cfg['profiles'][profile]['mount'])/('.cluster-pilot-projects-'+tag)
 if node=='node-a':
     shared.mkdir(mode=0o700)
@@ -122,7 +125,7 @@ cfg['profiles'][profile]['workspace_storage']={'directory':str(shared)}
 Path(root+'/host.json').write_text(json.dumps(cfg))
 print(shared)
 """
-        path = self.shell("sudo","python3","-c",script,self.remote,tag,profile,self.name,
+        path = self.shell("sudo","python3","-c",script,self.remote,tag,profile,self.name,"1" if self.writable_fork else "0",
                           capture_output=True,text=True).stdout.strip()
         if self.name == "node-a":
             self.project_dir = path
@@ -210,6 +213,38 @@ def exercise(apis, nodes, tracked, profile, workspace):
 
 
 
+def writable_fork(api, profile, tracked):
+    base = "/v1/sandboxes"
+    spec = dict(kind="session", image="alpine:latest", storage=profile,
+                cpus=1, memory_mib=256, disk_gib=3, writable_root=True)
+    parent = api.request("POST", base, spec, "writable-parent", 202)["id"]
+    tracked.append((api, parent))
+    source = api.task(parent, "running")["node_id"]
+
+    def execute(sid, command):
+        result = api.request("POST", f"{base}/{sid}/call",
+                             {"op": "exec", "args": ["sh", "-ec", command]})
+        assert result["exit_code"] == 0 and not result.get("timed_out"), result
+        return result.get("stdout", "")
+
+    execute(parent, "echo parent > /var/tmp/fork-marker")
+    child, = api.request("POST", f"{base}/{parent}/fork", {"count": 1}, "fork", 202)["children"]
+    tracked.append((api, child))
+    api.task(child, "running")
+    assert execute(child, "cat /var/tmp/fork-marker").strip() == "parent"
+    execute(child, "echo child > /var/tmp/fork-marker; echo merged > /workspace/from-child")
+    assert execute(parent, "cat /var/tmp/fork-marker").strip() == "parent"
+    api.request("POST", f"{base}/{child}/stop", expected=202)
+    api.task(child, "stopped")
+    api.request("POST", f"{base}/{child}/start", expected=202)
+    destination = api.task(child, "running")["node_id"]
+    assert destination != source, (source, destination)
+    assert execute(child, "cat /var/tmp/fork-marker").strip() == "child"
+    assert api.request("POST", f"{base}/{child}/merge")["status"] == "merged"
+    assert execute(parent, "cat /workspace/from-child").strip() == "merged"
+    print(f"Verified writable OCI fork, cold resume {source} -> {destination} and cross-node merge", flush=True)
+
+
 def remote_pipeline(alice, directory, binary, driver, image, storage="local"):
     run_dir=directory/("pipeline-"+driver)
     run_dir.mkdir()
@@ -287,7 +322,11 @@ def main():
     parser.add_argument("--image-cache", type=Path, help="tar.gz of a likedocker image store containing alpine:latest")
     parser.add_argument("--levels", default="1,2", help="comma-separated burst sizes after the recovery test")
     parser.add_argument("nodes", nargs=2)
+    parser.add_argument("--writable-fork", action="store_true",
+                        help="exercise writable OCI fork, cold migration and merge using the supplied image cache")
     args = parser.parse_args()
+    if args.writable_fork and (not args.guest_bin or not args.image_cache):
+        parser.error("--writable-fork requires --guest-bin and --image-cache")
     if args.nodes[0] == args.nodes[1]:
         parser.error("two different test nodes are required")
     run("local-pg", "guard", "likedocker-sandbox")
@@ -316,7 +355,7 @@ def main():
         nodes = {}
         for i,lima in enumerate(args.nodes):
             name = ("node-a","node-b")[i]
-            node = Node(lima,name,directory,args.worker_bin,control,tag,args.guest_bin,args.profile,image_cache=args.image_cache)
+            node = Node(lima,name,directory,args.worker_bin,control,tag,args.guest_bin,args.profile,image_cache=args.image_cache,writable_fork=args.writable_fork)
             stack.callback(node.close)
             nodes[name] = node
         if args.container_node:
@@ -328,7 +367,7 @@ def main():
             nodes[extra.name] = extra
         tokens = [secrets.token_urlsafe(32) for _ in range(3)]
         cfg = {"listen":f"127.0.0.1:{control}", "workers":{k:f"https://127.0.0.1:{v.host_port}" for k,v in nodes.items()},
-               "limits":{"per_user":1,"per_tenant":2,"queue":8,"idle_seconds":-1},
+               "limits":{"per_user":2 if args.writable_fork else 1,"per_tenant":2,"queue":8,"idle_seconds":-1},
                "credentials":{}, "tls":{k:str(directory/v) for k,v in
                    {"cert":"likedocker-server.pem","key":"likedocker-server.key","ca":"ca.pem"}.items()}}
         if args.native_bundle:
@@ -357,6 +396,9 @@ def main():
         try:
             until(ready, 45)
             print("Registered workers:", ", ".join(cfg["workers"]), flush=True)
+            if args.writable_fork:
+                writable_fork(apis[0], args.profile, tracked)
+                return
             if args.container_node:
                 test_container(apis,nodes["node-container"],tracked,directory,args.server_bin,db_env,schema)
             if args.image_cache and args.guest_bin:

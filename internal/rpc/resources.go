@@ -1,9 +1,11 @@
 package rpc
 
 import (
+	"container/heap"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -58,16 +60,14 @@ func DirectoryTree(root *os.Root, r Request, permit func(string) bool) (Result, 
 		dir = os.NewFile(uintptr(fd), part)
 	}
 	defer dir.Close()
-	entries, err := dir.ReadDir(-1)
+	entries, err := firstPage(dir, func(e os.DirEntry) bool {
+		return e.Name() > r.Cursor && (permit == nil || permit(path.Join(Workspace, r.Path, e.Name())))
+	})
 	if err != nil {
 		return Result{}, err
 	}
-	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	page := TreePage{Entries: []TreeEntry{}}
 	for _, e := range entries {
-		if e.Name() <= r.Cursor || permit != nil && !permit(path.Join(Workspace, r.Path, e.Name())) {
-			continue
-		}
 		if len(page.Entries) == 256 {
 			page.Next = page.Entries[len(page.Entries)-1].Name
 			break
@@ -100,10 +100,18 @@ func RecordExec(taskDir string, run func() (Result, error)) (Result, error) {
 		return res, err
 	}
 	res.ExecutionID = key
+	lock, err := os.Open(dir)
+	if err != nil {
+		return res, err
+	}
+	defer lock.Close()
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		return res, err
+	}
 	if err = safefs.WriteJSON(dir, key+".json", res); err != nil {
 		return res, fmt.Errorf("command completed, saving log: %w", err)
 	}
-	return res, nil
+	return res, trimLogs(lock)
 }
 
 type LogEntry struct {
@@ -125,7 +133,18 @@ func ExecutionLogs(taskDir string, r Request) (Result, error) {
 		b, err := safefs.ReadFile(root, r.Path+".json")
 		return Result{Data: b}, err
 	}
-	items, err := os.ReadDir(dir)
+	var items []os.DirEntry
+	f, err := os.Open(dir)
+	if err == nil {
+		defer f.Close()
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_SH); err != nil {
+			return Result{}, err
+		}
+		items, err = firstPage(f, func(e os.DirEntry) bool {
+			key, ok := strings.CutSuffix(e.Name(), ".json")
+			return ok && id.Valid(key) && key > r.Cursor
+		})
+	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Result{}, err
 	}
@@ -151,4 +170,88 @@ func ExecutionLogs(taskDir string, r Request) (Result, error) {
 	}
 	b, err := json.Marshal(out)
 	return Result{Data: b}, err
+}
+
+// Walk bounded batches even for directories created before retention was enabled.
+func walkEntries(dir *os.File, visit func(os.DirEntry) error) error {
+	for {
+		batch, err := dir.ReadDir(128)
+		for _, e := range batch {
+			if e2 := visit(e); e2 != nil {
+				return e2
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+type entryHeap[T any] struct {
+	items []T
+	less  func(T, T) bool
+}
+
+func (h entryHeap[T]) Len() int           { return len(h.items) }
+func (h entryHeap[T]) Less(i, j int) bool { return h.less(h.items[i], h.items[j]) }
+func (h entryHeap[T]) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *entryHeap[T]) Push(v any)        { h.items = append(h.items, v.(T)) }
+func (h *entryHeap[T]) Pop() any {
+	n := len(h.items) - 1
+	v := h.items[n]
+	h.items = h.items[:n]
+	return v
+}
+
+func firstPage(dir *os.File, allow func(os.DirEntry) bool) ([]os.DirEntry, error) {
+	h := entryHeap[os.DirEntry]{less: func(a, b os.DirEntry) bool { return a.Name() > b.Name() }}
+	err := walkEntries(dir, func(e os.DirEntry) error {
+		if !allow(e) {
+			return nil
+		}
+		if h.Len() < 257 {
+			heap.Push(&h, e)
+		} else if e.Name() < h.items[0].Name() {
+			h.items[0] = e
+			heap.Fix(&h, 0)
+		}
+		return nil
+	})
+	slices.SortFunc(h.items, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return h.items, err
+}
+
+func trimLogs(dir *os.File) error {
+	const maxCount = 1000
+	const maxBytes = 32 << 20
+	var total int64
+	h := entryHeap[os.FileInfo]{less: func(a, b os.FileInfo) bool {
+		if a.ModTime().Equal(b.ModTime()) {
+			return a.Name() < b.Name()
+		}
+		return a.ModTime().Before(b.ModTime())
+	}}
+	return walkEntries(dir, func(e os.DirEntry) error {
+		key, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || !id.Valid(key) {
+			return nil
+		}
+		st, err := e.Info()
+		if err != nil {
+			return err
+		}
+		total += st.Size()
+		heap.Push(&h, st)
+		for h.Len() > maxCount || total > maxBytes {
+			old := heap.Pop(&h).(os.FileInfo)
+			if err := os.Remove(filepath.Join(dir.Name(), old.Name())); err != nil {
+				return err
+			}
+			total -= old.Size()
+		}
+		return nil
+	})
 }

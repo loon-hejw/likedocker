@@ -45,6 +45,23 @@ func public(ip netip.Addr, deny []netip.Prefix) bool {
 	return true
 }
 
+// Server owns the lifetime of HTTP and hijacked CONNECT requests.
+type Server struct {
+	*http.Server
+	cancel context.CancelFunc
+}
+
+func NewServer(parent context.Context, policy *Policy) *Server {
+	ctx, cancel := context.WithCancel(parent)
+	return &Server{Server: &http.Server{Handler: policy, BaseContext: func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 8 * time.Second, MaxHeaderBytes: 32768}, cancel: cancel}
+}
+
+func (s *Server) Close() error {
+	s.cancel()
+	return s.Server.Close()
+}
+
 type Policy struct {
 	Allowed        []string
 	broker         *broker
@@ -188,6 +205,10 @@ func clearHop(h http.Header) {
 
 func (p *Policy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
+		if r.URL.Host != "" && !strings.EqualFold(r.URL.Host, r.Host) {
+			proxyError(w, errDenied)
+			return
+		}
 		host, port, e := net.SplitHostPort(r.Host)
 		if e != nil || port != "443" {
 			http.Error(w, "HTTPS port denied", 403)
@@ -207,7 +228,7 @@ func (p *Policy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			proxyError(w, e)
 			return
 		}
-		c, b, e := w.(http.Hijacker).Hijack()
+		c, b, e := http.NewResponseController(w).Hijack()
 		if e != nil {
 			up.Close()
 			return
@@ -221,6 +242,15 @@ func (p *Policy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			up.Close()
 			return
 		}
+		stop := context.AfterFunc(r.Context(), func() { c.Close(); up.Close() })
+		defer stop()
+		if p.Allowed != nil {
+			if e = forwardClientHello(r.Context(), host, c, b.Reader, up); e != nil {
+				c.Close()
+				up.Close()
+				return
+			}
+		}
 		if n := b.Reader.Buffered(); n > 0 {
 			if _, e = io.CopyN(up, b.Reader, int64(n)); e != nil {
 				c.Close()
@@ -233,6 +263,12 @@ func (p *Policy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Scheme != "http" || r.URL.Host == "" || r.URL.User != nil || (r.URL.Port() != "" && r.URL.Port() != "80") {
 		http.Error(w, "expected public HTTP URL", 403)
+		return
+	}
+	urlHost := strings.TrimSuffix(strings.ToLower(r.URL.Host), ":80")
+	headerHost := strings.TrimSuffix(strings.ToLower(r.Host), ":80")
+	if strings.TrimSuffix(urlHost, ".") != strings.TrimSuffix(headerHost, ".") {
+		proxyError(w, errDenied)
 		return
 	}
 	if !p.allows(r.URL.Hostname()) {

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/hejw/likedocker/internal/cachemount"
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -20,7 +21,7 @@ type sessionWorker struct{ b *session.Backend }
 
 func (w sessionWorker) describe(r *Report) error {
 	mode := w.b.IsolationMode()
-	r.Backends[w.b.Name()] = Offer{DiskQuota: w.b.Name() == driver.Container && w.b.Manager.SupportsDiskQuota(), WritableRoot: w.b.Caps.SupportsOCIImages && mode != "landlock", Isolation: mode, Fork: true, CacheMounts: mode != "landlock", WarmClaims: true, Policy: true, Arch: r.Arch, Profiles: w.b.Manager.Profiles(), Template: w.b.Manager.RuntimeVersion(), OCI: w.b.Caps.SupportsOCIImages, Offline: w.b.Manager.HasBundle(), Stages: true}
+	r.Backends[w.b.Name()] = Offer{DiskQuota: w.b.Name() == driver.Container && w.b.Manager.SupportsDiskQuota(), WritableRoot: w.b.Caps.SupportsOCIImages && mode != "landlock", Isolation: mode, Fork: true, CacheMounts: mode != "landlock" && cachemount.CheckScratch() == nil, WarmClaims: true, Policy: true, Arch: r.Arch, Profiles: w.b.Manager.Profiles(), Template: w.b.Manager.RuntimeVersion(), OCI: w.b.Caps.SupportsOCIImages, Offline: w.b.Manager.HasBundle(), Stages: true}
 	tasks, err := w.b.Manager.List()
 	if err != nil {
 		return err

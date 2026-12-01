@@ -18,7 +18,7 @@ func unpackTree(r io.Reader, tmp string) (tree, error) {
 		return tree{}, err
 	}
 	if r != nil {
-		if err = filetree.Unpack(r, dir, FilesFormat); err != nil {
+		if err = filetree.UnpackLimited(r, dir, FilesFormat, filetree.DefaultArchiveBytes); err != nil {
 			return tree{}, err
 		}
 	}
@@ -139,7 +139,7 @@ func (a mergeAttempt) updateAtHead(ctx context.Context, head Head, tmp string) (
 		return report, false, err
 	}
 	defer archive.Close()
-	if err = filetree.Pack(archive, dir, FilesFormat); err != nil {
+	if err = filetree.PackLimited(archive, dir, FilesFormat, nil, filetree.DefaultArchiveBytes); err != nil {
 		return report, false, err
 	}
 	if publish {

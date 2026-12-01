@@ -1,14 +1,20 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"slices"
+	"strings"
 	"syscall"
+	"time"
 
+	"github.com/hejw/likedocker/internal/rpc"
 	"golang.org/x/sys/unix"
 )
 
@@ -18,27 +24,56 @@ func guestInit() error {
 	if err := mountGuest(); err != nil {
 		return err
 	}
-	signals := make(chan os.Signal, 4)
-	signal.Notify(signals, syscall.SIGCHLD, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR1)
-	defer signal.Stop(signals)
+	children, stops := make(chan os.Signal, 1), make(chan os.Signal, 1)
+	signal.Notify(children, syscall.SIGCHLD)
+	signal.Notify(stops, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR1)
+	defer signal.Stop(children)
+	defer signal.Stop(stops)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return err
 	}
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(pair[0])
+	control := os.NewFile(uintptr(pair[1]), "pid1-control")
 	service, err := os.StartProcess("/proc/self/exe", []string{"likedocker-guest", "serve"}, &os.ProcAttr{
-		Env: []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LIKEDOCKER_PID1_SERVICE=1"}, Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+		Env: []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LIKEDOCKER_PID1_SERVICE=1"}, Files: []*os.File{os.Stdin, os.Stdout, os.Stderr, control},
 	})
+	control.Close()
 	if err != nil {
 		return err
 	}
 	servicePID := service.Pid
 	_ = service.Release()
-	for sig := range signals {
-		if sig != syscall.SIGCHLD {
-			return shutdownGuest()
+	shutdown := make(chan *os.File, 1)
+	go func() {
+		oob := make([]byte, unix.CmsgSpace(4))
+		_, n, _, _, e := unix.Recvmsg(pair[0], make([]byte, 1), oob, unix.MSG_CMSG_CLOEXEC)
+		if e != nil || n == 0 {
+			return
 		}
-		for {
+		msgs, e := unix.ParseSocketControlMessage(oob[:n])
+		if e != nil || len(msgs) != 1 {
+			return
+		}
+		fds, e := unix.ParseUnixRights(&msgs[0])
+		if e == nil && len(fds) == 1 {
+			shutdown <- os.NewFile(uintptr(fds[0]), "shutdown-vsock")
+		}
+	}()
+	for {
+		select {
+		case reply := <-shutdown:
+			return shutdownGuest(reply)
+		case <-stops:
+			return shutdownGuest(nil)
+		case <-children:
+		}
+		for count := 0; count < 64; count++ {
 			var status unix.WaitStatus
 			pid, err := unix.Wait4(-1, &status, unix.WNOHANG, nil)
 			if errors.Is(err, unix.EINTR) {
@@ -50,9 +85,30 @@ func guestInit() error {
 			if pid <= 0 {
 				break
 			}
+			if count == 63 {
+				select {
+				case children <- syscall.SIGCHLD:
+				default:
+				}
+			}
 		}
 	}
-	return nil
+}
+
+func handoffShutdown(conn net.Conn) error {
+	c, ok := conn.(syscall.Conn)
+	if !ok {
+		return errors.New("shutdown requires a vsock descriptor")
+	}
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var send error
+	err = raw.Control(func(fd uintptr) {
+		send = unix.Sendmsg(3, []byte{1}, unix.UnixRights(int(fd)), nil, 0)
+	})
+	return errors.Join(err, send)
 }
 
 func mountGuest() error {
@@ -107,7 +163,24 @@ func requestGuestShutdown() error {
 	return exec.Command("/usr/bin/systemctl", "--no-block", "reboot").Run()
 }
 
-func shutdownGuest() error {
+// Unmount nested workload mounts first and release the overlay before its lower image.
+func shutdownMounts(mountinfo string) []string {
+	var targets []string
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	for _, root := range []string{mergedImage, imageMount, guestCacheBase, "/run/likedocker-caches"} {
+		start := len(targets)
+		for line := range strings.SplitSeq(mountinfo, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 5 && (fields[4] == root || strings.HasPrefix(fields[4], root+"/")) {
+				targets = append(targets, unescape.Replace(fields[4]))
+			}
+		}
+		slices.SortFunc(targets[start:], func(a, b string) int { return len(b) - len(a) })
+	}
+	return targets
+}
+
+func sealGuest() error {
 	// The supervisor drains tool RPCs before asking for shutdown. Terminate
 	// the remaining service and all orphans before sealing the writable disk.
 	if err := unix.Kill(-1, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
@@ -122,9 +195,42 @@ func shutdownGuest() error {
 			return err
 		}
 	}
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return err
+	}
+	for _, target := range shutdownMounts(string(mounts)) {
+		if err := unix.Unmount(target, 0); err != nil {
+			return fmt.Errorf("unmount %s: %w", target, err)
+		}
+	}
 	unix.Sync()
 	if err := unix.Mount("", "/", "", unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
 		return fmt.Errorf("seal root disk: %w", err)
+	}
+	return nil
+}
+
+func shutdownGuest(reply *os.File) error {
+	sealErr := sealGuest()
+	if reply != nil {
+		res := rpc.Result{Stdout: rpc.Sealed}
+		if sealErr != nil {
+			res = rpc.Result{Error: sealErr.Error()}
+		}
+		data, err := json.Marshal(res)
+		if err == nil {
+			_ = reply.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_, err = fmt.Fprintf(reply, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(data), data)
+		}
+		if err == nil {
+			// The client closes this one-shot connection after reading Content-Length.
+			_, _ = unix.Poll([]unix.PollFd{{Fd: int32(reply.Fd()), Events: unix.POLLIN | unix.POLLRDHUP}}, 2000)
+		}
+		reply.Close()
+	}
+	if sealErr != nil {
+		fmt.Fprintln(os.Stderr, sealErr)
 	}
 	// ARM KVM and Virtualization.framework implement PSCI system power-off.
 	// Firecracker on x86 exits on an i8042 reset (reboot=k).

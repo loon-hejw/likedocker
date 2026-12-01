@@ -42,6 +42,9 @@ func TestForkReservesAnIdempotentBatchOnItsParentsNode(t *testing.T) {
 	if err = st.transition(ctx, parent, "running", ""); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = st.db.Exec("UPDATE lksb_tasks SET expires_at=now()+interval '2 hours' WHERE id=$1", parent.ID); err != nil {
+		t.Fatal(err)
+	}
 	_, err = st.reserveFork(ctx, p, parent.ID, "too-many", 3)
 	requireCode(t, err, 429)
 	children, err := st.reserveFork(ctx, p, parent.ID, "fork-two", 2)
@@ -56,6 +59,10 @@ func TestForkReservesAnIdempotentBatchOnItsParentsNode(t *testing.T) {
 		child, err := st.owned(ctx, p, id)
 		if err != nil || child.State != forkState || child.Node != parent.Node || child.ForkParent != parent.ID {
 			t.Fatal(child, err)
+		}
+		var same bool
+		if err = st.db.QueryRow("SELECT c.expires_at=p.expires_at FROM lksb_tasks c JOIN lksb_tasks p ON p.id=c.fork_parent WHERE c.id=$1", id).Scan(&same); err != nil || !same {
+			t.Fatal("fork lost deadline", err)
 		}
 		group, err := st.forkChildren(ctx, id)
 		if err != nil || !slices.Equal(group, children) {

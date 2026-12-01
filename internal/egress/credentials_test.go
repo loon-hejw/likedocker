@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,6 +42,17 @@ func TestBoundTLSCredentials(t *testing.T) {
 	ca, err := p.Configure(restriction, "tenant", "owner")
 	if err != nil {
 		t.Fatal(err)
+	}
+	cert, _ := pem.Decode(ca)
+	if cert == nil {
+		t.Fatal("missing CA certificate")
+	}
+	issuer, err := x509.ParseCertificate(cert.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !issuer.PermittedDNSDomainsCritical || !slices.Equal(issuer.PermittedDNSDomains, []string{"api.example.com"}) {
+		t.Fatal("issuer is missing its credential domain constraint")
 	}
 	origins := make(chan string, 3)
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -72,12 +85,15 @@ func TestBoundTLSCredentials(t *testing.T) {
 	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{RootCAs: roots}}
 	cl := http.Client{Transport: transport}
 	defer transport.CloseIdleConnections()
-	for _, auth := range []string{"bearer", "basic", "redirect"} {
+	for _, auth := range []string{"bearer", "basic", "basic-user", "redirect"} {
 		req, _ := http.NewRequest("GET", "https://api.example.com/"+auth, nil)
 		want := "Bearer " + secret
 		if auth == "basic" {
 			req.SetBasicAuth("git", "LIKEDOCKER_SECRET_TOKEN")
 			want = "git:" + secret
+		} else if auth == "basic-user" {
+			req.SetBasicAuth("LIKEDOCKER_SECRET_TOKEN", "")
+			want = secret + ":"
 		} else {
 			req.Header.Set("Authorization", "Bearer LIKEDOCKER_SECRET_TOKEN")
 		}

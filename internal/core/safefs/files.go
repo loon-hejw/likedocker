@@ -72,6 +72,10 @@ func WriteFile(root *os.Root, path string, data []byte) error {
 	return write(root, path, data, 0644, true)
 }
 
+func WriteConfig(root *os.Root, path string, data []byte) error {
+	return write(root, path, data, 0644, false)
+}
+
 func write(root *os.Root, path string, data []byte, mode os.FileMode, preserveMode bool) error {
 	dir := filepath.Dir(path)
 	if err := root.MkdirAll(dir, 0755); err != nil {
@@ -95,6 +99,9 @@ func write(root *os.Root, path string, data []byte, mode os.FileMode, preserveMo
 		return err
 	}
 	defer root.Remove(tmp)
+	if err = f.Chmod(mode); err != nil {
+		return errors.Join(err, f.Close())
+	}
 	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
 	}

@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
+	"github.com/hejw/likedocker/internal/workspace"
 )
 
 func TestToolDrainCancelsOnlyAfterDeadline(t *testing.T) {
@@ -44,4 +49,71 @@ func TestToolDrainCancelsOnlyAfterDeadline(t *testing.T) {
 		t.Fatal("tool still running after close")
 	}
 	<-complete
+}
+
+func TestWarmBindingListenerFailureRetiresPreparedWorkspace(t *testing.T) {
+	const id = "123456789abcdef012345678"
+	store := &Store{path: t.TempDir()}
+	var err error
+	store.dir, err = os.Open(store.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	dir := store.task(id)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := os.Create(filepath.Join(dir, "writer.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	target := driver.Spec{ID: id, Tenant: "tenant-a", Owner: "owner", Workspace: &workspace.Ref{Tenant: "tenant-a", Owner: "owner", Name: "project"}}
+	source := target.WarmSource()
+	s := supervisor{store: store, local: t.TempDir(), task: Task{ID: id, Spec: &source, State: "running", ClusterManaged: true}}
+	if err = save(dir, s.task); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared := make(chan struct{}, 1)
+	guest := rpc.Serve(listener, func(_ context.Context, r rpc.Request) (rpc.Result, error) {
+		task, err := store.load(id)
+		if err != nil {
+			return rpc.Result{}, err
+		}
+		if r.Op != rpc.OpWorkspacePrepare || !task.Binding || task.Spec == nil || task.Spec.Tenant != target.Tenant {
+			return rpc.Result{}, errors.New("workspace reached before durable reservation")
+		}
+		prepared <- struct{}{}
+		return rpc.Result{Stdout: "ready"}, nil
+	}, nil)
+	defer guest.Close()
+	s.machine = &machine{guest: rpc.NewClient(func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+	})}
+	if err := os.Mkdir(filepath.Join(s.local, "tools.sock"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := &toolServer{server: &http.Server{}}
+	fresh, err := s.bindTools(bindingRequest{ctx: t.Context(), spec: target}, old, nil)
+	if err == nil || fresh != nil || !old.closed {
+		t.Fatalf("listener failure left claim available: %v", err)
+	}
+	select {
+	case <-prepared:
+	default:
+		t.Fatal("guest workspace was never prepared")
+	}
+	if err := store.retire(id, lease); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{dir, filepath.Join(store.path, ".removed-"+id)} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retired task still present: %v", err)
+		}
+	}
 }

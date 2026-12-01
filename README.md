@@ -42,6 +42,8 @@ sudo ./bin/native/likedocker rm "$container_id"
 
 `run -d` prints the container ID. `exec` uses that ID to print the Alpine release, then `stop` and `rm` clean up the container. For a networked service, the default bridge supports `-p HOST_PORT:CONTAINER_PORT` and requires `iptables`. Use `-v` for a named volume or host directory.
 
+Restricted classic services reserve a separate block of 65,536 IDs from both `/etc/subuid` and `/etc/subgid` for each container. Delegate ranges to `root` or `likedocker` outside the sandbox image range 100000–165535. Named volumes use idmapped mounts so independently mapped services can share data. For legacy services using host UID 65534, stop the service and migrate or export its private upper layer and volume ownership before recreating it. Existing task data is retained on a migration error.
+
 ## Files, permissions and network access
 
 - **Writable OCI roots.** Add `--writable-root` at creation to give a Linux `container` or `microvm` sandbox its own OverlayFS upper layer. Ordinary commands run as UID 1000 and follow the image’s file permissions. On a node configured for guest package installation, also pass `--allow-package-install` to enable `sandbox install` in that microVM. [Guest setup and package installation](sandbox/README.md#可写-oci-根盘与磁盘配额)

@@ -14,11 +14,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/hejw/likedocker/internal/cachemount"
+	"github.com/hejw/likedocker/internal/cgroups"
 	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/core/netutil"
 	"github.com/hejw/likedocker/internal/core/process"
@@ -52,13 +55,10 @@ func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc
 		}
 	}
 	if p != nil {
-		if p.PidsMax > 0 {
-			group = filepath.Join(group, "policy-workloads")
-		}
 		req.Timeout = p.Timeout(req.Timeout)
 		req.Env = p.TrustEnv(req.Env, policy.GuestCA)
 	}
-	dir, err := os.MkdirTemp(group, "exec-")
+	dir, err := os.MkdirTemp(filepath.Join(group, "policy-workloads"), "exec-")
 	if err != nil {
 		return rpc.Result{}, err
 	}
@@ -75,65 +75,52 @@ func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc
 	defer kill.Close()
 	ctx, cancel := process.WithTimeout(ctx, req.Timeout)
 	defer cancel()
-	// Resolve the executable only after switching to the guest user and its task PATH.
-	cmd := exec.CommandContext(ctx, "/usr/bin/env", append([]string{"--"}, req.Args...)...)
-	asUser(cmd)
 	caches := rpc.GuestCaches(ctx)
-	if len(caches) > 0 || image != nil || req.WorkspaceAt != "" && req.WorkspaceAt != rpc.Workspace || p != nil && len(p.DenyRead) > 0 {
-		mode := "image-exec"
-		env := append([]string{}, toolEnv...)
+	mode := "image-exec"
+	env := append([]string{}, toolEnv...)
+	if image != nil {
+		env = process.AppendImageEnv([]string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/home/sandbox", "TMPDIR=/tmp"}, image.Env)
+	} else {
+		mode = "workspace-exec"
+	}
+	req.Env = netutil.ProxyEnv(append(env, req.Env...), proxyAddress)
+	for _, c := range caches {
+		m := cachemount.Mount{Tool: c.Tool}
+		req.Env = append(req.Env, m.Variable()+"="+m.Target())
+	}
+	if req.WorkingDir == "" && image != nil {
+		req.WorkingDir = image.WorkingDir
+	}
+	if req.WorkingDir == "" {
+		req.WorkingDir = rpc.Workspace
 		if image != nil {
-			env = process.AppendImageEnv([]string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/home/sandbox", "TMPDIR=/tmp"}, image.Env)
-		} else {
-			mode = "workspace-exec"
+			req.WorkingDir = "/"
 		}
-		req.Env = netutil.ProxyEnv(append(env, req.Env...), proxyAddress)
-		for _, c := range caches {
-			m := cachemount.Mount{Tool: c.Tool}
-			req.Env = append(req.Env, m.Variable()+"="+m.Target())
-		}
-		if req.WorkingDir == "" && image != nil {
-			req.WorkingDir = image.WorkingDir
-		}
-		if req.WorkingDir == "" {
-			req.WorkingDir = rpc.Workspace
-			if image != nil {
-				req.WorkingDir = "/"
-			}
-		}
-		raw, err := json.Marshal(req)
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return rpc.Result{}, err
+	}
+	cmd := exec.CommandContext(ctx, "/proc/self/exe", mode, string(raw))
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	if image != nil && image.Writable {
+		cmd.Env = append(cmd.Env, "LIKEDOCKER_IMAGE_WRITABLE=1")
+	}
+	if ctx.Value(installContext{}) == true {
+		cmd.Env = append(cmd.Env, "LIKEDOCKER_PACKAGE_INSTALL=1")
+	}
+	if len(caches) > 0 {
+		data, _ := json.Marshal(caches)
+		cmd.Env = append(cmd.Env, "LIKEDOCKER_HELPER_CACHES="+string(data))
+	}
+	if p != nil {
+		config, err := json.Marshal(p)
 		if err != nil {
 			return rpc.Result{}, err
 		}
-		cmd = exec.CommandContext(ctx, "/proc/self/exe", mode, string(raw))
-		cmd.Env = []string{"PATH=/usr/bin:/bin"}
-		if image != nil && image.Writable {
-			cmd.Env = append(cmd.Env, "LIKEDOCKER_IMAGE_WRITABLE=1")
-		}
-		if ctx.Value(installContext{}) == true {
-			cmd.Env = append(cmd.Env, "LIKEDOCKER_PACKAGE_INSTALL=1")
-		}
-		if len(caches) > 0 {
-			data, _ := json.Marshal(caches)
-			cmd.Env = append(cmd.Env, "LIKEDOCKER_HELPER_CACHES="+string(data))
-		}
-		if p != nil {
-			config, err := json.Marshal(p)
-			if err != nil {
-				return rpc.Result{}, err
-			}
-			cmd.Env = append(cmd.Env, "LIKEDOCKER_HELPER_POLICY="+string(config))
-		}
-		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
-		if image != nil {
-			cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWPID | unix.CLONE_NEWIPC
-		}
-	} else {
-		cmd.Env = netutil.ProxyEnv(append(append([]string{}, cmd.Env...), req.Env...), proxyAddress)
-		if req.WorkingDir != "" {
-			cmd.Dir = req.WorkingDir
-		}
+		cmd.Env = append(cmd.Env, "LIKEDOCKER_HELPER_POLICY="+string(config))
 	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS | unix.CLONE_NEWPID | unix.CLONE_NEWIPC}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = req.Stdin, stdout, stderr
 	cmd.SysProcAttr.UseCgroupFD = true
 	cmd.SysProcAttr.CgroupFD = int(cg.Fd())
@@ -141,6 +128,20 @@ func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc
 	result, err := process.RunLimited(ctx, cmd, p.OutputLimit())
 	if _, e := kill.WriteString("1"); e != nil {
 		return rpc.Result{}, fmt.Errorf("reap task processes: %w", e)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, e := os.ReadFile(filepath.Join(dir, "cgroup.events"))
+		if e != nil {
+			return rpc.Result{}, e
+		}
+		if strings.Contains(string(data), "populated 0\n") {
+			break
+		}
+		if time.Now().After(deadline) {
+			return rpc.Result{}, errors.New("guest cgroup did not drain")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	return rpc.ProcessResult(result), err
 }
@@ -214,6 +215,10 @@ func (l hostOnly) Accept() (net.Conn, error) {
 }
 
 func serve() error {
+	pid1Service := os.Getenv("LIKEDOCKER_PID1_SERVICE") == "1"
+	if pid1Service {
+		unix.CloseOnExec(3)
+	}
 	groups, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
 		return err
@@ -227,6 +232,19 @@ func serve() error {
 	}
 	if cg == "" {
 		return errors.New("cgroup v2 delegation is required")
+	}
+	// A delegated systemd unit needs an empty parent to enable domain controllers.
+	if cg != "/sys/fs/cgroup" {
+		agent := filepath.Join(cg, "agent")
+		if err := os.MkdirAll(agent, 0755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(agent, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+			return err
+		}
+	}
+	if err := setGuestPids(cg, cgroups.DefaultPidsMax); err != nil {
+		return err
 	}
 	l, err := vsock.Listen(rpc.AgentPort, nil)
 	if err != nil {
@@ -249,7 +267,31 @@ func serve() error {
 	}
 	writable := slices.Contains(strings.Fields(string(kernelArgs)), "likedocker.writable-root=1")
 	install := writable && slices.Contains(strings.Fields(string(kernelArgs)), "likedocker.package-install=1")
-	image, err := mountImage(writable)
+	var image *rpc.GuestImage
+	fields := strings.Fields(string(kernelArgs))
+	cacheDevice := ""
+	for _, arg := range fields {
+		if v, ok := strings.CutPrefix(arg, "likedocker.cache="); ok {
+			cacheDevice = v
+		}
+	}
+	if cacheDevice != "" {
+		if cacheDevice != "vdb" && cacheDevice != "vdc" {
+			return errors.New("invalid cache disk assignment")
+		}
+		if err = os.MkdirAll(guestCacheBase, 0700); err != nil {
+			return err
+		}
+		if err = unix.Mount("/dev/"+cacheDevice, guestCacheBase, "ext4", unix.MS_NODEV|unix.MS_NOSUID|unix.MS_NOEXEC, ""); err != nil {
+			return fmt.Errorf("mount dependency cache disk: %w", err)
+		}
+		if err = os.Chmod(guestCacheBase, 0700); err != nil {
+			return err
+		}
+	}
+	if cacheDevice != "vdb" {
+		image, err = mountImage(writable)
+	}
 	if err != nil {
 		return err
 	}
@@ -257,6 +299,7 @@ func serve() error {
 		image.Writable = writable
 	}
 	var toolsInFlight sync.RWMutex
+	var writableExec sync.Mutex
 	server := rpc.NewServer(func(ctx context.Context, req rpc.Request) (rpc.Result, error) {
 		if req.Op == rpc.OpInstall {
 			if !install || image == nil {
@@ -269,12 +312,11 @@ func serve() error {
 			defer toolsInFlight.Unlock()
 			return runTool(context.WithValue(ctx, installContext{}, true), rpc.StageCommand{Args: req.Args, WorkingDir: "/"}, cg, image, proxyAddress, nil, nil)
 		}
+		toolsInFlight.RLock()
+		defer toolsInFlight.RUnlock()
 		if writable && req.Op == rpc.OpExec {
-			toolsInFlight.Lock()
-			defer toolsInFlight.Unlock()
-		} else {
-			toolsInFlight.RLock()
-			defer toolsInFlight.RUnlock()
+			writableExec.Lock()
+			defer writableExec.Unlock()
 		}
 		switch req.Op {
 		case rpc.OpPolicy:
@@ -282,6 +324,10 @@ func serve() error {
 		case rpc.OpWorkspacePrepare:
 			return prepareProject()
 		case rpc.OpHealth:
+			var caps []byte
+			if pid1Service {
+				caps = []byte(rpc.Sealed)
+			}
 			if image != nil {
 				ready := "ready:oci"
 				if writable {
@@ -290,10 +336,13 @@ func serve() error {
 				if install {
 					ready += ":install"
 				}
-				return rpc.Result{Stdout: ready}, nil
+				return rpc.Result{Stdout: ready, Data: caps}, nil
 			}
-			return rpc.Result{Stdout: "ready"}, nil
+			return rpc.Result{Stdout: "ready", Data: caps}, nil
 		case rpc.OpShutdown:
+			if pid1Service {
+				return rpc.Result{TakeReply: handoffShutdown}, nil
+			}
 			f, err := os.Open("/")
 			if err != nil {
 				return rpc.Result{}, err

@@ -37,6 +37,12 @@ func discardBinding(ctx context.Context, t Task, inspect func(context.Context, T
 
 func (w sessionWorker) bind(ctx context.Context, t Task) observation {
 	if t.Deleting {
+		state, err := w.inspect(ctx, t)
+		if err == nil && state == "binding" {
+			if err = w.b.Manager.StopForRemoval(ctx, t.ID); err != nil {
+				return observation{Error: err.Error()}
+			}
+		}
 		return discardBinding(ctx, t, w.inspect, w.apply)
 	}
 	err := w.b.BindWarm(ctx, t.workload())

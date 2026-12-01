@@ -60,6 +60,9 @@ func (s *server) stage(w http.ResponseWriter, r *http.Request, p Principal) erro
 		r.Header.Set(rpc.StageLimitHeader, strconv.FormatInt(limit, 10))
 	}
 	if r.Method == http.MethodPost {
+		if err := p.cachePermission(t.Spec); err != nil {
+			return err
+		}
 		cmd, err := rpc.ReadStageCommand(w, r)
 		if err != nil || !slices.Equal(cmd.Args, t.Spec.Args) || cmd.Timeout != t.Spec.Timeout || cmd.WorkingDir != t.Spec.WorkingDir {
 			return problem(400, "command differs from the admitted pipeline stage")

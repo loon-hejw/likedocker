@@ -101,17 +101,24 @@ type frame struct {
 }
 
 type output struct {
-	mu sync.Mutex
-	w  http.ResponseWriter
+	mu     sync.Mutex
+	w      http.ResponseWriter
+	cancel context.CancelFunc
+	sent   bool
 }
 
 func (o *output) send(f frame) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if err := json.NewEncoder(o.w).Encode(f); err != nil {
-		return err
+	o.sent = true
+	err := json.NewEncoder(o.w).Encode(f)
+	if err == nil {
+		err = http.NewResponseController(o.w).Flush()
 	}
-	return http.NewResponseController(o.w).Flush()
+	if err != nil && o.cancel != nil {
+		o.cancel()
+	}
+	return err
 }
 
 type channel struct {
@@ -160,8 +167,10 @@ func (s StageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-ndjson")
-		out := &output{w: w}
-		status, err := s.Run(r.Context(), cmd, channel{out, "stdout"}, channel{out, "stderr"})
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		out := &output{w: w, cancel: cancel}
+		status, err := s.Run(ctx, cmd, channel{out, "stdout"}, channel{out, "stderr"})
 		end := frame{Channel: "exit", Code: status}
 		if err != nil {
 			end.Error = err.Error()
@@ -178,7 +187,8 @@ type StageClient struct {
 	URL     string
 	Headers http.Header
 	// Delta negotiates content-addressed transfer on the remote Pipeline link.
-	Delta bool
+	Delta    bool
+	MaxBytes int64
 }
 
 func (c *Client) Stage() StageClient {
@@ -208,6 +218,9 @@ func (c StageClient) send(ctx context.Context, method string, data io.Reader) (*
 }
 
 func (c StageClient) Run(ctx context.Context, cmd StageCommand, workspace string, stdout, stderr io.Writer) (int, error) {
+	if c.MaxBytes <= 0 {
+		c.MaxBytes = filetree.DefaultArchiveBytes
+	}
 	if workspace != "" {
 		cmd.WorkspaceAt = cmd.WorkingDir
 	}
@@ -228,7 +241,11 @@ func (c StageClient) Run(ctx context.Context, cmd StageCommand, workspace string
 	if workspace != "" && transfer == nil {
 		r, w := io.Pipe()
 		done := make(chan error, 1)
-		go func() { err := filetree.Pack(w, workspace, StageFormat); w.CloseWithError(err); done <- err }()
+		go func() {
+			err := filetree.PackLimited(w, workspace, StageFormat, nil, c.MaxBytes)
+			w.CloseWithError(err)
+			done <- err
+		}()
 		resp, err := c.request(ctx, http.MethodPut, r)
 		r.CloseWithError(err)
 		if resp != nil {
@@ -256,6 +273,7 @@ func (c StageClient) Run(ctx context.Context, cmd StageCommand, workspace string
 	defer resp.Body.Close()
 	// A stage may emit unbounded total output, but each record must fit this fixed buffer.
 	lines := bufio.NewScanner(resp.Body)
+	lines.Buffer(make([]byte, 32<<10), MaxMessage)
 	for lines.Scan() {
 		var f frame
 		if err = json.Unmarshal(lines.Bytes(), &f); err != nil {
@@ -283,7 +301,7 @@ func (c StageClient) Run(ctx context.Context, cmd StageCommand, workspace string
 					return f.Code, e
 				}
 				defer artifacts.Body.Close()
-				if e = ReplaceStage(workspace, artifacts.Body); e != nil {
+				if e = ReplaceStageLimited(workspace, artifacts.Body, c.MaxBytes); e != nil {
 					return f.Code, e
 				}
 			}
@@ -355,7 +373,9 @@ func (c StageClient) Forward(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func ReplaceStage(dir string, r io.Reader) error { return ReplaceStageLimited(dir, r, 0) }
+func ReplaceStage(dir string, r io.Reader) error {
+	return ReplaceStageLimited(dir, r, filetree.DefaultArchiveBytes)
+}
 
 func ReplaceStageLimited(dir string, r io.Reader, limit int64) error {
 	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".stage-")

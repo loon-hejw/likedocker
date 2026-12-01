@@ -7,14 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/hejw/likedocker/internal/core/filetree"
+	"github.com/hejw/likedocker/internal/core/keylock"
 )
 
 const (
@@ -149,6 +152,9 @@ func (t *stageTransfer) download(ctx context.Context, workspace string) (bool, e
 	if err != nil || limit < 1 {
 		return true, errors.New("invalid stage delta disk allowance")
 	}
+	if t.client.MaxBytes > 0 {
+		limit = min(limit, t.client.MaxBytes)
+	}
 	tmp, err := os.MkdirTemp(filepath.Dir(workspace), ".stage-blobs-")
 	if err != nil {
 		return true, err
@@ -191,6 +197,8 @@ func (x *stageExport) Write(b []byte) (int, error) {
 // ServeStageDelta adapts both workspace-backed sessions and older guest images
 // at the worker edge. The inter-node link carries only missing blobs. The
 // existing driver import/export boundary continues to enforce sandbox identity.
+var stageScopes keylock.Gates
+
 func ServeStageDelta(w http.ResponseWriter, r *http.Request, store filetree.BlobStore, limit int64, workspace string, legacy http.Handler) {
 	action := r.Header.Get(StageSyncHeader)
 	if r.Method == http.MethodOptions && action == stageSyncVersion {
@@ -200,6 +208,25 @@ func ServeStageDelta(w http.ResponseWriter, r *http.Request, store filetree.Blob
 	}
 	if r.Method != http.MethodPut || limit <= 0 {
 		http.Error(w, "invalid stage sync request", 400)
+		return
+	}
+	name := string(store)
+	release, ok := stageScopes.Shared(r.Context(), name, true)
+	if !ok {
+		return
+	}
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	if err := os.MkdirAll(name, 0700); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	now := time.Now()
+	if err := os.Chtimes(name, now, now); err != nil {
+		http.Error(w, err.Error(), 500)
 		return
 	}
 	var err error
@@ -227,6 +254,16 @@ func ServeStageDelta(w http.ResponseWriter, r *http.Request, store filetree.Blob
 		}
 	case "apply", "download":
 		err = exchangeStage(w, r, store, limit, workspace, legacy, action)
+		release()
+		release = nil
+		if exclusive, ok := stageScopes.Enter(r.Context(), name, true); ok {
+			defer exclusive()
+			// The response may already be streaming. The node budget still
+			// covers new bytes if trimming encounters a filesystem error.
+			if trimErr := store.Trim(limit, nil); trimErr != nil {
+				slog.Warn("trim stage cache", "error", trimErr)
+			}
+		}
 	default:
 		err = errors.New("unknown stage sync action")
 	}
@@ -267,9 +304,6 @@ func exchangeStage(w http.ResponseWriter, r *http.Request, store filetree.BlobSt
 		if err != nil {
 			return err
 		}
-		if err = store.Trim(limit, m); err != nil {
-			return err
-		}
 		if err = filetree.InstallManifest(work, m, limit, store.Open); err != nil {
 			return err
 		}
@@ -279,7 +313,11 @@ func exchangeStage(w http.ResponseWriter, r *http.Request, store filetree.BlobSt
 		}
 		rd, wr := io.Pipe()
 		done := make(chan error, 1)
-		go func() { err := filetree.Pack(wr, work, StageFormat); wr.CloseWithError(err); done <- err }()
+		go func() {
+			err := filetree.PackLimited(wr, work, StageFormat, nil, limit)
+			wr.CloseWithError(err)
+			done <- err
+		}()
 		req.Method, req.Body, req.ContentLength = http.MethodPut, rd, -1
 		req.Header.Set("Content-Type", "application/gzip")
 		defer rd.Close()
@@ -313,9 +351,6 @@ func exchangeStage(w http.ResponseWriter, r *http.Request, store filetree.BlobSt
 		return err
 	}
 	if err = store.Remember(m, root); err != nil {
-		return err
-	}
-	if err = store.Trim(limit, m); err != nil {
 		return err
 	}
 	send := map[string]bool{}

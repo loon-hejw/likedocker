@@ -232,11 +232,20 @@ func (s BlobStore) Has(e ManifestEntry) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return st.Mode().IsRegular() && st.Size() == e.Size, nil
+	if !st.Mode().IsRegular() || st.Size() != e.Size {
+		return false, nil
+	}
+	now := time.Now()
+	return true, os.Chtimes(filepath.Join(string(s), e.Digest), now, now)
 }
 
 func (s BlobStore) Open(e ManifestEntry) (io.ReadCloser, error) {
-	return os.Open(filepath.Join(string(s), e.Digest))
+	path := filepath.Join(string(s), e.Digest)
+	now := time.Now()
+	if err := os.Chtimes(path, now, now); err != nil {
+		return nil, err
+	}
+	return os.Open(path)
 }
 
 // Put verifies all bytes before publishing. A reader across concurrent stage

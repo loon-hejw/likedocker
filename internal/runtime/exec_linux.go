@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -52,7 +53,7 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 		defer group.Close()
 		target := "/proc/self/fd/4"
 		flags := []string{
-			"--user=" + target + "/ns/user", "--mount=" + target + "/ns/mnt",
+			"--preserve-credentials", "--setuid=0", "--setgid=0", "--user=" + target + "/ns/user", "--mount=" + target + "/ns/mnt",
 			"--pid=" + target + "/ns/pid", "--ipc=" + target + "/ns/ipc",
 			"--uts=" + target + "/ns/uts", "--net=" + target + "/ns/net",
 			"--root=" + target + "/root", "--wd=" + target + "/root",
@@ -60,9 +61,12 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 		}
 		cmd := exec.Command("nsenter", append(flags, args...)...)
 		cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+		imageEnv, _ := json.Marshal(c.ImageEnv)
+		explicitEnv, _ := json.Marshal(c.Env)
+		cmd.Env = append(cmd.Env, envImage+"="+string(imageEnv), envExplicit+"="+string(explicitEnv), envWorkdir+"="+c.WorkingDir)
 		cmd.ExtraFiles = []*os.File{exe, proc}
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
-		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(group.Fd())}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{}}, UseCgroupFD: true, CgroupFD: int(group.Fd())}
 		return cmd.Run()
 	}
 	// nsenter -t <pid> -m -u -i -n -p -- <cmd...>

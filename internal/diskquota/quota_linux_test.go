@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -43,6 +44,28 @@ func TestIndependentXFSProjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
+	var attrs attributes
+	if err := ioctl(int(f.Fd()), fsGetXAttr, &attrs); err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(first, "nested")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(subdir, func() error { return os.Remove(subdir) }); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("cleanup interrupted")
+	if err := Remove(first, func() error { return failure }); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	var limits diskQuota
+	if err := quota(int(f.Fd()), getQuota, uintptr(attrs.Project), unsafe.Pointer(&limits)); err != nil {
+		t.Fatal(err)
+	}
+	if limits.InodeHard != 65536 || limits.Hard != 1<<21 {
+		t.Fatalf("unexpected XFS block/inode limits: %d/%d", limits.Hard, limits.InodeHard)
+	}
 	err = unix.Fallocate(int(f.Fd()), 0, 0, 1100<<20)
 	if !errors.Is(err, unix.EDQUOT) && !errors.Is(err, unix.ENOSPC) {
 		t.Fatalf("allocation beyond 1 GiB: %v", err)

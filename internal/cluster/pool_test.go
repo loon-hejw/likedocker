@@ -1,8 +1,11 @@
 package cluster
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/driver"
@@ -151,5 +154,67 @@ func TestWarmPoolReplacesOfflineMember(t *testing.T) {
 	var online int
 	if err = st.db.QueryRow("SELECT count(*) FROM lksb_tasks WHERE NOT deleting AND node_id='b' AND state='starting'").Scan(&online); err != nil || online != 1 {
 		t.Fatal(online, err)
+	}
+}
+
+func TestFailedWarmBindRequiresAbsenceBeforeColdStart(t *testing.T) {
+	st := testStore(t)
+	ctx := t.Context()
+	var call int
+	node := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req command
+		if err := decode(r.Body, &req); err != nil {
+			t.Error(err)
+			return
+		}
+		call++
+		if req.Op != bindClaim || req.Task.Deleting != (call > 1) {
+			t.Errorf("unexpected bind call %d", call)
+		}
+		switch call {
+		case 1:
+			jsonReply(w, 200, observation{Error: "workspace unavailable"})
+		case 2:
+			jsonReply(w, 200, observation{State: taskstate.Running})
+		default:
+			jsonReply(w, 200, observation{State: taskstate.Absent})
+		}
+	}))
+	defer node.Close()
+	s := &server{store: st, clients: map[string]*http.Client{"a": node.Client()}, cfg: ServerConfig{Workers: map[string]string{"a": node.URL},
+		Templates: map[string]SandboxTemplate{"build": {Version: "1", TTLSeconds: 600, Spec: Spec{Storage: "nfs"}}}}}
+	if err := s.configurePools(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	claim := SandboxClaim{Template: "build", Workspace: "project"}
+	p := Principal{Tenant: "red", Owner: "alice"}
+	task, _, err := s.pools.claim(ctx, p, "same-request", claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.db.Exec("UPDATE lksb_tasks SET state='binding',node_id='a',provisioned=true WHERE id=$1", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	var expires time.Time
+	if err = st.db.QueryRow("UPDATE lksb_sandbox_claims SET warm=true WHERE sandbox_id=$1 RETURNING expires_at", task.ID).Scan(&expires); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		current, err := st.task(ctx, task.ID)
+		if err != nil || current.State != bindingState {
+			t.Fatalf("attempt %d placed before cleanup: %s %v", attempt, current.State, err)
+		}
+		err = s.reconcileClaim(ctx, current)
+		if (err != nil) != (attempt == 2) {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+	}
+	got, hot, err := s.pools.claim(ctx, p, "same-request", claim)
+	if err != nil || hot || got.ID != task.ID || got.State != taskstate.Queued || got.Node != "" || got.Provisioned {
+		t.Fatalf("cold fallback: %s hot=%v state=%s: %v", got.ID, hot, got.State, err)
+	}
+	var after time.Time
+	if err = st.db.QueryRow("SELECT expires_at FROM lksb_sandbox_claims WHERE sandbox_id=$1", got.ID).Scan(&after); err != nil || !expires.Equal(after) {
+		t.Fatalf("claim expiry changed: %v", err)
 	}
 }

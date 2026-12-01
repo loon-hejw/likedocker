@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/rpc"
 	"github.com/hejw/likedocker/internal/workspace"
+	"golang.org/x/sync/semaphore"
 )
 
 type remoteForkView struct {
@@ -30,7 +32,7 @@ func (v remoteForkView) fetch(ctx context.Context, part string, f *os.File) (str
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("fork export: worker HTTP %d", resp.StatusCode)
 	}
-	_, err = io.Copy(f, resp.Body)
+	err = filetree.CopyLimited(f, resp.Body, filetree.DefaultArchiveBytes)
 	return resp.Header.Get(rpc.BaseHeader), err
 }
 func (v remoteForkView) Export(ctx context.Context, f *os.File) (string, error) {
@@ -53,7 +55,15 @@ func (v remoteForkView) Install(ctx context.Context, f *os.File, rev string) err
 	return nil
 }
 
+// Reserve space for both the archives and their expanded working copies.
+var forkScratch = semaphore.NewWeighted(8 << 30)
+
 func (s *server) mergeRemote(ctx context.Context, w http.ResponseWriter, parent, child Task) error {
+	const scratch = 8 * filetree.DefaultArchiveBytes
+	if err := forkScratch.Acquire(ctx, scratch); err != nil {
+		return err
+	}
+	defer forkScratch.Release(scratch)
 	view := func(t Task) remoteForkView {
 		return remoteForkView{s.cfg.Workers[t.Node] + "/internal/fork-files/" + t.Spec.backend() + "/" + t.ID + "/", s.clients[t.Node]}
 	}
@@ -97,7 +107,7 @@ func serveForkFiles(w http.ResponseWriter, r *http.Request, view workspace.View,
 			return
 		}
 		defer f.Close()
-		if _, err = io.Copy(w, f); err != nil {
+		if err = filetree.CopyLimited(w, f, filetree.DefaultArchiveBytes); err != nil {
 			panic(http.ErrAbortHandler)
 		}
 	case "workspace":
@@ -117,12 +127,12 @@ func serveForkFiles(w http.ResponseWriter, r *http.Request, view workspace.View,
 				_, err = f.Seek(0, 0)
 			}
 			if err == nil {
-				if _, err = io.Copy(w, f); err != nil {
+				if err = filetree.CopyLimited(w, f, filetree.DefaultArchiveBytes); err != nil {
 					panic(http.ErrAbortHandler)
 				}
 			}
 		case http.MethodPut:
-			_, err = io.Copy(f, r.Body)
+			err = filetree.CopyLimited(f, r.Body, filetree.DefaultArchiveBytes)
 			if err == nil {
 				_, err = f.Seek(0, 0)
 			}
@@ -133,7 +143,11 @@ func serveForkFiles(w http.ResponseWriter, r *http.Request, view workspace.View,
 			err = errors.New("expected GET or PUT")
 		}
 		if err != nil {
-			http.Error(w, err.Error(), 500)
+			status := http.StatusInternalServerError
+			if errors.Is(err, filetree.ErrArchiveLimit) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, err.Error(), status)
 		}
 	default:
 		http.NotFound(w, r)

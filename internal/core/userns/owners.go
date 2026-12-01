@@ -3,9 +3,6 @@ package userns
 
 import "fmt"
 
-// ServiceUID owns data volumes created for locally managed isolated services.
-const ServiceUID = 65534
-
 const (
 	ImageBase  = 100000
 	ImageCount = 65536
@@ -14,11 +11,6 @@ const (
 
 func HostOwner(id, taskOwner int) (int, error) {
 	return mapOwner(id, TaskUID, taskOwner)
-}
-
-// ServiceOwner maps namespace root to nobody while preserving the image's other numeric IDs.
-func ServiceOwner(id, _ int) (int, error) {
-	return mapOwner(id, 0, ServiceUID)
 }
 
 func mapOwner(id, guestID, hostID int) (int, error) {

@@ -45,7 +45,7 @@ func MaskReadPaths(denied []string, workspaceAt string) error {
 	return nil
 }
 func mask(root int, name string) error {
-	fd, err := unix.Openat2(root, name, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS})
+	fd, err := unix.Openat2(root, name, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return errors.New("path must exist to install a Linux mount mask")

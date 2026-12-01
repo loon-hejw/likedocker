@@ -49,6 +49,16 @@ func TestWriterLockAndDurableOwnership(t *testing.T) {
 		second.Close()
 		t.Fatal("second writer acquired lock")
 	}
+	task.Binding = true
+	if e = save(d, task); e != nil {
+		t.Fatal(e)
+	}
+	lock.Close()
+	if _, f, e := s.claim(id); e == nil {
+		f.Close()
+		t.Fatal("consumed member was available to an ordinary writer")
+	}
+	task.Binding = false
 	task.State = "running"
 	task.Host = "node-a"
 	if e = save(d, task); e != nil {

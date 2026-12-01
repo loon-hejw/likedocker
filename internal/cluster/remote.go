@@ -181,6 +181,6 @@ func (c *Remote) RunJob(ctx context.Context, s driver.Spec, streams driver.JobIO
 	if err = c.wait(ctx, address, taskstate.Running); err != nil {
 		return -1, err
 	}
-	transport := rpc.StageClient{HTTP: c.http, URL: address + "/stage", Headers: c.headers, Delta: true}
+	transport := rpc.StageClient{HTTP: c.http, URL: address + "/stage", Headers: c.headers, Delta: true, MaxBytes: int64(t.Spec.Disk) << 30}
 	return transport.Run(ctx, stage, streams.WorkspaceDir, streams.Stdout, streams.Stderr)
 }

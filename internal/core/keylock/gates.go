@@ -1,4 +1,4 @@
-// Package keylock serializes work on individual keys.
+// Package keylock coordinates work on individual keys.
 package keylock
 
 import (
@@ -6,10 +6,10 @@ import (
 	"sync"
 )
 
-// A gate lives only while a call or waiter holds a reference to its sandbox.
 type gate struct {
-	token chan struct{}
-	users int
+	changed                        chan struct{}
+	users, readers, waitingWriters int
+	writer                         bool
 }
 
 // Gates can be used at its zero value.
@@ -18,41 +18,75 @@ type Gates struct {
 	entries map[string]*gate
 }
 
-// Enter acquires a key or returns false when the context ends or a nonblocking attempt fails.
+// Enter acquires exclusive access to a key.
 func (g *Gates) Enter(ctx context.Context, id string, wait bool) (func(), bool) {
+	return g.enter(ctx, id, wait, false)
+}
+
+// Shared readers can overlap. A queued writer takes priority over new readers.
+func (g *Gates) Shared(ctx context.Context, id string, wait bool) (func(), bool) {
+	return g.enter(ctx, id, wait, true)
+}
+
+func (g *Gates) enter(ctx context.Context, id string, wait, shared bool) (func(), bool) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.entries == nil {
 		g.entries = make(map[string]*gate)
 	}
 	e := g.entries[id]
 	if e == nil {
-		e = &gate{token: make(chan struct{}, 1)}
+		e = &gate{changed: make(chan struct{})}
 		g.entries[id] = e
 	}
 	e.users++
-	g.mu.Unlock()
-	drop := func() {
-		g.mu.Lock()
-		e.users--
-		if e.users == 0 {
-			delete(g.entries, id)
+	if !shared {
+		e.waitingWriters++
+	}
+	for ctx.Err() == nil {
+		if !e.writer && ((shared && e.waitingWriters == 0) || (!shared && e.readers == 0)) {
+			if shared {
+				e.readers++
+			} else {
+				e.waitingWriters--
+				e.writer = true
+			}
+			return func() {
+				g.mu.Lock()
+				defer g.mu.Unlock()
+				if shared {
+					e.readers--
+				} else {
+					e.writer = false
+				}
+				g.drop(id, e, true)
+			}, true
 		}
+		if !wait {
+			break
+		}
+		changed := e.changed
 		g.mu.Unlock()
-	}
-	if wait {
 		select {
-		case e.token <- struct{}{}:
+		case <-changed:
 		case <-ctx.Done():
-			drop()
-			return nil, false
 		}
-	} else {
-		select {
-		case e.token <- struct{}{}:
-		default:
-			drop()
-			return nil, false
-		}
+		g.mu.Lock()
 	}
-	return func() { <-e.token; drop() }, true
+	if !shared {
+		e.waitingWriters--
+	}
+	g.drop(id, e, !shared && wait)
+	return nil, false
+}
+
+// Called under mu. Wake waiters when a holder releases or a waiting writer leaves.
+func (g *Gates) drop(id string, e *gate, wake bool) {
+	e.users--
+	if e.users == 0 {
+		delete(g.entries, id)
+	} else if wake {
+		close(e.changed)
+		e.changed = make(chan struct{})
+	}
 }

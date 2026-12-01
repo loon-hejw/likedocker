@@ -4,6 +4,7 @@ import argparse
 import http.client
 import json
 import math
+import os
 import socket
 import statistics
 import subprocess
@@ -46,6 +47,8 @@ def measure(args, template, pid1):
         subprocess.run(["resize2fs", "-f", disk], check=True, stdout=subprocess.DEVNULL)
         sock = directory / "guest.sock"
         boot_args = "console=ttyS0 reboot=k panic=1 pci=off quiet random.trust_cpu=on"
+        if os.uname().machine == "aarch64":
+            boot_args = "keep_bootcon " + boot_args
         if pid1:
             boot_args += " init=/usr/local/bin/likedocker-guest"
         config = {"boot-source": {"kernel_image_path": str(args.kernel.resolve()), "boot_args": boot_args},
@@ -53,6 +56,16 @@ def measure(args, template, pid1):
                   "drives": [{"drive_id": "rootfs", "path_on_host": str(disk), "is_root_device": True,
                               "is_read_only": False, "cache_type": "Writeback"}],
                   "vsock": {"guest_cid": 3, "uds_path": str(sock)}}
+        if args.workload_image and pid1:
+            config["boot-source"]["boot_args"] += " likedocker.writable-root=1 likedocker.cache=vdc"
+            config["drives"].append({"drive_id": "workload", "path_on_host": str(args.workload_image.resolve()),
+                                     "is_root_device": False, "is_read_only": True})
+            scratch = directory / "cache.ext4"
+            with scratch.open("wb") as out:
+                out.truncate(64 << 20)
+            subprocess.run(["mkfs.ext4", "-q", "-F", scratch], check=True)
+            config["drives"].append({"drive_id": "dependencies", "path_on_host": str(scratch),
+                                     "is_root_device": False, "is_read_only": False})
         config_file = directory / "vm.json"
         config_file.write_text(json.dumps(config))
         samples = []
@@ -65,7 +78,7 @@ def measure(args, template, pid1):
                     try:
                         while True:
                             try:
-                                call(sock, {"op": "health"}, 0.15)
+                                health = call(sock, {"op": "health"}, 0.15)
                                 break
                             except (OSError, http.client.HTTPException):
                                 if vm.poll() is not None or time.monotonic() - started > 120:
@@ -77,7 +90,7 @@ def measure(args, template, pid1):
                             program = """from pathlib import Path as P
 import os, sys, time
 assert os.getuid() == 1000
-assert b'/usr/local/bin/likedocker-guest' in P('/proc/1/cmdline').read_bytes().split(bytes([0]))
+assert os.getpid() == 1
 assert P('/sys/fs/cgroup/cgroup.controllers').is_file()
 assert int(P('/sys/class/net/lo/flags').read_text(), 16) & 1
 marker = P("/workspace/.boot-test")
@@ -87,27 +100,30 @@ else:
     assert marker.read_text() == "persisted"
 child = os.fork()
 if child == 0:
-    if os.fork() == 0:
-        time.sleep(0.05)
     os._exit(0)
-os.waitpid(child, 0)
-time.sleep(0.2)
-for process in P("/proc").glob("[0-9]*/stat"):
-    try:
-        state, ppid, *_ = process.read_text().rsplit(")", 1)[1].split()
-    except FileNotFoundError:
-        continue
-    assert (state, ppid) != ("Z", "1"), process
+assert os.waitpid(child, 0)[1] == 0
 """
-                            result = call(sock, {"op": "exec", "args": ["python3", "-c", program, str(iteration)]}, 20)
+                            args_exec = ["python3", "-c", program, str(iteration)]
+                            if args.workload_image:
+                                assert health["stdout"] == "ready:oci:rw"
+                                shell = "echo sealed > /draft/marker" if iteration == 0 else 'read value < /draft/marker && test "$value" = sealed'
+                                args_exec = ["/bin/busybox", "sh", "-ec", shell]
+                            result = call(sock, {"op": "exec", "args": args_exec}, 20)
                             if result["exit_code"]:
                                 raise RuntimeError(result)
-                        call(sock, {"op": "shutdown"}, 30)
+                        receipt = call(sock, {"op": "shutdown"}, 30)
+                        if pid1 and receipt.get("stdout") != "sealed":
+                            raise RuntimeError("missing sealed disk receipt")
                         if vm.wait(timeout=30) != 0:
                             raise RuntimeError("VM did not shut down cleanly")
                     finally:
                         if vm.poll() is None:
                             vm.kill()
+            if iteration == 0 and args.clone_after_stop:
+                clone = directory / "child.ext4"
+                subprocess.run(["cp", "--reflink=auto", "--sparse=always", disk, clone], check=True)
+                config["drives"][0]["path_on_host"] = str(clone)
+                config_file.write_text(json.dumps(config))
         print(json.dumps({"template": str(template), "samples_ms": samples,
                           "median_ms": statistics.median(samples),
                           "p95_ms": sorted(samples)[math.ceil(len(samples) * 0.95) - 1]}), flush=True)
@@ -117,6 +133,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--workload-image", type=Path, help="OCI test drive containing /bin/busybox and a writable /draft directory")
+    parser.add_argument("--clone-after-stop", action="store_true", help="boot a fresh copy of the sealed disk on the second iteration")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--disk-gib", type=int, default=2)

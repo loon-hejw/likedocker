@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"reflect"
 	"time"
 
@@ -42,8 +42,7 @@ CREATE INDEX IF NOT EXISTS lksb_tasks_dispatch ON lksb_tasks(state,node_id,queue
 CREATE INDEX IF NOT EXISTS lksb_tasks_owner ON lksb_tasks(tenant,owner,created);
 `
 
-// One control service owns reconciliation for a schema. A separate transaction
-// lock makes quota checks and placement atomic even across concurrent HTTP calls.
+// One control service owns reconciliation for a schema.
 func leader(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -62,19 +61,13 @@ func leader(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
 }
 
 func transaction(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	begin := time.Now()
-	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext(current_database() || current_schema()), 19022)"); err != nil {
-		tx.Rollback()
-		return nil, err
-	}
-	if pilotEnabled {
-		log.Printf("pilot_advisory_acquire_us=%d", time.Since(begin).Microseconds())
-	}
-	return tx, nil
+	return db.BeginTx(ctx, nil)
+}
+
+// Lock each admission or capacity decision in the schema where its rows live.
+func lockScope(ctx context.Context, tx *sql.Tx, scope string) error {
+	_, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext(current_database() || current_schema()), hashtext($1))", scope)
+	return err
 }
 
 const reserved = `('forking','binding','starting','running','executing','stopping','recovery')`
@@ -97,6 +90,7 @@ func scanTask(row scanner) (Task, error) {
 }
 
 type store struct {
+	changed func()
 	db      *sql.DB
 	limits  Limits
 	workers []string
@@ -106,6 +100,14 @@ func (s store) admit(ctx context.Context, tx *sql.Tx, p Principal) error {
 	return s.admitFor(ctx, tx, p, true)
 }
 func (s store) admitFor(ctx context.Context, tx *sql.Tx, p Principal, enqueue bool) error {
+	if err := lockScope(ctx, tx, "tenant/"+p.Tenant); err != nil {
+		return err
+	}
+	if enqueue {
+		if err := lockScope(ctx, tx, "queue/admission"); err != nil {
+			return err
+		}
+	}
 	var tenant, owner, queued int
 	err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE tenant=$1),count(*) FILTER(WHERE tenant=$1 AND owner=$2),
 	count(*) FILTER(WHERE state='queued' AND tenant<>'@likedocker-warm-pool') FROM lksb_tasks WHERE state IN `+reserved+` OR state='queued'`, p.Tenant, p.Owner).Scan(&tenant, &owner, &queued)
@@ -127,6 +129,9 @@ func (s store) submit(ctx context.Context, p Principal, key string, spec Spec) (
 		return Task{}, err
 	}
 	defer tx.Rollback()
+	if err = lockScope(ctx, tx, "tenant/"+p.Tenant); err != nil {
+		return Task{}, err
+	}
 	prev, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM lksb_tasks WHERE tenant=$1 AND owner=$2 AND request_key=$3", p.Tenant, p.Owner, key))
 	if err == nil {
 		if !reflect.DeepEqual(prev.Spec, spec) {
@@ -244,7 +249,18 @@ ORDER BY (q.tenant='@likedocker-warm-pool'), turn.dispatched NULLS FIRST, q.queu
          (n.id = q.node_id) ASC, used.mem, n.id
 LIMIT 1`
 
+var errPlacementChanged = errors.New("placement changed while waiting for the worker")
+
 func (s store) place(ctx context.Context) (bool, error) {
+	for {
+		placed, err := s.tryPlacement(ctx)
+		if err != errPlacementChanged {
+			return placed, err
+		}
+	}
+}
+
+func (s store) tryPlacement(ctx context.Context) (bool, error) {
 	tx, err := transaction(ctx, s.db)
 	if err != nil {
 		return false, err
@@ -258,13 +274,29 @@ func (s store) place(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if err = lockScope(ctx, tx, "node/"+node); err != nil {
+		return false, err
+	}
+	var selectedNode string
+	err = tx.QueryRowContext(ctx, placementQuery, pq.Array(s.workers), offlineAfter.Seconds()).Scan(&id, &tenant, &selectedNode, &arch, &kernel, &template)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if selectedNode != node {
+		return false, errPlacementChanged
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE lksb_tasks SET state='starting',node_id=$2,arch=$3,kernel=$4,template=$5,
 	placed=clock_timestamp(),ready=NULL,first_exec=NULL,failure='' WHERE id=$1 AND state='queued'`, id, node, arch, kernel, template)
 	if err != nil {
 		return false, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return false, nil
+	if n, e := res.RowsAffected(); e != nil {
+		return false, e
+	} else if n == 0 {
+		return false, errPlacementChanged
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO lksb_task_holders(task_id,node_id)
 	SELECT id,$2 FROM lksb_tasks WHERE id=$1 AND spec->>'driver' IN ('container','native')
@@ -284,6 +316,11 @@ func (s store) action(ctx context.Context, p Principal, id, op string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if op == opStart {
+		if err = lockScope(ctx, tx, "tenant/"+p.Tenant); err != nil {
+			return err
+		}
+	}
 	t, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM lksb_tasks WHERE id=$1 AND tenant=$2 AND owner=$3 FOR UPDATE", id, p.Tenant, p.Owner))
 	if errors.Is(err, sql.ErrNoRows) {
 		return taskProblem(missing, "sandbox not found")
@@ -371,7 +408,10 @@ func (s store) transition(ctx context.Context, t Task, next, reason string) erro
 			return errors.New("sandbox assignment changed during reconciliation")
 		}
 		if err == nil {
-			log.Printf("tenant=%s owner=%s sandbox=%s node=%s state=%s->%s", t.Tenant, t.Owner, t.ID, t.Node, t.State, next)
+			if s.changed != nil {
+				s.changed()
+			}
+			slog.InfoContext(ctx, "sandbox transition", "tenant", t.Tenant, "owner", t.Owner, "sandbox", t.ID, "node", t.Node, "from", t.State, "to", next)
 		}
 	}
 	return err
@@ -413,6 +453,18 @@ func (s store) ackCleanup(ctx context.Context, id, node, op string) error {
 	}
 	_, err := s.db.ExecContext(ctx, "DELETE FROM lksb_task_holders WHERE task_id=$1 AND node_id=$2", id, node)
 	return err
+}
+
+// Wake at TTL and idle deadlines even on a quiet cluster.
+func (s store) nextDeadline(ctx context.Context) (time.Duration, error) {
+	var seconds float64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(EXTRACT(epoch FROM MIN(deadline)-now()),15)::double precision
+		FROM (SELECT LEAST(t.expires_at,c.expires_at,
+		  CASE WHEN $1>0 AND t.state='running' AND t.tenant<>'@likedocker-warm-pool'
+		       THEN t.last_used + $1*interval '1 second' END) AS deadline
+		  FROM lksb_tasks t LEFT JOIN lksb_sandbox_claims c ON t.id=c.sandbox_id
+		  WHERE NOT t.deleting AND t.state<>'deleted') deadlines WHERE deadline>now()`, s.limits.IdleSeconds).Scan(&seconds)
+	return time.Duration(seconds * float64(time.Second)), err
 }
 
 func (s store) due(ctx context.Context) ([]string, error) {

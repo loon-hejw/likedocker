@@ -16,6 +16,19 @@ func ApplyPolicy(s *Spec) error {
 	if err := p.Normalize(); err != nil {
 		return err
 	}
+	if s.Driver == Container || s.Driver == MicroVM {
+		var caches []string
+		for _, c := range s.CacheMounts {
+			caches = append(caches, c.Target())
+		}
+		alias := ""
+		if s.Mode == ModeJob {
+			alias = s.WorkingDir
+		}
+		if err := p.ValidateMasks(s.WritableRoot, alias, caches); err != nil {
+			return err
+		}
+	}
 	if s.Mode == ModeService || s.Privileged || s.Network == NetBridge {
 		return errors.New("sandbox policy requires an isolated session or job")
 	}

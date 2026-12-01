@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -21,18 +22,26 @@ func Pack(output io.Writer, dir, identity string) error {
 
 // PackFiltered skips entire private subtrees before opening their contents.
 func PackFiltered(output io.Writer, dir, identity string, skip func(string) bool) error {
-	return pack(output, dir, identity, skip, "", false)
+	return pack(output, dir, identity, skip, "", false, 0)
 }
 
 // PackWithComment stores trusted session metadata outside the task's file tree.
 func PackWithComment(output io.Writer, dir, identity, comment string) error {
-	return pack(output, dir, identity, nil, comment, false)
+	return pack(output, dir, identity, nil, comment, false, 0)
 }
 
-func pack(output io.Writer, dir, identity string, skip func(string) bool, comment string, private bool) error {
+func pack(output io.Writer, dir, identity string, skip func(string) bool, comment string, private bool, limit int64) error {
+	if limit > 0 {
+		output = &budgetWriter{output, limit}
+	}
 	gz := gzip.NewWriter(output)
 	gz.Comment = comment
-	tw := tar.NewWriter(gz)
+	var expanded io.Writer = gz
+	if limit > 0 {
+		expanded = &budgetWriter{gz, limit}
+	}
+	tw := tar.NewWriter(expanded)
+	count := 0
 	if err := tw.WriteHeader(&tar.Header{Name: "runtime", Mode: 0600, Size: int64(len(identity))}); err != nil {
 		return err
 	}
@@ -45,7 +54,11 @@ func pack(output io.Writer, dir, identity string, skip func(string) bool, commen
 	}
 	defer root.Close()
 	links := map[string]string{}
-	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+	source := root.FS()
+	if limit > 0 {
+		source = &archiveFS{FS: source, remaining: MaxArchiveEntries}
+	}
+	err = fs.WalkDir(source, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || name == "." {
 			return err
 		}
@@ -54,6 +67,10 @@ func pack(output io.Writer, dir, identity string, skip func(string) bool, commen
 				return fs.SkipDir
 			}
 			return nil
+		}
+		count++
+		if limit > 0 && count > MaxArchiveEntries {
+			return ErrArchiveLimit
 		}
 		info, err := entry.Info()
 		if err != nil {
@@ -106,6 +123,41 @@ func pack(output io.Writer, dir, identity string, skip func(string) bool, commen
 	return errors.Join(err, tw.Close(), gz.Close())
 }
 
+// fs.WalkDir normally reads an entire directory before invoking its callback.
+type archiveFS struct {
+	fs.FS
+	remaining int
+}
+
+func (a *archiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	f, err := a.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	d, ok := f.(fs.ReadDirFile)
+	if !ok {
+		return nil, errors.New("cannot read archive directory")
+	}
+	var entries []fs.DirEntry
+	for {
+		batch, err := d.ReadDir(128)
+		if len(batch) > a.remaining {
+			return nil, ErrArchiveLimit
+		}
+		a.remaining -= len(batch)
+		entries = append(entries, batch...)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, nil
+}
+
 func localLink(name, target string) bool {
 	return target != "" && !path.IsAbs(target) && filepath.IsLocal(path.Join(path.Dir(name), target))
 }
@@ -113,6 +165,40 @@ func localLink(name, target string) bool {
 // Unpack only writes into a new, private directory. Publish it after gzip integrity checks.
 func Unpack(input io.Reader, dir, identity string) error {
 	return UnpackLimited(input, dir, identity, 0)
+}
+
+const MaxArchiveEntries = 100_000
+const DefaultArchiveBytes int64 = 1 << 30
+
+// PackLimited caps the wire data, expanded tar and entry count during export.
+func PackLimited(out io.Writer, dir, identity string, skip func(string) bool, limit int64) error {
+	if limit <= 0 {
+		return ErrArchiveLimit
+	}
+	return pack(out, dir, identity, skip, "", false, limit)
+}
+
+type budgetWriter struct {
+	w    io.Writer
+	left int64
+}
+
+func (b *budgetWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > b.left {
+		return 0, ErrArchiveLimit
+	}
+	n, err := b.w.Write(p)
+	b.left -= int64(n)
+	return n, err
+}
+
+// CopyLimited probes at the boundary without writing the excess byte.
+func CopyLimited(dst io.Writer, src io.Reader, limit int64) error {
+	if limit <= 0 {
+		return ErrArchiveLimit
+	}
+	_, err := io.Copy(dst, &archiveBudget{src, limit})
+	return err
 }
 
 var ErrArchiveLimit = errors.New("workspace exceeds disk allowance")
@@ -171,6 +257,8 @@ func unpack(input io.Reader, dir, identity string, limit int64, comment *string,
 	}
 	var directories []directory
 	remainingFiles := limit
+	entries := 0
+	paths := map[string]struct{}{}
 	for {
 		h, err = tr.Next()
 		if err == io.EOF {
@@ -182,6 +270,21 @@ func unpack(input io.Reader, dir, identity string, limit int64, comment *string,
 		name, ok := strings.CutPrefix(h.Name, "workspace/")
 		if !ok || name == "." || !fs.ValidPath(name) {
 			return fmt.Errorf("invalid snapshot path %q", h.Name)
+		}
+		if limit > 0 {
+			entries++
+			if entries > MaxArchiveEntries || len(name) > 4095 {
+				return ErrArchiveLimit
+			}
+			for component := name; component != "."; component = path.Dir(component) {
+				if _, ok := paths[component]; ok {
+					break
+				}
+				if len(paths) >= MaxArchiveEntries {
+					return ErrArchiveLimit
+				}
+				paths[component] = struct{}{}
+			}
 		}
 		upper := private && (name == "upper" || strings.HasPrefix(name, "upper/"))
 		if upper {
@@ -313,7 +416,7 @@ func (b *archiveBudget) Read(p []byte) (int, error) {
 // Private OCI snapshots include the overlay layer and home alongside the
 // workspace. Mount scratch directories are recreated on the destination.
 func PackPrivate(w io.Writer, dir, identity, comment string) error {
-	return pack(w, dir, identity, func(name string) bool { return name == "tmp" || name == "work" }, comment, true)
+	return pack(w, dir, identity, func(name string) bool { return name == "tmp" || name == "work" }, comment, true, 0)
 }
 func UnpackPrivate(r io.Reader, dir, identity string) (string, error) {
 	var comment string

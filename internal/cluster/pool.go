@@ -104,7 +104,7 @@ func (s *server) configurePools(ctx context.Context, st store) error {
 	return nil
 }
 
-const expiredClaim = `c.expires_at<=now() OR ($1>0 AND t.state='running' AND t.last_used<now()-$1*interval '1 second')`
+const expiredClaim = `LEAST(t.expires_at,c.expires_at)<=now() OR (c.sandbox_id IS NOT NULL AND $1>0 AND t.state='running' AND t.last_used<now()-$1*interval '1 second')`
 
 func (m *poolManager) maintain(ctx context.Context) error {
 	// Retire expired claims plus members of removed, resized or replaced templates.
@@ -121,7 +121,7 @@ func (m *poolManager) maintain(ctx context.Context) error {
  SELECT t.id,t.tenant,t.owner,false FROM indexed i JOIN lksb_tasks t ON t.id=i.sandbox_id
  WHERE i.wanted IS DISTINCT FROM i.version OR i.pos>i.replicas OR t.state IN ('stopped','completed','failed')
  UNION ALL
- SELECT t.id,t.tenant,t.owner,true FROM lksb_sandbox_claims c JOIN lksb_tasks t ON t.id=c.sandbox_id
+ SELECT t.id,t.tenant,t.owner,true FROM lksb_tasks t LEFT JOIN lksb_sandbox_claims c ON t.id=c.sandbox_id
  WHERE NOT t.deleting AND t.state<>'deleted' AND
  (`+expiredClaim+`)`,
 		m.store.limits.IdleSeconds, pq.Array(m.store.workers), offlineAfter.Seconds())
@@ -153,7 +153,7 @@ func (m *poolManager) maintain(ctx context.Context) error {
 		expired := true
 		if v.claim {
 			// An exec may have finished between the candidate query and acquiring its gate.
-			err = m.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM lksb_sandbox_claims c JOIN lksb_tasks t ON t.id=c.sandbox_id
+			err = m.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM lksb_tasks t LEFT JOIN lksb_sandbox_claims c ON t.id=c.sandbox_id
 			WHERE t.id=$2 AND NOT t.deleting AND (`+expiredClaim+`))`, m.store.limits.IdleSeconds, v.id).Scan(&expired)
 		}
 		if err == nil && expired {
@@ -178,17 +178,27 @@ func (m *poolManager) maintain(ctx context.Context) error {
 
 func (m *poolManager) refill(ctx context.Context, name string, p SandboxWarmPool) error {
 	t := m.templates[p.Template]
+	const countMembers = `SELECT count(*) FROM lksb_warm_members m JOIN lksb_tasks t ON t.id=m.sandbox_id
+ LEFT JOIN lksb_nodes n ON n.id=t.node_id
+ WHERE m.pool_name=$1 AND m.version=$2 AND NOT t.deleting AND (t.state='queued' OR (
+ t.state IN ('starting','running') AND n.id=ANY($3) AND n.seen>now()-$4*interval '1 second'))`
+	args := []any{name, t.Version, pq.Array(m.store.workers), offlineAfter.Seconds()}
+	var n int
+	if err := m.store.db.QueryRowContext(ctx, countMembers, args...).Scan(&n); err != nil {
+		return err
+	}
+	if n >= p.Replicas {
+		return nil
+	}
 	tx, err := transaction(ctx, m.store.db)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var n int
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM lksb_warm_members m JOIN lksb_tasks t ON t.id=m.sandbox_id
- LEFT JOIN lksb_nodes n ON n.id=t.node_id
- WHERE m.pool_name=$1 AND m.version=$2 AND NOT t.deleting AND (t.state='queued' OR (
- t.state IN ('starting','running') AND n.id=ANY($3) AND n.seen>now()-$4*interval '1 second'))`,
-		name, t.Version, pq.Array(m.store.workers), offlineAfter.Seconds()).Scan(&n)
+	if err = lockScope(ctx, tx, "pool/"+name); err != nil {
+		return err
+	}
+	err = tx.QueryRowContext(ctx, countMembers, args...).Scan(&n)
 	if err != nil {
 		return err
 	}
@@ -234,6 +244,9 @@ func (m *poolManager) claim(ctx context.Context, p Principal, key string, req Sa
 		return Task{}, false, err
 	}
 	defer tx.Rollback()
+	if err = lockScope(ctx, tx, "tenant/"+p.Tenant); err != nil {
+		return Task{}, false, err
+	}
 	var claimed, name, workspace string
 	var hot bool
 	err = tx.QueryRowContext(ctx, "SELECT sandbox_id,template_name,workspace_id,warm FROM lksb_sandbox_claims WHERE tenant=$1 AND owner=$2 AND request_key=$3", p.Tenant, p.Owner, key).Scan(&claimed, &name, &workspace, &hot)
@@ -252,6 +265,9 @@ func (m *poolManager) claim(ctx context.Context, p Principal, key string, req Sa
 		return Task{}, false, taskProblem(missing, "unknown sandbox template")
 	}
 	spec := t.Spec
+	if err := p.cachePermission(spec); err != nil {
+		return Task{}, false, err
+	}
 	if req.Workspace != "" {
 		spec.Workspace = req.Workspace
 	}
@@ -301,6 +317,9 @@ func (m *poolManager) claim(ctx context.Context, p Principal, key string, req Sa
  VALUES($1,$2,$3,$4,$5,$6,$7,CASE WHEN $8::int>0 THEN now()+$8*interval '1 second' END)`, claimed, p.Tenant, p.Owner, key, req.Template, req.Workspace, hot, t.TTLSeconds); err != nil {
 		return Task{}, false, err
 	}
+	if _, err = tx.ExecContext(ctx, "UPDATE lksb_tasks SET expires_at=(SELECT expires_at FROM lksb_sandbox_claims WHERE sandbox_id=$1) WHERE id=$1", claimed); err != nil {
+		return Task{}, false, err
+	}
 	result, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM lksb_tasks WHERE id=$1", claimed))
 	if err != nil {
 		return Task{}, false, err
@@ -338,6 +357,9 @@ func (s *server) submitClaim(w http.ResponseWriter, r *http.Request, p Principal
 		if err != nil {
 			return err
 		}
+	}
+	if t.State == taskstate.Queued || t.Failure != "" {
+		hot = false
 	}
 	w.Header().Set("Location", "/v1/sandboxes/"+t.ID)
 	if hot {
@@ -389,7 +411,18 @@ func (s *server) reconcileClaim(ctx context.Context, t Task) error {
 		if t.Deleting {
 			return s.store.transition(ctx, t, taskstate.Deleted, "")
 		}
-		return s.store.transition(ctx, t, taskstate.Failed, t.Failure)
+		tx, err := transaction(ctx, s.pools.store.db)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err = tx.ExecContext(ctx, "UPDATE lksb_tasks SET state='queued',queued=now(),node_id='',failure='',provisioned=false,ready=NULL WHERE id=$1 AND state='binding' AND NOT deleting", t.ID); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE lksb_sandbox_claims SET warm=false WHERE sandbox_id=$1", t.ID); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	if o.Error != "" {
 		_, err = s.pools.store.db.ExecContext(ctx, "UPDATE lksb_tasks SET failure=$2 WHERE id=$1 AND state='binding'", t.ID, o.Error)

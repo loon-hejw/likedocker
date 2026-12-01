@@ -58,7 +58,20 @@ func InitMain() error {
 			return fmt.Errorf("mount container filesystems: %w", err)
 		}
 		if os.Getenv("LIKEDOCKER_RESTRICTED") == "1" {
+			if err := os.MkdirAll("/dev", 0755); err != nil {
+				return err
+			}
+			dev, err := os.Lstat("/dev")
+			if err != nil || !dev.IsDir() {
+				return fmt.Errorf("expected an image directory at /dev")
+			}
 			if err := unix.Mount("tmpfs", "/dev", "tmpfs", unix.MS_NOSUID|unix.MS_NOEXEC, "mode=0755,size=1m"); err != nil {
+				return err
+			}
+			if err := os.Mkdir("/dev/shm", 0755); err != nil {
+				return err
+			}
+			if err := unix.Mount("tmpfs", "/dev/shm", "tmpfs", unix.MS_NOEXEC|unix.MS_NOSUID|unix.MS_NODEV, "mode=1777,size=64m"); err != nil {
 				return err
 			}
 			if err := unix.MountSetattr(unix.AT_FDCWD, "/sys", 0, &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_RDONLY | unix.MOUNT_ATTR_NODEV | unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NOEXEC}); err != nil {
@@ -166,12 +179,23 @@ func openVolumeTarget(rootfs, target string) (*os.File, error) {
 }
 
 func bindVolumes(rootfs string, mounts []volume.Mount) error {
+	var ns *os.File
 	for _, m := range mounts {
 		target, err := openVolumeTarget(rootfs, m.Target)
 		if err != nil {
 			return err
 		}
-		err = unix.Mount(m.Source, fmt.Sprintf("/proc/self/fd/%d", target.Fd()), "", unix.MS_BIND|unix.MS_REC, "")
+		if m.Named && os.Getenv("LIKEDOCKER_RESTRICTED") == "1" {
+			if ns == nil {
+				// FDs 3 and 4 carry startup synchronization. The parent
+				// creates fd 5 while /proc still addresses host PIDs.
+				ns = os.NewFile(5, "volume user namespace")
+				defer ns.Close()
+			}
+			err = bindMappedVolume(m.Source, target, ns)
+		} else {
+			err = unix.Mount(m.Source, fmt.Sprintf("/proc/self/fd/%d", target.Fd()), "", unix.MS_BIND|unix.MS_REC, "")
+		}
 		target.Close()
 		if err != nil {
 			return fmt.Errorf("bind mount %s: %w", m.Target, err)

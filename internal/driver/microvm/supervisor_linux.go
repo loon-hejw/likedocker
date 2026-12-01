@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"syscall"
@@ -68,6 +69,9 @@ func (c Config) Start(id string) error {
 		return err
 	}
 	s.Close()
+	if t.Binding {
+		return errors.New("warm member is being consumed")
+	}
 	if t.ClusterManaged {
 		return c.launch(t.Storage, id, 0)
 	}
@@ -79,15 +83,16 @@ func (c Config) Start(id string) error {
 }
 
 type supervisor struct {
-	config  Config
-	store   *Store
-	task    Task
-	machine *machine
-	uid     int
-	local   string
-	ready   *os.File
-	reply   chan error
-	admin   *http.Server
+	retireWarm bool
+	config     Config
+	store      *Store
+	task       Task
+	machine    *machine
+	uid        int
+	local      string
+	ready      *os.File
+	reply      chan error
+	admin      *http.Server
 }
 
 func (c Config) Supervise(profile, id string, uid int, ready *os.File) error {
@@ -127,19 +132,28 @@ func (s *supervisor) claimAndRun(profile, id string) error {
 		return err
 	}
 	defer store.Close()
-	task, lock, err := store.claim(id)
+	task, lock, err := store.claimWriter(id, true)
 	if err != nil {
 		return err
 	}
 	s.store = store
 	s.task = task
+	s.retireWarm = task.Binding
 	err = s.run(profile)
+	if s.retireWarm {
+		return errors.Join(err, store.retire(id, lock))
+	}
 	// Reporting the stop acknowledges both the durable manifest and release of the remote writer.
 	return errors.Join(err, lock.Close())
 }
 
 func (s *supervisor) run(profile string) error {
 	t := s.task
+	if t.Spec != nil {
+		if err := t.Spec.CheckPolicy(); err != nil {
+			return err
+		}
+	}
 	if t.Storage != profile {
 		return errors.New("storage profile mismatch")
 	}
@@ -221,7 +235,10 @@ func (s *supervisor) serve() error {
 			return fmt.Errorf("configure guest policy: %w", err)
 		}
 	}
-	tools, err := s.startTools()
+	startCtx, startCancel := context.WithTimeout(context.Background(), toolDrainTimeout)
+	initial := *s
+	tools, err := initial.startTools(startCtx)
+	startCancel()
 	if err != nil {
 		return err
 	}
@@ -237,7 +254,8 @@ func (s *supervisor) serve() error {
 	defer close(closing)
 	bindings := make(chan bindingRequest)
 	control := claimAdmin(stopHandler(stops, closing), bindings, closing)
-	install := s.withBranchLease(func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+	adminOps := &toolServer{}
+	install := adminOps.handler(s.withBranchLease(func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
 		if !m.install {
 			return rpc.Result{}, errors.New("package installation is disabled")
 		}
@@ -245,7 +263,7 @@ func (s *supervisor) serve() error {
 			return rpc.Result{}, err
 		}
 		return m.guest.Call(ctx, rpc.Request{Op: rpc.OpInstall, Args: r.Args})
-	})
+	}))
 	s.admin = rpc.Serve(ctrl, func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
 		if r.Op == rpc.OpInstall {
 			return install(ctx, r)
@@ -253,21 +271,37 @@ func (s *supervisor) serve() error {
 		return control(ctx, r)
 	}, http.HandlerFunc(s.branchWorkspace))
 	s.task.State = taskstate.Running
+	s.task.Binding = false
 	if err = save(s.store.task(s.task.ID), s.task); err != nil {
+		s.task.Binding = s.retireWarm
 		return err
 	}
+	s.retireWarm = false
 	s.notify("")
 	for {
 		select {
 		case req := <-bindings:
-			req.reply <- s.bindTools(req.spec, &tools)
+			if !s.task.ClusterManaged || s.task.Spec == nil || !reflect.DeepEqual(*s.task.Spec, req.spec.WarmSource()) {
+				req.reply <- errors.New("warm disk assignment changed")
+				continue
+			}
+			fresh, err := s.bindTools(req, tools, stops)
+			req.reply <- err
+			if err != nil {
+				s.retireWarm = true
+				return errors.Join(err, m.stop())
+			}
+			tools = fresh
 		case s.reply = <-stops:
-			if s.task.Workspace != nil || s.task.ClusterManaged {
-				if err := tools.drain(toolDrainTimeout); err != nil {
-					return fmt.Errorf("drain tools: %w", err)
-				}
-			} else {
-				tools.close()
+			ctx, cancel := context.WithTimeout(context.Background(), toolDrainTimeout)
+			defer cancel()
+			adminOps.stopAccepting()
+			tools.stopAccepting()
+			if err := adminOps.drainContext(ctx); err != nil {
+				return fmt.Errorf("drain package operations: %w", err)
+			}
+			if err := tools.drainContext(ctx); err != nil {
+				return fmt.Errorf("drain tools: %w", err)
 			}
 			return m.stop()
 		case <-m.done:
