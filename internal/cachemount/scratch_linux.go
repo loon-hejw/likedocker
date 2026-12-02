@@ -50,8 +50,7 @@ func mountScratch(ctx context.Context, dir, target string, plan DiskPlan) (func(
 	if err = errors.Join(f.Truncate(bytes), f.Close()); err != nil {
 		return nil, err
 	}
-	rootOwner := fmt.Sprintf("root_owner=%d:%d", os.Geteuid(), os.Getegid())
-	if out, err := exec.CommandContext(ctx, "mke2fs", "-E", rootOwner, "-q", "-t", "ext4", "-m", "0", "-N", strconv.FormatInt(plan.Inodes, 10), "-b", "4096", "-F", image).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "mke2fs", plan.Ext4Args(image, os.Geteuid(), os.Getegid())...).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("create bounded cache disk: %w: %s", err, out)
 	}
 	if os.Geteuid() != 0 {
@@ -65,6 +64,20 @@ func mountScratch(ctx context.Context, dir, target string, plan DiskPlan) (func(
 		return nil, errors.Join(err, recoverScratch(dir))
 	}
 	return func() error { return recoverScratch(dir) }, nil
+}
+
+// Ext4Args sizes the block groups so their inode bitmaps cover every planned entry.
+func (plan DiskPlan) Ext4Args(image string, uid, gid int) []string {
+	const blockSize = 4096
+	const bitmapBits = blockSize * 8
+	groups := (plan.Inodes + bitmapBits - 1) / bitmapBits
+	blocksPerGroup := int64(bitmapBits)
+	for blocksPerGroup > 256 && plan.ImageBytes/blockSize < groups*blocksPerGroup {
+		blocksPerGroup /= 2
+	}
+	return []string{"-q", "-t", "ext4", "-F", "-m", "0", "-b", "4096",
+		"-g", strconv.FormatInt(blocksPerGroup, 10), "-N", strconv.FormatInt(plan.Inodes, 10),
+		"-E", fmt.Sprintf("root_owner=%d:%d", uid, gid), image}
 }
 
 // CheckCapacity verifies the usable filesystem after formatting and mounting.

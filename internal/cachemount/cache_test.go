@@ -112,6 +112,61 @@ func TestOverwrittenGenerationAndCleanup(t *testing.T) {
 	}
 }
 
+func TestFailedBatchKeepsBothHeads(t *testing.T) {
+	for _, failure := range []string{"pack", "switch"} {
+		t.Run(failure, func(t *testing.T) {
+			s := &Set{EntryBytes: 1 << 20, digest: func(string) (string, error) { return "lock", nil }}
+			for _, tool := range []string{"npm", "pip"} {
+				e := Lease{Mount: Mount{Tool: tool, Mode: "locked", Lockfile: tool}, key: t.TempDir(), Dir: t.TempDir(), digest: "lock"}
+				s.Entries = append(s.Entries, e)
+			}
+			if err := s.Publish(); err != nil {
+				t.Fatal(err)
+			}
+			var heads []string
+			for _, e := range s.Entries {
+				b, err := os.ReadFile(filepath.Join(e.key, "head"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				heads = append(heads, string(b))
+				if err = os.WriteFile(filepath.Join(e.Dir, "package"), []byte("changed"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			second := s.Entries[1]
+			if failure == "pack" {
+				if err := os.Truncate(filepath.Join(second.Dir, "package"), s.EntryBytes+1); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Inject a failed second rename after preparation and the final digest check.
+				s.digest = func(name string) (string, error) {
+					if name == second.Lockfile {
+						files, err := filepath.Glob(filepath.Join(second.key, ".publish-*", "next"))
+						if err != nil {
+							return "", err
+						}
+						if len(files) == 1 {
+							return "lock", os.Remove(files[0])
+						}
+					}
+					return "lock", nil
+				}
+			}
+			if err := s.Publish(); err == nil {
+				t.Fatal("expected publication error")
+			}
+			for i, e := range s.Entries {
+				b, err := os.ReadFile(filepath.Join(e.key, "head"))
+				if err != nil || string(b) != heads[i] {
+					t.Fatalf("%s head changed: %s %v", e.Tool, b, err)
+				}
+			}
+		})
+	}
+}
+
 func TestMountedCacheCapacity(t *testing.T) {
 	if os.Getenv("LIKEDOCKER_TEST_CACHE_MOUNT") == "" {
 		t.Skip("requires a configured host cache filesystem")

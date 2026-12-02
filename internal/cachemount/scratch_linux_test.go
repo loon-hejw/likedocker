@@ -13,21 +13,29 @@ func TestFormattedDiskFitsCacheMounts(t *testing.T) {
 	var mounts []Mount
 	for _, tool := range []string{"pip", "npm", "gomod"} {
 		mounts = append(mounts, Mount{Tool: tool, Mode: "locked"})
-		p, err := Plan(mounts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dir := t.TempDir()
-		tree := filepath.Join(dir, "tree")
-		if err := os.Mkdir(tree, 0700); err != nil {
-			t.Fatal(err)
-		}
-		cleanup, err := mountScratch(t.Context(), dir, tree, p)
-		if err != nil {
-			t.Fatalf("%d mounts: %v", len(mounts), err)
-		}
-		if err := cleanup(); err != nil {
-			t.Fatal(err)
-		}
+		t.Run(tool, func(t *testing.T) {
+			if len(mounts) == 1 {
+				t.Setenv("LIKEDOCKER_CACHE_ENTRY_BYTES", "134217728")
+			}
+			if len(mounts) == 3 {
+				t.Setenv("LIKEDOCKER_CACHE_TENANT_BYTES", "2147483648")
+			}
+			p, err := Plan(mounts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			tree := filepath.Join(dir, "tree")
+			if err := os.Mkdir(tree, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cleanup, err := mountScratch(t.Context(), dir, tree, p)
+			if err != nil {
+				t.Fatalf("%d mounts: %v", len(mounts), err)
+			}
+			if err := cleanup(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

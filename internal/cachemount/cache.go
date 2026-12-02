@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -353,50 +354,138 @@ func (s *Set) CheckLockfiles() error {
 	return nil
 }
 
-func (s *Set) Publish() error {
-	if err := s.CheckLockfiles(); err != nil {
+// Publish prepares every locked generation while all writer leases are held.
+// The previous heads and archives remain available until every switch is durable.
+func (s *Set) Publish() (err error) {
+	var batch []*cacheUpdate
+	defer func() {
+		for i := len(batch) - 1; i >= 0; i-- {
+			u := batch[i]
+			if err != nil && u.switched {
+				if e := u.restoreHead(); e != nil {
+					err = errors.Join(err, fmt.Errorf("restore cache head in %s: %w", u.stage, e))
+					continue // retain both versions for recovery
+				}
+			}
+			if err != nil && u.created {
+				err = errors.Join(err, os.Remove(u.archive))
+			}
+			if e := os.RemoveAll(u.stage); e != nil {
+				slog.Warn("remove cache publication staging", "path", u.stage, "error", e)
+			}
+		}
+	}()
+	if err = s.CheckLockfiles(); err != nil {
 		return err
 	}
 	for _, entry := range s.Entries {
-		if entry.Mode == "locked" {
-			if err := entry.publish(s.EntryBytes); err != nil {
-				return err
-			}
+		if entry.Mode != "locked" {
+			continue
+		}
+		stage, e := os.MkdirTemp(entry.key, ".publish-")
+		if e != nil {
+			return e
+		}
+		u := &cacheUpdate{key: entry.key, stage: stage}
+		batch = append(batch, u)
+		if err = u.prepare(entry.Dir, s.EntryBytes); err != nil {
+			return err
+		}
+	}
+	if err = s.CheckLockfiles(); err != nil {
+		return err
+	}
+	for _, u := range batch {
+		if err = os.Rename(filepath.Join(u.stage, "next"), filepath.Join(u.key, "head")); err != nil {
+			return err
+		}
+		u.switched = true
+		if err = syncCacheDir(u.key); err != nil {
+			return err
+		}
+	}
+	for _, u := range batch {
+		if e := u.prune(); e != nil {
+			slog.Warn("prune committed cache generations", "path", u.key, "error", e)
 		}
 	}
 	return nil
 }
 
-func (e Lease) publish(limit int64) error {
-	tmp, err := os.CreateTemp(e.key, ".generation-")
+type cacheUpdate struct {
+	key, stage, archive         string
+	previous, created, switched bool
+}
+
+func syncCacheDir(path string) error {
+	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	h := sha256.New()
-	if err = filetree.PackLimited(io.MultiWriter(tmp, h), e.Dir, Format, nil, limit); err == nil {
-		err = tmp.Sync()
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
+func (u *cacheUpdate) prepare(tree string, limit int64) error {
+	err := os.Link(filepath.Join(u.key, "head"), filepath.Join(u.stage, "previous"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	if err = errors.Join(err, tmp.Close()); err != nil {
+	u.previous = err == nil
+	path := filepath.Join(u.stage, "archive")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	err = filetree.PackLimited(io.MultiWriter(f, h), tree, Format, nil, limit)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
-	if err = os.Rename(tmp.Name(), filepath.Join(e.key, sum+".tar.gz")); err != nil {
+	u.archive = filepath.Join(u.key, sum+".tar.gz")
+	if err = os.Link(path, u.archive); err == nil {
+		u.created = true
+	} else if !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if err = storage.WriteJSON(filepath.Join(e.key, "head"), sum, 0700, 0600); err != nil {
+	if err = os.Remove(path); err != nil {
 		return err
 	}
-	// Readers finish restoring under the shared key lock. Only the published
-	// archive is needed, including after interrupted writes to this key.
-	files, err := os.ReadDir(e.key)
+	return storage.WriteJSON(filepath.Join(u.stage, "next"), sum, 0700, 0600)
+}
+
+func (u *cacheUpdate) restoreHead() error {
+	head := filepath.Join(u.key, "head")
+	var err error
+	if u.previous {
+		err = os.Rename(filepath.Join(u.stage, "previous"), head)
+	} else {
+		err = os.Remove(head)
+	}
+	if err != nil {
+		return err
+	}
+	return syncCacheDir(u.key)
+}
+
+func (u *cacheUpdate) prune() error {
+	files, err := os.ReadDir(u.key)
 	if err != nil {
 		return err
 	}
 	for _, f := range files {
 		name := f.Name()
-		if name != sum+".tar.gz" && (strings.HasSuffix(name, ".tar.gz") || strings.HasPrefix(name, ".generation-")) {
-			if err = os.Remove(filepath.Join(e.key, name)); err != nil {
+		if f.IsDir() && name != filepath.Base(u.stage) && strings.HasPrefix(name, ".publish-") {
+			if err := filetree.RemoveTree(filepath.Join(u.key, name)); err != nil {
+				return err
+			}
+			continue
+		}
+		if name != filepath.Base(u.archive) && (strings.HasSuffix(name, ".tar.gz") || strings.HasPrefix(name, ".generation-")) {
+			if err := os.Remove(filepath.Join(u.key, name)); err != nil {
 				return err
 			}
 		}

@@ -209,7 +209,7 @@ func (m *machine) prepare(c Config, s *Store, t Task) error {
 		if err = errors.Join(f.Truncate(plan.ImageBytes), f.Close()); err != nil {
 			return err
 		}
-		if err = c.runTool("mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-b", "4096", "-N", strconv.FormatInt(plan.Inodes, 10), cacheDisk); err != nil {
+		if err = c.runTool("mke2fs", plan.Ext4Args(cacheDisk, 0, 0)...); err != nil {
 			return err
 		}
 		if err = os.Chown(cacheDisk, vmmUID, vmmUID); err != nil {

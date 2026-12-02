@@ -202,13 +202,14 @@ func (b CacheBudget) collect(tenant string, keys []string, request int64) error 
 			tenantBytes += item.size
 		}
 		ours := slices.Contains(keys, item.name)
-		if held[item.name] && !ours {
+		exceedsEntry := b.EntryLimit > 0 && item.size > b.EntryLimit+65536
+		if held[item.name] && (!ours || exceedsEntry) {
 			releasableNode += item.size
 			if item.tenant == tenant {
 				releasableTenant += item.size
 			}
 		}
-		oversized := ours && !held[item.name] && b.EntryLimit > 0 && item.size > b.EntryLimit+65536
+		oversized := ours && !held[item.name] && exceedsEntry
 		if (!active[item.name] || oversized) && !strings.HasPrefix(item.name, "checkout-") {
 			idle = append(idle, item)
 		}
