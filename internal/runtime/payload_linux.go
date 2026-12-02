@@ -18,6 +18,7 @@ import (
 
 const PayloadInit = "__service_init"
 const PayloadExec = "__service_exec"
+const execControlFD = 4
 
 // The manager has already mounted the root and attached the bridge. Only the
 // trusted supervisor retains host credentials. The workload owns a nested PID
@@ -90,10 +91,8 @@ func Payload(args []string, init bool) error {
 			return err
 		}
 		drop = policy.DropProcessPrivileges
-		// nsenter has finished using the launcher and its pinned proc directory.
 		unix.Close(3)
-		unix.Close(4)
-		unix.CloseOnExec(5)
+		unix.CloseOnExec(execControlFD)
 	}
 	if init {
 		if os.Getpid() != 1 {
@@ -116,10 +115,10 @@ func Payload(args []string, init bool) error {
 		return execUser(args, nil)
 	}
 	// A pollable read lets a normally exiting command stop the signal reader.
-	if err := unix.SetNonblock(5, true); err != nil {
+	if err := unix.SetNonblock(execControlFD, true); err != nil {
 		return err
 	}
-	control := os.NewFile(5, "foreground exec control")
+	control := os.NewFile(execControlFD, "foreground exec control")
 	defer control.Close()
 	return execUser(args, control)
 }

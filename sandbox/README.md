@@ -375,7 +375,11 @@ likedocker sandbox --driver container create --cache-project payments \
 
 会话首次执行命令前，使用 `sandbox put ID 本地文件 requirements.txt` 或绑定工作区提供锁文件。具有 `--workspace` 的会话默认按工作区名称划分缓存。缓存键包含租户、所有者、项目、平台、运行时或镜像、工具、锁文件路径及其 SHA-256。锁文件内容变化时会建立新缓存。不同节点上的缓存独立。
 
-`locked` 在同一键上串行执行写入，成功退出后以原子操作发布按内容寻址的归档。失败或超时会丢弃本次写入。`readonly` 通过独立的只读目录使用已发布内容。临时检出目录随执行结束清理，覆盖同一键后回收旧归档。建议需要向缓存写入索引的包管理器使用 `locked`。集群的 `disk_gib` 还用于限制阶段传输量。要为 container 配置外部缓存以外的硬磁盘限额，请设置 `hard_disk_quota: true` 或声明策略 `disk_gib`，此时需使用支持 XFS 项目配额的 Worker，并将外部缓存设为 `readonly`。缓存存放在 Worker 状态目录旁的 `dependency-caches` 中，Firecracker 宿主配置的 `cache_root` 默认为 `/var/lib/likedocker/dependency-caches`。Firecracker 需要包含当前 guest 程序且启用了 `guest_init` 的启动模板。系统在发布前复核锁文件摘要。集群令牌需显式具有 `cache_publish` 权限才能使用 `locked`。普通构建可用 `readonly` 复用已发布的内容。
+`locked` 在同一键上串行执行写入，成功退出后以原子操作发布按内容寻址的归档。失败或超时会丢弃本次写入。`readonly` 通过独立的只读目录使用已发布内容。临时检出目录随执行结束清理，覆盖同一键后回收旧归档。建议需要向缓存写入索引的包管理器使用 `locked`。集群的 `disk_gib` 还用于限制阶段传输量。要为 container 配置外部缓存以外的硬磁盘限额，请设置 `hard_disk_quota: true` 或声明策略 `disk_gib`，此时需使用支持 XFS 项目配额的 Worker，并将外部缓存设为 `readonly`。缓存存放在 Worker 状态目录旁的 `dependency-caches` 中，Firecracker 宿主配置的 `cache_root` 默认为 `/var/lib/likedocker/dependency-caches`。系统在发布前复核锁文件摘要。集群令牌需显式具有 `cache_publish` 权限才能使用 `locked`。普通构建可用 `readonly` 复用已发布的内容。
+
+Firecracker 依赖缓存要求启用 `guest_init`，且 Worker 和 `likedocker-guest` 均支持 v2 缓存传输协议。升级时，先更新启动模板和仍需运行缓存任务的旧任务根盘中的 `likedocker-guest`，再用配套版本的 Worker 运行缓存任务。
+
+取消使用缓存的命令后，Worker 仍会请求清理本次临时检出。客机处理删除请求后，再收到同一次检出的上传就会返回 `410 Gone`。删除失败的条目会在同一 VM 下次检出缓存前重试。若停机时等待工具退出超时，宿主先终止 Firecracker，让挂起的删除请求退出，再完成清理、释放任务写锁，并向调用方返回超时错误。
 
 宿主依赖缓存默认单项 1 GiB、每租户 4 GiB、整节点 16 GiB。Worker 可用 `LIKEDOCKER_CACHE_ENTRY_BYTES`、`LIKEDOCKER_CACHE_TENANT_BYTES` 和 `LIKEDOCKER_CACHE_NODE_BYTES` 设置字节预算。活动检出占用预留额度，空间不足时优先回收最久未用的空闲项。Linux 缓存检出使用 XFS 项目配额或有大小上限的 ext4 磁盘。普通用户运行的 Linux Worker 需要可用的 `/dev/fuse`、`mke2fs`、`fuse2fs` 和 `fusermount3`。macOS 使用限容稀疏磁盘。MicroVM 在单独的 ext4 盘上展开缓存。Worker 的增量 Stage 缓存默认共用 16 GiB，可通过 `LIKEDOCKER_STAGE_CACHE_BYTES` 调整，Worker 每小时清理空闲满七天的作用域。
 

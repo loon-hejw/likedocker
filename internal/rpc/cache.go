@@ -16,13 +16,15 @@ import (
 )
 
 const OpCacheDigest = "dependency-cache-digest"
-const GuestCachePath = "/dependency-cache/"
+const GuestCachePath = "/dependency-cache/v2/"
+const GuestCacheSeqHeader = "X-Likedocker-Cache-Seq"
 const guestCacheHeader = "X-Likedocker-Guest-Caches"
 
 type GuestCache struct {
 	Lease    string `json:"lease"`
 	Tool     string `json:"tool"`
 	ReadOnly bool   `json:"readonly,omitempty"`
+	Seq      uint64 `json:"-"` // transfer ordering, never part of a workload mount
 }
 
 func (c GuestCache) Valid() bool {
@@ -82,6 +84,9 @@ func (c *Client) CacheTransfer(ctx context.Context, method string, cache GuestCa
 	req, err := http.NewRequestWithContext(ctx, method, "http://sandbox"+GuestCachePath+cache.Lease+"/"+cache.Tool, body)
 	if err != nil {
 		return nil, err
+	}
+	if method == http.MethodPut || method == http.MethodDelete {
+		req.Header.Set(GuestCacheSeqHeader, strconv.FormatUint(cache.Seq, 10))
 	}
 	req.Header.Set(StageLimitHeader, strconv.FormatInt(limit, 10))
 	res, err := c.http.Do(req)

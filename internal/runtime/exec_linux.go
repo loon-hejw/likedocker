@@ -3,6 +3,7 @@ package runtime
 import (
 	"debug/elf"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,10 +11,12 @@ import (
 	"os/signal"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/hejw/likedocker/internal/cgroups"
 	"github.com/hejw/likedocker/internal/state"
+	"golang.org/x/sys/unix"
 )
 
 // ExecInContainer runs a command inside a running container's namespaces by
@@ -39,14 +42,11 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 	}
 
 	if c.Restricted {
-		exe, err := os.Open("/proc/self/exe")
+		exe, err := sealedForegroundHelper()
 		if err != nil {
 			return err
 		}
 		defer exe.Close()
-		if err := checkForegroundHelper(exe); err != nil {
-			return err
-		}
 		proc, err := payloadProc(c.PID)
 		if err != nil {
 			return err
@@ -57,20 +57,11 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 			return err
 		}
 		defer group.Close()
-		target := "/proc/self/fd/4"
-		flags := []string{
-			"--preserve-credentials", "--setuid=0", "--setgid=0", "--user=" + target + "/ns/user", "--mount=" + target + "/ns/mnt",
-			"--pid=" + target + "/ns/pid", "--ipc=" + target + "/ns/ipc",
-			"--uts=" + target + "/ns/uts", "--net=" + target + "/ns/net",
-			"--root=" + target + "/root", "--wd=" + target + "/root",
-			"--", "/proc/self/fd/3", PayloadExec,
-		}
-		cmd := exec.Command("nsenter", append(flags, args...)...)
+		cmd := foregroundCommand(proc, exe, append([]string{PayloadExec}, args...))
 		cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
 		imageEnv, _ := json.Marshal(c.ImageEnv)
 		explicitEnv, _ := json.Marshal(c.Env)
 		cmd.Env = append(cmd.Env, envImage+"="+string(imageEnv), envExplicit+"="+string(explicitEnv), envWorkdir+"="+c.WorkingDir)
-		cmd.ExtraFiles = []*os.File{exe, proc}
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL, Credential: &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{}}, UseCgroupFD: true, CgroupFD: int(group.Fd())}
 		return runForegroundExec(cmd)
@@ -90,8 +81,67 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 	return cmd.Run()
 }
 
+func foregroundCommand(proc, exe *os.File, args []string) *exec.Cmd {
+	// nsenter opens these paths relative to the pinned proc directory, then
+	// installs both the container root and cwd before it forks. The directory
+	// fd itself is close-on-exec and never enters the container.
+	flags := []string{
+		"--preserve-credentials", "--setuid=0", "--setgid=0",
+		"--user=ns/user", "--mount=ns/mnt", "--pid=ns/pid", "--ipc=ns/ipc", "--uts=ns/uts", "--net=ns/net",
+		"--root=root", "--wd=root", "--", "/proc/self/fd/3",
+	}
+	cmd := exec.Command("nsenter", append(flags, args...)...)
+	cmd.Dir = fmt.Sprintf("/proc/self/fd/%d", proc.Fd())
+	cmd.ExtraFiles = []*os.File{exe}
+	return cmd
+}
+
+func sealedForegroundHelper() (*os.File, error) {
+	mode, err := os.ReadFile("/proc/sys/fs/suid_dumpable")
+	if err != nil {
+		return nil, err
+	}
+	exe, err := os.Open("/proc/self/exe")
+	if err != nil {
+		return nil, err
+	}
+	defer exe.Close()
+	if err := checkForegroundHelper(exe, strings.TrimSpace(string(mode))); err != nil {
+		return nil, err
+	}
+	const flags = unix.MFD_ALLOW_SEALING | unix.MFD_CLOEXEC
+	fd, err := unix.MemfdCreate("likedocker-exec", flags|unix.MFD_EXEC)
+	if errors.Is(err, unix.EINVAL) {
+		// Kernels predating MFD_EXEC create executable memfds by default.
+		fd, err = unix.MemfdCreate("likedocker-exec", flags)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("create executable memfd: %w", err)
+	}
+	f := os.NewFile(uintptr(fd), "likedocker-exec")
+	defer f.Close()
+	if _, err := io.Copy(f, exe); err != nil {
+		return nil, err
+	}
+	if err := f.Chown(0, 0); err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0711); err != nil {
+		return nil, err
+	}
+	const seals = unix.F_SEAL_WRITE | unix.F_SEAL_SHRINK | unix.F_SEAL_GROW | unix.F_SEAL_SEAL
+	if _, err := unix.FcntlInt(f.Fd(), unix.F_ADD_SEALS, seals); err != nil {
+		return nil, fmt.Errorf("seal restricted exec helper: %w", err)
+	}
+	return os.OpenFile(fmt.Sprintf("/proc/self/fd/%d", fd), unix.O_PATH, 0)
+}
+
 // The workload root must never supply a loader to the namespace setup helper.
-func checkForegroundHelper(exe *os.File) error {
+func checkForegroundHelper(exe *os.File, dumpMode string) error {
+	// For an execute-only image the kernel applies suid_dumpable at execve.
+	if dumpMode != "0" && dumpMode != "2" {
+		return errors.New("restricted exec requires fs.suid_dumpable to be 0 or 2")
+	}
 	const message = "restricted exec requires the static Linux build from make build-linux"
 	if _, _, err := syscall.AllThreadsSyscall(syscall.SYS_GETPID, 0, 0, 0); err != 0 {
 		return fmt.Errorf("%s: %w", message, err)

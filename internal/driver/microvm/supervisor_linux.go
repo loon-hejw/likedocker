@@ -135,6 +135,10 @@ func (s *supervisor) claimAndRun(profile, id string) error {
 		return err
 	}
 	defer store.Close()
+	return s.withWriter(store, id, func() error { return s.run(profile) })
+}
+
+func (s *supervisor) withWriter(store *Store, id string, run func() error) error {
 	task, lock, err := store.claimWriter(id, true)
 	if err != nil {
 		return err
@@ -142,7 +146,7 @@ func (s *supervisor) claimAndRun(profile, id string) error {
 	s.store = store
 	s.task = task
 	s.retireWarm = task.Binding
-	err = s.run(profile)
+	err = run()
 	if s.retireWarm {
 		ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 		defer cancel()
@@ -256,7 +260,15 @@ func (s *supervisor) serve() error {
 	if err != nil {
 		return err
 	}
+	return s.serveTools(tools, toolDrainTimeout)
+}
+
+func (s *supervisor) serveTools(tools *toolServer, drainTimeout time.Duration) error {
+	m := s.machine
 	defer func() { tools.close() }()
+	// Cache cleanup waits for guest DELETE or VM exit. Reap the VM before
+	// waiting for the current (possibly warm-rebound) tools listener.
+	defer m.kill()
 	ctrl, err := netutil.PrivateListener(filepath.Join(s.local, "control.sock"), 0)
 	if err != nil {
 		return err
@@ -309,7 +321,7 @@ func (s *supervisor) serve() error {
 			}
 			tools = fresh
 		case s.reply = <-stops:
-			ctx, cancel := context.WithTimeout(context.Background(), toolDrainTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 			defer cancel()
 			adminOps.stopAccepting()
 			tools.stopAccepting()

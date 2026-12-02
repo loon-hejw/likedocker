@@ -356,8 +356,9 @@ func (b *Backend) RunJob(ctx context.Context, s driver.Spec, streams driver.JobI
 			defer cancel()
 		}
 		var runErr error
-		code, runErr = b.runClassicJob(runCtx, s, streams)
-		return runCtx.Err() == nil, runErr
+		var timedOut bool
+		code, timedOut, runErr = b.runClassicJob(runCtx, s, streams)
+		return !timedOut, runErr
 	})
 	if err != nil {
 		return -1, err
@@ -365,7 +366,7 @@ func (b *Backend) RunJob(ctx context.Context, s driver.Spec, streams driver.JobI
 	return code, nil
 }
 
-func (b *Backend) runClassicJob(ctx context.Context, s driver.Spec, streams driver.JobIO) (code int, err error) {
+func (b *Backend) runClassicJob(ctx context.Context, s driver.Spec, streams driver.JobIO) (code int, timedOut bool, err error) {
 	spec := containerSpec(s)
 	spec.Context = ctx
 	spec.Stdin, spec.Stdout, spec.Stderr = streams.Stdin, streams.Stdout, streams.Stderr
@@ -385,23 +386,24 @@ func (b *Backend) runClassicJob(ctx context.Context, s driver.Spec, streams driv
 	if key != "" {
 		defer func() { err = errors.Join(err, ctr.RemoveContainer(b.Store, key, true)) }()
 	}
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return -1, ctx.Err()
+	ctxErr := ctx.Err()
+	if errors.Is(ctxErr, context.Canceled) {
+		return -1, false, ctxErr
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return 124, nil
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return 124, true, nil
 	}
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	c, err := b.Store.Load(key)
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	if c.ExitCode == nil {
-		return -1, fmt.Errorf("container %s has no exit status", key)
+		return -1, false, fmt.Errorf("container %s has no exit status", key)
 	}
-	return *c.ExitCode, nil
+	return *c.ExitCode, false, nil
 }
 
 var _ driver.Backend = (*Backend)(nil)

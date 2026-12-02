@@ -76,6 +76,7 @@ func (t *tail) String() string {
 type machine struct {
 	// Shared by the control listener and every tools listener for this machine.
 	mutations      chan struct{}
+	cacheSeq       uint64           // protected by mutations
 	pendingDeletes []rpc.GuestCache // protected by mutations
 
 	requireSeal bool

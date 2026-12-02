@@ -46,7 +46,8 @@ type installContext struct{}
 
 type guestGate struct {
 	sync.RWMutex
-	closing bool
+	closing    bool
+	retiredSeq uint64
 }
 
 func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc.GuestImage, proxyAddress string, stdout, stderr io.Writer) (rpc.Result, error) {
@@ -436,25 +437,7 @@ func serve() error {
 		projectFiles(w, r)
 	}), stageServer(&toolsInFlight, cg, image, proxyAddress))
 	server.Handler = rpc.WithGuestCacheRoutes(server.Handler, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
-			toolsInFlight.Lock()
-			defer toolsInFlight.Unlock()
-		} else {
-			toolsInFlight.RLock()
-			defer toolsInFlight.RUnlock()
-		}
-		if toolsInFlight.closing {
-			http.Error(w, "VM stopping", 503)
-			return
-		}
-		if r.Method == http.MethodDelete {
-			events, e := os.ReadFile(filepath.Join(cg, "policy-workloads", "cgroup.events"))
-			if !errors.Is(e, os.ErrNotExist) && (e != nil || !strings.Contains(string(events), "populated 0\n")) {
-				http.Error(w, "workloads have not drained", 409)
-				return
-			}
-		}
-		guestCacheTransfer(w, r)
+		toolsInFlight.cacheTransfer(w, r, cg)
 	}))
 	return server.Serve(hostOnly{l})
 }

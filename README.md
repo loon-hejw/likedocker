@@ -29,7 +29,7 @@ Python prints `42`. You can use the same ID for more calls before the final comm
 
 ## Run an Alpine container
 
-From the repository root on Linux, build the CLI with Go 1.25+ and Make. The host needs `nsenter` for `exec` and access to Docker Hub for the initial pull.
+Run this example from the repository root on Linux with Go 1.25+, Make and access to Docker Hub for the initial pull. For `likedocker exec` on a restricted container, the host needs `nsenter` and a statically linked CLI. The `make build-native` command below builds that CLI on Linux. Check that `sysctl -n fs.suid_dumpable` prints `0` or `2` on the host.
 
 ```sh
 make build-native
@@ -48,6 +48,7 @@ Restricted named volumes use a reserved 65,536-ID backing range in addition to e
 
 ## Files, permissions and network access
 
+- **Classic job workspaces.** For classic Linux jobs launched by root, use a root-owned workspace. Its parent and the task directory must also be root-owned and private (for example, mode `0700`). Use paths without symlinks and place the task directory outside the workspace where other users cannot rename any component of its path. If the command finishes on time, the job publishes its changes after successful cleanup, even if the command returned `124` or cleanup crossed the job deadline. A job timeout or caller cancellation discards the changes.
 - **Writable OCI roots.** Add `--writable-root` at creation to give a Linux `container` or `microvm` sandbox its own OverlayFS upper layer. Ordinary commands run as UID 1000 and follow the image’s file permissions. On a node configured for guest package installation, also pass `--allow-package-install` to enable `sandbox install` in that microVM. [Guest setup and package installation](sandbox/README.md#可写-oci-根盘与磁盘配额)
 - **Process and disk limits.** New Linux user-namespace workloads default to 512 processes and threads combined. Classic services drop capabilities and apply a seccomp allowlist to both the initial command and `exec`. Cluster `container` sessions and jobs default to an 8 GiB hard disk limit and require workers with XFS project quotas enabled and enforced. [Quota setup](sandbox/README.md#可写-oci-根盘与磁盘配额)
 - **Outbound traffic.** Sandboxes start offline. Use `--policy policy.yaml` with `allow_domains` to allow HTTP(S) to listed domains. The host proxy can add credentials to matching requests while keeping the secret on the host. [Policy and credential configuration](sandbox/POLICY.md)
@@ -56,7 +57,7 @@ Restricted named volumes use a reserved 65,536-ID backing range in addition to e
 
 - **MCP and SDKs.** Connect an agent to a local session over stdio, or point the Python or TypeScript SDK at the HTTPS controller to create sessions, execute commands and exchange files. [Local MCP setup](sandbox/README.md#普通用户运行原生进程沙箱) · [Cluster and remote MCP](sandbox/README.md#cluster) · [SDK examples](sdk/README.md)
 - **Warm pools.** The controller can keep template instances ready for a claim. Across five warm Firecracker claims on Linux arm64, P95 was **57.5 ms** from request to runnable and **352.1 ms** from request to first command completion. [Pool configuration](sandbox/README.md#预热池和模板认领) · [Benchmark conditions and cold-start results](sandbox/README.md#linux-启动延迟基线)
-- **CI pipelines.** `likedocker pipeline run` executes YAML stages in a shared workspace and streams their logs. Stages can run locally or on cluster workers. [Go build and test walkthrough](examples/go-ci/README.md) · [Python](examples/python-ci/pipeline.yaml) · [Node.js](examples/node-ci/pipeline.yaml) · [Java](examples/java-ci/pipeline.yaml)
+- **CI pipelines.** `likedocker pipeline run` executes YAML stages in a shared workspace and streams their logs. Stages can run locally or on cluster workers. [Go build and test walkthrough](examples/go-ci/README.md) · [Python](examples/python-ci/pipeline.yaml) · [Node.js](examples/node-ci/pipeline.yaml) · [Java](examples/java-ci/pipeline.yaml) · [Dependency caches](sandbox/README.md#依赖缓存)
 
 ## How images run
 

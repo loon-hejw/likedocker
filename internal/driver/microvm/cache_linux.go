@@ -49,6 +49,7 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 	if err != nil {
 		return result, err
 	}
+	s.machine.cacheSeq++
 	limit := min(int64(s.task.Disk)<<30, cache.EntryBytes)
 	var mounts []rpc.GuestCache
 	defer func() {
@@ -58,7 +59,7 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 		}
 	}()
 	for _, e := range cache.Entries {
-		m := rpc.GuestCache{Lease: key, Tool: e.Tool, ReadOnly: e.Mode == "readonly"}
+		m := rpc.GuestCache{Lease: key, Tool: e.Tool, ReadOnly: e.Mode == "readonly", Seq: s.machine.cacheSeq}
 		mounts = append(mounts, m)
 		if err = uploadCache(ctx, guest, m, e.Dir, limit); err != nil {
 			return result, err

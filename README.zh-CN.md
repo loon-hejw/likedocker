@@ -29,7 +29,7 @@ Python 会输出 `42`。在执行最后一条命令前，可以用同一个 ID �
 
 ## 运行 Alpine 容器
 
-在 Linux 上进入仓库根目录，用 Go 1.25+ 和 Make 构建 CLI。宿主需安装 `nsenter` 以执行 `exec`，首次拉取镜像时还需能访问 Docker Hub。
+在 Linux 上进入仓库根目录，使用 Go 1.25+ 和 Make 构建 CLI。首次拉取镜像需要访问 Docker Hub。对受限容器使用 `likedocker exec` 时，宿主需要安装 `nsenter` 并使用静态链接的 CLI。下例的 `make build-native` 会生成所需的 CLI。运行 `sysctl -n fs.suid_dumpable` 检查宿主设置，输出须为 `0` 或 `2`。
 
 ```sh
 make build-native
@@ -48,6 +48,7 @@ sudo ./bin/native/likedocker rm "$container_id"
 
 ## 文件、权限与网络
 
+- **经典容器作业的工作区。** 由 root 启动的经典 Linux 作业要求工作区归 root 所有。工作区的父目录和任务目录也须归 root 所有，且仅限 root 访问（例如权限 `0700`）。两条路径都不能经过符号链接。将任务目录放在工作区之外，并确保其他用户无法重命名它或它的上级目录。命令按时退出后，只要清理成功，作业就会发布改动，即使命令主动返回 `124` 或清理结束时已过作业时限。作业超时或调用方取消时，丢弃本次改动。
 - **可写 OCI 根盘。** 创建 Linux `container` 或 `microvm` 沙箱时加上 `--writable-root`，每个实例都有自己的 OverlayFS 可写层。普通命令以 UID 1000 运行，能写哪些目录取决于镜像内的文件权限。如果节点已配置客机软件包安装功能，创建微虚拟机时再加上 `--allow-package-install`，即可通过 `sandbox install` 安装系统软件包。 [客机配置与软件包安装](sandbox/README.md#可写-oci-根盘与磁盘配额)
 - **进程和磁盘限额。** 新建的 Linux 用户命名空间任务默认将进程与线程总数限制为 512。经典容器服务会清除 capabilities，并对初始命令和 `exec` 应用 seccomp 白名单。集群新建的 `container` 会话与作业默认有 8 GiB 磁盘硬限额，需要在启用并强制执行 XFS 项目配额的 worker 上运行。 [磁盘配额配置](sandbox/README.md#可写-oci-根盘与磁盘配额)
 - **网络出口。** 沙箱默认断网。可用 `--policy policy.yaml` 和 `allow_domains` 放行指定域名的 HTTP(S) 流量。宿主代理可为匹配的请求注入凭据，密钥保存在宿主。 [出口策略与凭据配置](sandbox/POLICY.md)
@@ -56,7 +57,7 @@ sudo ./bin/native/likedocker rm "$container_id"
 
 - **MCP 与 SDK。** 智能体可通过标准输入输出（stdio）连接本地沙箱。Python 和 TypeScript SDK 可通过 HTTPS 控制面创建会话、执行命令和传输文件。 [本地 MCP 配置](sandbox/README.md#普通用户运行原生进程沙箱) · [集群与远程 MCP](sandbox/README.md#cluster) · [SDK 示例](sdk/README.md)
 - **预热池。** 控制面可提前启动模板实例，供请求到达时认领。在 Linux arm64 节点的 5 次 Firecracker 预热命中测试中，从提交请求到实例可执行的 P95 为 **57.5 毫秒**，从同一请求到首条命令完成的 P95 为 **352.1 毫秒**。 [预热池配置](sandbox/README.md#预热池和模板认领) · [测试条件与冷启动数据](sandbox/README.md#linux-启动延迟基线)
-- **CI 流水线。** `likedocker pipeline run` 按 YAML 中的顺序执行各阶段，共享工作区并流式输出日志。可在本机或集群 worker 上运行。 [Go 构建与测试示例](examples/go-ci/README.md) · [Python](examples/python-ci/pipeline.yaml) · [Node.js](examples/node-ci/pipeline.yaml) · [Java](examples/java-ci/pipeline.yaml)
+- **CI 流水线。** `likedocker pipeline run` 按 YAML 中的顺序执行各阶段，共享工作区并流式输出日志。可在本机或集群 worker 上运行。 [Go 构建与测试示例](examples/go-ci/README.md) · [Python](examples/python-ci/pipeline.yaml) · [Node.js](examples/node-ci/pipeline.yaml) · [Java](examples/java-ci/pipeline.yaml) · [依赖缓存](sandbox/README.md#依赖缓存)
 
 ## 镜像如何运行
 

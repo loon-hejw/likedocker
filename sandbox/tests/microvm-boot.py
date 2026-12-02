@@ -20,7 +20,7 @@ def post(path, route, request, timeout):
     return exchange(path, "POST", route, json.dumps(request).encode(), timeout, {"Content-Type": "application/json"})
 
 
-def exchange(path, method, route, body, timeout, headers, incomplete=False):
+def exchange(path, method, route, body, timeout, headers, incomplete=False, chunked=False):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(timeout)
         sock.connect(str(path))
@@ -29,9 +29,13 @@ def exchange(path, method, route, body, timeout, headers, incomplete=False):
             if not stream.readline().startswith(b"OK "):
                 raise ConnectionError("guest is starting")
         extra = "".join(f"{key}: {value}\r\n" for key, value in headers.items())
-        size = len(body) + int(incomplete)
-        head = f"{method} {route} HTTP/1.0\r\nHost: guest\r\n{extra}Content-Length: {size}\r\n\r\n"
-        sock.sendall(head.encode() + body)
+        if chunked:
+            head = f"{method} {route} HTTP/1.1\r\nHost: guest\r\n{extra}Transfer-Encoding: chunked\r\n\r\n"
+            sock.sendall(head.encode() + f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n")
+        else:
+            size = len(body) + int(incomplete)
+            head = f"{method} {route} HTTP/1.0\r\nHost: guest\r\n{extra}Content-Length: {size}\r\n\r\n"
+            sock.sendall(head.encode() + body)
         if incomplete:
             sock.shutdown(socket.SHUT_WR)
         response = http.client.HTTPResponse(sock)
@@ -48,8 +52,9 @@ def call(path, request, timeout):
 
 
 def check_cache_cleanup(sock):
-    route = "/dependency-cache/123456789abcdef012345678/pip"
-    headers = {"X-Likedocker-Stage-Bytes": "1048576"}
+    route = "/dependency-cache/v2/123456789abcdef012345678/pip"
+    seq_header = "X-Likedocker-Cache-Seq"
+    headers = {"X-Likedocker-Stage-Bytes": "1048576", seq_header: "1"}
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w:gz") as tar:
         data = b"likedocker-dependencies-v1"
@@ -75,6 +80,20 @@ def check_cache_cleanup(sock):
             raise
         if status != expected:
             raise RuntimeError((method, status, result))
+
+    # A full small upload may already be buffered when its DELETE wins the gate.
+    for method, seq, expected in [
+        ("DELETE", None, 400), ("PUT", "0", 400), ("DELETE", "invalid", 400),
+        ("DELETE", "2", 204), ("DELETE", "1", 204), ("PUT", "2", 410),
+        ("GET", None, 404), ("PUT", "3", 204), ("GET", None, 200), ("DELETE", "3", 204),
+    ]:
+        request_headers = {"X-Likedocker-Stage-Bytes": "1048576"}
+        if seq is not None:
+            request_headers[seq_header] = seq
+        put = method == "PUT"
+        status, result = exchange(sock, method, route, body if put else b"", 10, request_headers, chunked=put)
+        if status != expected:
+            raise RuntimeError((method, seq, status, result))
 
 
 def check_stage_mount(sock, pwd):

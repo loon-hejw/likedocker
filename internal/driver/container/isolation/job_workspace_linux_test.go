@@ -19,6 +19,9 @@ func TestJobWorkspacePublishesSanitizedGeneration(t *testing.T) {
 	if err := os.Chmod(parent, 0700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(taskDir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	src := filepath.Join(parent, "workspace")
 	if err := os.Mkdir(src, 0700); err != nil {
 		t.Fatal(err)
@@ -138,4 +141,62 @@ func TestJobWorkspacePublishesSanitizedGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustReject(src)
+}
+
+func TestJobWorkspacePinsTaskDirectory(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("rootful jobs only")
+	}
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(parent, "work")
+	task := filepath.Join(parent, "work-tasks")
+	nested := filepath.Join(src, "inner")
+	public := filepath.Join(parent, "public")
+	foreign := filepath.Join(parent, "foreign")
+	for _, dir := range []string{src, task, nested, public, foreign} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(public, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(foreign, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(parent, "alias")
+	if err := os.Symlink(src, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{src, nested, alias, filepath.Join(alias, "inner"), public, foreign} {
+		err := WithJobWorkspace(t.Context(), src, dir, func(string) (bool, error) {
+			t.Fatalf("ran with unsafe task directory %s", dir)
+			return false, nil
+		})
+		if err == nil {
+			t.Fatalf("accepted task directory %s", dir)
+		}
+	}
+	moved := filepath.Join(parent, "moved")
+	err := WithJobWorkspace(t.Context(), src, task, func(work string) (bool, error) {
+		if filepath.Dir(filepath.Dir(work)) != task {
+			t.Fatalf("expected a physical path under %s, got %s", task, work)
+		}
+		if err := os.WriteFile(filepath.Join(work, "output"), []byte("done"), 0600); err != nil {
+			return false, err
+		}
+		return true, os.Rename(task, moved)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(src, "output")); err != nil || string(data) != "done" {
+		t.Fatal("lost published output", err)
+	}
+	if entries, err := os.ReadDir(moved); err != nil || len(entries) != 0 {
+		t.Fatal("left scratch in the pinned directory", entries, err)
+	}
 }

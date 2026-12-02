@@ -2,20 +2,24 @@ package microvm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hejw/likedocker/internal/cachemount"
-
+	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
 	"github.com/hejw/likedocker/internal/workspace"
+	"golang.org/x/sys/unix"
 )
 
 func TestLocalCachedExecSerializesWrites(t *testing.T) {
@@ -86,6 +90,9 @@ func TestGuestCacheCleanupRetriesOnlyFailedMounts(t *testing.T) {
 	arrived := make(chan string, 3)
 	resume := make(chan struct{})
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get(rpc.GuestCacheSeqHeader); got != "7" {
+			t.Errorf("DELETE sequence %q, want 7", got)
+		}
 		arrived <- filepath.Base(r.URL.Path)
 		<-resume
 		if strings.HasSuffix(r.URL.Path, "/npm") {
@@ -100,7 +107,7 @@ func TestGuestCacheCleanupRetriesOnlyFailedMounts(t *testing.T) {
 	})}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	mounts := []rpc.GuestCache{{Lease: "123456789abcdef012345678", Tool: "pip"}, {Lease: "123456789abcdef012345678", Tool: "npm"}}
+	mounts := []rpc.GuestCache{{Lease: "123456789abcdef012345678", Tool: "pip", Seq: 7}, {Lease: "123456789abcdef012345678", Tool: "npm", Seq: 7}}
 	done := make(chan error, 1)
 	go func() { done <- m.deleteGuestCaches(ctx, mounts) }()
 	for range mounts {
@@ -185,6 +192,94 @@ func TestToolDrainCancelsOnlyAfterDeadline(t *testing.T) {
 		t.Fatal("tool still running after close")
 	}
 	<-complete
+}
+
+func TestStopReapsMachineBeforeWaitingForCacheDelete(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("supervisor control socket is root-owned")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	m := newMachine("test", VMPaths{})
+	m.cmd = exec.Command("sleep", "60")
+	if err := m.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { m.waitErr = m.cmd.Wait(); close(m.done) }()
+	deleting := make(chan struct{})
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(deleting)
+		<-r.Context().Done()
+	}))
+	defer guest.Close()
+	defer m.kill()
+	m.guest = rpc.NewClient(func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", guest.Listener.Addr().String())
+	})
+	tools := &toolServer{server: &http.Server{}}
+	tools.admit()
+	go func() {
+		defer tools.active.Done()
+		_ = m.deleteGuestCaches(context.Background(), []rpc.GuestCache{{Lease: "123456789abcdef012345678", Tool: "pip", Seq: 1}})
+	}()
+	select {
+	case <-deleting:
+	case <-ctx.Done():
+		t.Fatal("cache cleanup did not start")
+	}
+	reader, ready, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	store := &Store{path: t.TempDir()}
+	s := &supervisor{machine: m, local: t.TempDir(), ready: ready}
+	const id = "123456789abcdef012345678"
+	dir := store.task(id)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(dir, Task{ID: id, State: taskstate.Stopped}); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.Create(filepath.Join(dir, "writer.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	served := make(chan error, 1)
+	go func() {
+		err := s.withWriter(store, id, func() error { return s.serveTools(tools, 25*time.Millisecond) })
+		if s.reply != nil {
+			s.reply <- err
+		}
+		served <- err
+	}()
+	end, _ := ctx.Deadline()
+	reader.SetReadDeadline(end)
+	var status string
+	if err := json.NewDecoder(reader).Decode(&status); err != nil || status != "" {
+		t.Fatalf("supervisor readiness %q: %v", status, err)
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Fatalf("expected writer lock during service, got %v", err)
+	}
+	_, err = rpc.Local(filepath.Join(s.local, "control.sock")).Call(ctx, rpc.Request{Op: rpc.OpStop})
+	if err == nil || !strings.Contains(err.Error(), "drain tools") {
+		t.Fatalf("stop returned %v", err)
+	}
+	if err := <-served; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("serve: %v", err)
+	}
+	defer s.admin.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatalf("stop retained the writer lock: %v", err)
+	}
+	select {
+	case <-m.done:
+	default:
+		t.Fatal("stop returned with the machine still running")
+	}
 }
 
 func TestWarmBindingListenerFailureRetiresPreparedWorkspace(t *testing.T) {

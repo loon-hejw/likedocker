@@ -38,11 +38,35 @@ func cacheHelper(op string) error {
 	return filetree.UnpackLimited(os.Stdin, ".", cachemount.Format, limit)
 }
 
-func guestCacheTransfer(w http.ResponseWriter, r *http.Request) {
+func (g *guestGate) cacheTransfer(w http.ResponseWriter, r *http.Request, cg string) {
 	lease, tool, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, rpc.GuestCachePath), "/")
 	c := rpc.GuestCache{Lease: lease, Tool: tool}
 	if !ok || !c.Valid() {
 		http.NotFound(w, r)
+		return
+	}
+	var seq uint64
+	if r.Method == http.MethodDelete || r.Method == http.MethodPut {
+		var err error
+		seq, err = strconv.ParseUint(r.Header.Get(rpc.GuestCacheSeqHeader), 10, 64)
+		if err != nil || seq == 0 {
+			http.Error(w, "invalid cache sequence", http.StatusBadRequest)
+			return
+		}
+	}
+	if r.Method == http.MethodDelete {
+		g.Lock()
+		defer g.Unlock()
+	} else {
+		g.RLock()
+		defer g.RUnlock()
+	}
+	if g.closing {
+		http.Error(w, "VM stopping", http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method == http.MethodPut && seq <= g.retiredSeq {
+		http.Error(w, "cache checkout retired", http.StatusGone)
 		return
 	}
 	var st unix.Statfs_t
@@ -53,6 +77,14 @@ func guestCacheTransfer(w http.ResponseWriter, r *http.Request) {
 	parent := filepath.Join(guestCacheBase, lease)
 	dest := filepath.Join(parent, tool)
 	if r.Method == http.MethodDelete {
+		// A delayed PUT must not recreate a checkout, even when DELETE
+		// reaches an empty directory or a sibling tool is deleted first.
+		g.retiredSeq = max(g.retiredSeq, seq)
+		events, err := os.ReadFile(filepath.Join(cg, "policy-workloads", "cgroup.events"))
+		if !errors.Is(err, os.ErrNotExist) && (err != nil || !strings.Contains(string(events), "populated 0\n")) {
+			http.Error(w, "workloads have not drained", http.StatusConflict)
+			return
+		}
 		if err := removeGuestCache(parent, dest); err != nil {
 			http.Error(w, err.Error(), 500)
 			return

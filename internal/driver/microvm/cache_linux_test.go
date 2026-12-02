@@ -27,6 +27,7 @@ func TestCompletedCachedExecSurvivesLostDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	var deletes, executions atomic.Int32
+	transfers := make(chan string, 8)
 	deleting, release := make(chan struct{}), make(chan struct{})
 	installed := make(chan struct{})
 	srv := rpc.NewServer(func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
@@ -43,6 +44,7 @@ func TestCompletedCachedExecSurvivesLostDelete(t *testing.T) {
 		return rpc.Result{}, fmt.Errorf("unexpected operation %s", r.Op)
 	}, nil)
 	srv.Handler = rpc.WithGuestCacheRoutes(srv.Handler, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		transfers <- r.Method + " " + r.Header.Get(rpc.GuestCacheSeqHeader)
 		switch r.Method {
 		case http.MethodPut:
 			if _, err := io.Copy(io.Discard, r.Body); err != nil {
@@ -116,5 +118,13 @@ func TestCompletedCachedExecSurvivesLostDelete(t *testing.T) {
 	}
 	if len(m.pendingDeletes) != 0 || deletes.Load() != 3 || executions.Load() != 2 {
 		t.Fatal("next checkout did not retire the previous lease")
+	}
+	close(transfers)
+	var got []string
+	for transfer := range transfers {
+		got = append(got, transfer)
+	}
+	if strings.Join(got, ", ") != "PUT 1, DELETE 1, DELETE 1, PUT 2, DELETE 2" {
+		t.Fatalf("checkout and retry sequences: %v", got)
 	}
 }
