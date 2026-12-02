@@ -111,8 +111,11 @@ func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc
 	if image != nil && image.Writable {
 		cmd.Env = append(cmd.Env, "LIKEDOCKER_IMAGE_WRITABLE=1")
 	}
-	if ctx.Value(installContext{}) == true {
+	if cacheDisk, installing := ctx.Value(installContext{}).(bool); installing {
 		cmd.Env = append(cmd.Env, "LIKEDOCKER_PACKAGE_INSTALL=1")
+		if cacheDisk {
+			cmd.Env = append(cmd.Env, "LIKEDOCKER_INSTALL_CACHE_DISK=1")
+		}
 	}
 	if len(caches) > 0 {
 		data, _ := json.Marshal(caches)
@@ -345,7 +348,7 @@ func serve() error {
 			if err := rpc.ValidatePackages(req.Args); err != nil {
 				return rpc.Result{}, err
 			}
-			return runTool(context.WithValue(ctx, installContext{}, true), rpc.StageCommand{Args: req.Args, WorkingDir: "/"}, cg, image, proxyAddress, nil, nil)
+			return runTool(context.WithValue(ctx, installContext{}, cacheDevice != ""), rpc.StageCommand{Args: req.Args, WorkingDir: "/"}, cg, image, proxyAddress, nil, nil)
 		}
 		if writable && req.Op == rpc.OpExec {
 			writableExec.Lock()

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Measure Firecracker launch to guest health using disposable copies of two images."""
 import argparse
+import base64
 import http.client
 import json
 import math
@@ -13,7 +14,7 @@ import time
 from pathlib import Path
 
 
-def call(path, request, timeout):
+def post(path, route, request, timeout):
     body = json.dumps(request).encode()
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(timeout)
@@ -22,15 +23,33 @@ def call(path, request, timeout):
         with sock.makefile("rb") as stream:
             if not stream.readline().startswith(b"OK "):
                 raise ConnectionError("guest is starting")
-        headers = (f"POST /call HTTP/1.0\r\nHost: guest\r\nContent-Type: application/json\r\n"
+        headers = (f"POST {route} HTTP/1.0\r\nHost: guest\r\nContent-Type: application/json\r\n"
                    f"Content-Length: {len(body)}\r\n\r\n")
         sock.sendall(headers.encode() + body)
         response = http.client.HTTPResponse(sock)
         response.begin()
-        result = json.loads(response.read())
-        if response.status != 200 or result.get("error"):
-            raise RuntimeError(result)
-        return result
+        return response.status, response.read()
+
+
+def call(path, request, timeout):
+    status, body = post(path, "/call", request, timeout)
+    result = json.loads(body)
+    if status != 200 or result.get("error"):
+        raise RuntimeError(result)
+    return result
+
+
+def check_stage_mount(sock, pwd):
+    for target, expected in [("/cache", 400), ("/workspace", 200)]:
+        status, body = post(sock, "/pipeline-stage", {"args": pwd, "workspace_at": target,
+                            "working_dir": target}, 20)
+        if status != expected:
+            raise RuntimeError((target, status, body))
+        if status == 200:
+            frames = [json.loads(line) for line in body.splitlines()]
+            stdout = b"".join(base64.b64decode(f["data"]) for f in frames if f["channel"] == "stdout")
+            if frames[-1] != {"channel": "exit"} or stdout.strip() != target.encode():
+                raise RuntimeError((target, frames))
 
 
 def measure(args, template, pid1):
@@ -113,6 +132,7 @@ assert os.waitpid(child, 0)[1] == 0
                             result = call(sock, {"op": "exec", "args": args_exec}, 20)
                             if result["exit_code"]:
                                 raise RuntimeError(result)
+                            check_stage_mount(sock, ["/bin/busybox", "pwd"] if args.workload_image else ["/bin/pwd"])
                         receipt = call(sock, {"op": "shutdown"}, 30)
                         if pid1 and receipt.get("stdout") != "sealed":
                             raise RuntimeError("missing sealed disk receipt")

@@ -167,6 +167,9 @@ func (s Spec) ValidateRoot(name string) error {
 }
 
 func Validate(name string, c Capabilities, s Spec) error {
+	if s.Driver == "" {
+		s.Driver = name
+	}
 	if name == Native && s.RequiresDiskQuota() {
 		return errors.New("native storage cannot enforce hard disk_gib")
 	}

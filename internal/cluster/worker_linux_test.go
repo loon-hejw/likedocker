@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"testing"
 
 	"github.com/hejw/likedocker/internal/core/taskstate"
@@ -15,7 +16,11 @@ type stoppedDisks struct {
 
 func (d *stoppedDisks) Inspect(string, string) (*microvm.Task, error) { return d.disk, nil }
 
-func (d *stoppedDisks) Remove(string) error { d.removed = true; d.disk = nil; return nil }
+func (d *stoppedDisks) Remove(context.Context, string) error {
+	d.removed = true
+	d.disk = nil
+	return nil
+}
 
 func TestWorkerVerifiesDiskBeforeRemoval(t *testing.T) {
 	task := Task{ID: "fixture", Spec: Spec{Storage: "nfs", CPUs: 1, Memory: 512, Disk: 2}}

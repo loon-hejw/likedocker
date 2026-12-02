@@ -113,7 +113,13 @@ func handoffShutdown(conn net.Conn) error {
 	}
 	var send error
 	err = raw.Control(func(fd uintptr) {
-		send = unix.Sendmsg(3, []byte{1}, unix.UnixRights(int(fd)), nil, 0)
+		rights := unix.UnixRights(int(fd))
+		for {
+			send = unix.Sendmsg(3, []byte{1}, rights, nil, 0)
+			if !errors.Is(send, unix.EINTR) {
+				break
+			}
+		}
 	})
 	return errors.Join(err, send)
 }

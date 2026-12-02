@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/hejw/likedocker/internal/policy"
@@ -87,24 +88,30 @@ func runImageCommand(raw string, image bool) error {
 		}
 	}
 	installing := os.Getenv("LIKEDOCKER_PACKAGE_INSTALL") == "1"
+	var isolated []string
 	root := "/"
 	if image {
 		root = filepath.Join(imageMount, "rootfs")
 		if os.Getenv("LIKEDOCKER_IMAGE_WRITABLE") == "1" {
 			root = mergedImage
 		}
-		for _, target := range []string{"/workspace", "/home/sandbox", "/tmp"} {
+		targets := []string{"/workspace", "/home/sandbox", "/tmp"}
+		if installing && os.Getenv("LIKEDOCKER_INSTALL_CACHE_DISK") == "1" {
+			targets = append(targets, "/cache")
+		}
+		for _, target := range targets {
 			if installing {
 				flags := uintptr(unix.MS_NOSUID | unix.MS_NODEV)
 				opts := "mode=0555,size=4k"
 				if target == "/tmp" {
 					opts = "mode=1777,size=64m"
 				} else {
-					flags |= unix.MS_RDONLY
+					flags |= unix.MS_RDONLY | unix.MS_NOEXEC
 				}
 				if err := mountImagePath(root, target, "tmpfs", "tmpfs", flags, opts); err != nil {
 					return err
 				}
+				isolated = append(isolated, target)
 				continue
 			}
 			if err := mountImagePath(root, target, target, "", unix.MS_BIND, ""); err != nil {
@@ -164,8 +171,10 @@ func runImageCommand(raw string, image bool) error {
 			return err
 		}
 	}
-	if err := mountGuestCaches(root, image, request.WorkspaceAt); err != nil {
-		return err
+	if !installing {
+		if err := mountGuestCaches(root, image, request.WorkspaceAt); err != nil {
+			return err
+		}
 	}
 	if err := unix.Chroot(root); err != nil {
 		return err
@@ -190,21 +199,24 @@ func runImageCommand(raw string, image bool) error {
 				writableDirs = append(writableDirs, "/cache/"+c.Tool)
 			}
 		}
-		if err := p.ValidateMasks(!image || os.Getenv("LIKEDOCKER_IMAGE_WRITABLE") == "1", request.WorkspaceAt, writableDirs); err != nil {
-			return err
-		}
-		denied, alias := p.DenyRead, request.WorkspaceAt
-		if installing && image {
+		masks := *p
+		alias := request.WorkspaceAt
+		if installing {
 			alias = ""
-			denied = nil
+			masks.DenyRead = nil
 			for _, name := range p.DenyRead {
-				if strings.HasPrefix(name, "/workspace/") || strings.HasPrefix(name, "/home/sandbox/") || strings.HasPrefix(name, "/tmp/") {
-					continue
+				hidden := slices.ContainsFunc(isolated, func(dir string) bool {
+					return strings.HasPrefix(name, dir+"/")
+				})
+				if !hidden {
+					masks.DenyRead = append(masks.DenyRead, name)
 				}
-				denied = append(denied, name)
 			}
 		}
-		if err := policy.MaskReadPaths(denied, alias); err != nil {
+		if err := masks.ValidateMasks(!image || os.Getenv("LIKEDOCKER_IMAGE_WRITABLE") == "1", alias, writableDirs); err != nil {
+			return err
+		}
+		if err := policy.MaskReadPaths(masks.DenyRead, alias); err != nil {
 			return err
 		}
 	}
@@ -257,16 +269,4 @@ func mountImagePath(root, target, source, kind string, flags uintptr, data strin
 	}
 	defer unix.Close(dest)
 	return unix.Mount(source, fmt.Sprintf("/proc/self/fd/%d", dest), kind, flags, data)
-}
-
-func physicalDirectory(path string) error {
-	err := os.Mkdir(path, 0755)
-	if !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	st, err := os.Lstat(path)
-	if err == nil && !st.IsDir() {
-		return fmt.Errorf("%s must be a physical directory", path)
-	}
-	return err
 }

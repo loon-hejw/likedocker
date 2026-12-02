@@ -50,6 +50,9 @@ func (b *Backend) instance(t Task) driver.Instance {
 }
 
 func (b *Backend) prepare(ctx context.Context, s driver.Spec) (*Workload, error) {
+	if s.Driver == "" {
+		s.Driver = b.Kind
+	}
 	if err := driver.ApplyPolicy(&s); err != nil {
 		return nil, err
 	}
@@ -89,7 +92,6 @@ func (b *Backend) prepare(ctx context.Context, s driver.Spec) (*Workload, error)
 	if s.Storage == "" {
 		s.Storage = "local"
 	}
-	s.Driver = b.Kind
 	if s.Network == "" {
 		s.Network = driver.NetNone
 	}

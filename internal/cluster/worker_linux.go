@@ -30,13 +30,13 @@ type workerDisks interface {
 	Inspect(string, string) (*microvm.Task, error)
 	CreateAssigned(string, string, int, int, int, *workspace.Ref) (microvm.Task, error)
 	Start(string) error
-	Remove(string) error
-	FinishRemoval(string, string) error
+	Remove(context.Context, string) error
+	FinishRemoval(context.Context, string, string) error
 }
 
 type worker struct {
 	disks            workerDisks
-	stop             func(string) error
+	stop             func(context.Context, string) error
 	ready            func(string) bool
 	cfg              WorkerConfig
 	host             microvm.Config
@@ -82,7 +82,7 @@ func openVM(cfg WorkerConfig, opts local.Options) (nodeBackend, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &worker{cfg: cfg, host: vm.Config, disks: vm.Config, backend: vm, stop: microvm.Stop, ready: socketReady, kernel: digest, hostname: hostname}, nil
+	return &worker{cfg: cfg, host: vm.Config, disks: vm.Config, backend: vm, stop: microvm.StopContext, ready: socketReady, kernel: digest, hostname: hostname}, nil
 }
 
 func hostCapacity(cfg WorkerConfig) (Report, error) {
@@ -239,17 +239,17 @@ func (w *worker) apply(ctx context.Context, c command) observation {
 					if disk.Host != w.hostname || !disk.ClusterManaged || disk.Spec == nil || !reflect.DeepEqual(*disk.Spec, expected) {
 						return observation{Error: "consumed VM assignment differs"}
 					}
-					if e = w.stop(t.ID); e != nil && !errors.Is(e, os.ErrNotExist) && !errors.Is(e, syscall.ECONNREFUSED) {
+					if e = w.stop(ctx, t.ID); e != nil && !errors.Is(e, microvm.ErrAlreadyStopping) && !errors.Is(e, os.ErrNotExist) && !errors.Is(e, syscall.ECONNREFUSED) {
 						return observation{Error: e.Error()}
 					}
 				}
-				if e = w.host.DiscardConsumed(t.Spec.Storage, expected); e != nil && !errors.Is(e, os.ErrNotExist) {
+				if e = w.host.DiscardConsumed(ctx, t.Spec.Storage, expected); e != nil {
 					return observation{Error: e.Error()}
 				}
 			}
 			out := discardBinding(ctx, t, func(_ context.Context, task Task) (string, error) { return w.inspect(task) }, w.apply)
 			if out.State == taskstate.Absent && out.Error == "" {
-				if e := w.disks.FinishRemoval(t.Spec.Storage, t.ID); e != nil {
+				if e := w.disks.FinishRemoval(ctx, t.Spec.Storage, t.ID); e != nil {
 					out.Error = e.Error()
 				}
 			}
@@ -304,19 +304,19 @@ func (w *worker) apply(ctx context.Context, c command) observation {
 			return out
 		}
 		if state == taskstate.Running {
-			err = w.stop(t.ID)
+			err = w.stop(ctx, t.ID)
 		} else {
 			err = fmt.Errorf("cannot stop disk in state %s", state)
 		}
 	case opRemove:
 		if state == taskstate.Absent {
-			if err := w.disks.FinishRemoval(t.Spec.Storage, t.ID); err != nil {
+			if err := w.disks.FinishRemoval(ctx, t.Spec.Storage, t.ID); err != nil {
 				out.Error = err.Error()
 			}
 			return out
 		}
 		if state == taskstate.Stopped {
-			err = w.disks.Remove(t.ID)
+			err = w.disks.Remove(ctx, t.ID)
 		} else {
 			err = fmt.Errorf("cannot remove disk in state %s", state)
 		}

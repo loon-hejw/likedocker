@@ -12,12 +12,15 @@ import (
 	"reflect"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
 	taskid "github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/core/netutil"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/core/taskstate"
+	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
 )
 
@@ -142,7 +145,13 @@ func (s *supervisor) claimAndRun(profile, id string) error {
 	s.retireWarm = task.Binding
 	err = s.run(profile)
 	if s.retireWarm {
-		return errors.Join(err, store.retire(id, lock))
+		ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+		defer cancel()
+		branch, branchErr := branchLock(ctx, store.task(id), false)
+		if branchErr != nil {
+			return errors.Join(err, branchErr, lock.Close())
+		}
+		return errors.Join(err, store.retire(ctx, id, lock, branch))
 	}
 	// Reporting the stop acknowledges both the durable manifest and release of the remote writer.
 	return errors.Join(err, lock.Close())
@@ -151,6 +160,11 @@ func (s *supervisor) claimAndRun(profile, id string) error {
 func (s *supervisor) run(profile string) error {
 	t := s.task
 	if t.Spec != nil {
+		if t.Spec.Mode == driver.ModeJob {
+			if err := safefs.WorkspaceTarget(t.Spec.WorkingDir); err != nil {
+				return err
+			}
+		}
 		if err := t.Spec.CheckPolicy(); err != nil {
 			return err
 		}
@@ -321,34 +335,48 @@ func (s *supervisor) serve() error {
 	}
 }
 
+var ErrAlreadyStopping = errors.New("task already stopping")
+
 func stopHandler(stops chan<- chan error, closing <-chan struct{}) rpc.Handler {
+	var once sync.Once
+	done := make(chan struct{})
+	var outcome error
 	return func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
 		if r.Op != rpc.OpStop {
 			return rpc.Result{}, errors.New("expected stop")
 		}
-		reply := make(chan error, 1)
+		once.Do(func() {
+			go func() {
+				defer close(done)
+				reply := make(chan error, 1)
+				select {
+				case stops <- reply:
+					outcome = <-reply
+				case <-closing:
+					outcome = ErrAlreadyStopping
+				}
+			}()
+		})
 		select {
-		case stops <- reply:
-		case <-closing:
-			return rpc.Result{}, errors.New("task already stopping")
-		case <-ctx.Done():
-			return rpc.Result{}, ctx.Err()
-		}
-		select {
-		case err := <-reply:
-			return rpc.Result{}, err
+		case <-done:
+			return rpc.Result{}, outcome
 		case <-ctx.Done():
 			return rpc.Result{}, ctx.Err()
 		}
 	}
 }
 
-func Stop(id string) error {
+func Stop(id string) error { return StopContext(context.Background(), id) }
+
+func StopContext(ctx context.Context, id string) error {
 	if !taskid.Valid(id) {
 		return errors.New("invalid task ID")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+	ctx, cancel := context.WithTimeout(ctx, stopTimeout)
 	defer cancel()
 	_, err := rpc.Local(filepath.Join(netutil.RunDir, id, "control.sock")).Call(ctx, rpc.Request{Op: rpc.OpStop})
+	if err != nil && err.Error() == ErrAlreadyStopping.Error() {
+		return ErrAlreadyStopping
+	}
 	return err
 }

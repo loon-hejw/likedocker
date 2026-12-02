@@ -13,6 +13,9 @@ import (
 )
 
 func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) (err error) {
+	if s.Driver == "" {
+		s.Driver = b.Kind
+	}
 	if err := driver.ApplyPolicy(&s); err != nil {
 		return err
 	}

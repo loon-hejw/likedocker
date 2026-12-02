@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/hejw/likedocker/internal/core/filetree"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
 	"golang.org/x/sys/unix"
@@ -30,6 +31,10 @@ func (m *Manager) serveStage(w http.ResponseWriter, r *http.Request, id string, 
 	t, err := m.Running(id)
 	if err != nil || t.Workload == nil || t.Workload.Spec.Mode != driver.ModeJob || t.Workload.Spec.Tenant == "" || t.Workload.Spec.Workspace != nil {
 		http.Error(w, "stage unavailable", 409)
+		return
+	}
+	if err := safefs.WorkspaceTarget(t.Workload.Spec.WorkingDir); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 	dir := m.dataPath(id)

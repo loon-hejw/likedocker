@@ -65,7 +65,7 @@ func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) error {
 			_, err = rpc.Local(filepath.Join(netutil.RunDir, s.ID, "control.sock")).Call(ctx, rpc.Request{Op: opBindWarm, Data: raw})
 			return err
 		}
-		if err = Stop(s.ID); err != nil {
+		if err = StopContext(ctx, s.ID); err != nil {
 			return err
 		}
 	}

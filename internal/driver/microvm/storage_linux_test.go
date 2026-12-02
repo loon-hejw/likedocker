@@ -1,6 +1,7 @@
 package microvm
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/driver"
+	"golang.org/x/sys/unix"
 )
 
 func TestConfiguredRemoteMount(t *testing.T) {
@@ -147,6 +150,65 @@ func testFlushFailure(t *testing.T, parent string) {
 	}
 }
 
+func TestConsumedRemovalWaitsForWriterOnNFS(t *testing.T) {
+	mount := os.Getenv("LIKEDOCKER_TEST_FORK_NFS")
+	if mount == "" {
+		t.Skip("requires a scratch NFS mount")
+	}
+	cfg := Config{Profiles: map[string]Profile{"nfs": {Kind: "nfs", Mount: mount}}}
+	s, err := cfg.Open("nfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	key, err := id.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := s.task(key)
+	if err = os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	spec := driver.Spec{ID: key, Driver: driver.MicroVM, Tenant: "owner"}
+	if err = save(dir, Task{ID: key, Storage: "nfs", Spec: &spec, ClusterManaged: true, Binding: true, State: "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := os.Create(filepath.Join(dir, "writer.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := unix.Flock(int(writer.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	deadline, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancel()
+	if err := cfg.DiscardConsumed(deadline, "nfs", spec); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("discard waiting for writer: %v", err)
+	}
+	wait, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelWait()
+	done := make(chan error, 1)
+	go func() { done <- cfg.DiscardConsumed(wait, "nfs", spec) }()
+	branch, err := branchLock(wait, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.retire(wait, key, writer, branch); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err = cfg.DiscardConsumed(wait, "nfs", spec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(s.path, ".removed-"+key)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retired directory still present: %v", err)
+	}
+}
+
 func TestRemoveWaitsForBranchOnNFS(t *testing.T) {
 	mount := os.Getenv("LIKEDOCKER_TEST_FORK_NFS")
 	if mount == "" {
@@ -177,8 +239,13 @@ func TestRemoveWaitsForBranchOnNFS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	deadline, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := cfg.Remove(deadline, key); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("remove waiting for branch: %v", err)
+	}
 	done := make(chan error, 1)
-	go func() { done <- cfg.Remove(key) }()
+	go func() { done <- cfg.Remove(t.Context(), key) }()
 	select {
 	case err := <-done:
 		guard.Close()

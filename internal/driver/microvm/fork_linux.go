@@ -27,6 +27,9 @@ func branchLock(ctx context.Context, dir string, shared bool) (*os.File, error) 
 		mode = unix.LOCK_SH
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		f, err := os.OpenFile(filepath.Join(dir, "branch.lock"), os.O_CREATE|os.O_RDWR, 0600)
 		if err != nil {
 			return nil, err
@@ -70,6 +73,10 @@ func branchView(id string) *rpc.Client {
 	return rpc.Local(filepath.Join(netutil.RunDir, id, "control.sock"))
 }
 
+func (t Task) warmMember() bool {
+	return t.Binding || t.Spec != nil && t.Spec.Tenant == driver.WarmPoolTenant
+}
+
 func (b *Backend) Fork(ctx context.Context, parent string, children []string) error {
 	if err := driver.ValidateFork(parent, children); err != nil {
 		return err
@@ -88,7 +95,7 @@ func (b *Backend) Fork(ctx context.Context, parent string, children []string) er
 	if err != nil {
 		return err
 	}
-	if t.Spec != nil && t.Spec.Mode != driver.ModeSession || t.State != taskstate.Running && t.State != taskstate.Stopped {
+	if t.warmMember() || t.Spec != nil && t.Spec.Mode != driver.ModeSession || t.State != taskstate.Running && t.State != taskstate.Stopped {
 		return errors.New("fork requires a running or stopped session")
 	}
 	err = filetree.PublishBranches(s.path, parent, children, func(child string) (bool, error) {
@@ -229,12 +236,15 @@ func (b *Backend) Merge(ctx context.Context, child string) (report *workspace.Re
 	if err != nil {
 		return nil, err
 	}
-	if p.State != taskstate.Running {
+	if p.warmMember() || p.State != taskstate.Running {
 		return nil, errors.New("merge requires the parent to be running locally")
 	}
 	t, err = s.load(child)
 	if err != nil {
 		return nil, err
+	}
+	if t.warmMember() {
+		return nil, errors.New("cannot merge a warm pool member")
 	}
 	if t.State == taskstate.Stopped {
 		if err = b.Config.Start(child); err != nil {
@@ -266,7 +276,7 @@ func (b *Backend) WithForkView(ctx context.Context, id string, use func(workspac
 	if err != nil {
 		return err
 	}
-	if !t.ClusterManaged || t.State != taskstate.Running {
+	if t.warmMember() || !t.ClusterManaged || t.State != taskstate.Running {
 		return errors.New("expected a running managed VM")
 	}
 	base := ""

@@ -178,7 +178,7 @@ func (s *Store) finish(t Task, disk *os.File, outcome error) error {
 }
 
 // DiscardConsumed recovers a bind interrupted before its supervisor could retire the disk.
-func (c Config) DiscardConsumed(profile string, expected driver.Spec) error {
+func (c Config) DiscardConsumed(ctx context.Context, profile string, expected driver.Spec) error {
 	if err := driver.ApplyPolicy(&expected); err != nil {
 		return err
 	}
@@ -190,7 +190,26 @@ func (c Config) DiscardConsumed(profile string, expected driver.Spec) error {
 	if !taskid.Valid(expected.ID) {
 		return errors.New("invalid task ID")
 	}
-	branch, err := branchLock(context.Background(), s.task(expected.ID), false)
+	for {
+		err = s.discardConsumed(ctx, expected)
+		if errors.Is(err, os.ErrNotExist) {
+			if _, statErr := os.Lstat(s.task(expected.ID)); errors.Is(statErr, os.ErrNotExist) {
+				return s.finishRemoval(ctx, expected.ID)
+			}
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Store) discardConsumed(ctx context.Context, expected driver.Spec) error {
+	branch, err := branchLock(ctx, s.task(expected.ID), false)
 	if err != nil {
 		return err
 	}
@@ -213,16 +232,16 @@ func (c Config) DiscardConsumed(profile string, expected driver.Spec) error {
 	if !consumed && !failedSource {
 		return errors.Join(errors.New("consumed disk assignment changed"), f.Close(), branch.Close())
 	}
-	return s.retire(expected.ID, f, branch)
+	return s.retire(ctx, expected.ID, f, branch)
 }
 
-func (c Config) Remove(id string) error {
+func (c Config) Remove(ctx context.Context, id string) error {
 	s, _, err := c.Find(id)
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	branch, err := branchLock(context.Background(), s.task(id), false)
+	branch, err := branchLock(ctx, s.task(id), false)
 	if err != nil {
 		return err
 	}
@@ -230,29 +249,24 @@ func (c Config) Remove(id string) error {
 	if err != nil {
 		return errors.Join(err, branch.Close())
 	}
-	return s.retire(id, lock, branch)
+	return s.retire(ctx, id, lock, branch)
 }
 
 // retire drops the public name under the writer lease, then closes the lease
 // before unlink so an NFS client cannot leave a silly-renamed open lock file.
-func (s *Store) retire(id string, locks ...*os.File) error {
+func (s *Store) retire(ctx context.Context, id string, writer, branch *os.File) error {
 	retired := filepath.Join(s.path, ".removed-"+id)
 	err := os.Rename(s.task(id), retired)
-	for _, lock := range locks {
-		err = errors.Join(err, lock.Close())
-	}
+	err = errors.Join(err, writer.Close(), branch.Close())
 	if err != nil {
 		return err
 	}
-	if err := os.RemoveAll(retired); err != nil {
-		return err
-	}
-	return s.dir.Sync()
+	return s.finishRemoval(ctx, id)
 }
 
 // FinishRemoval resumes cleanup after a worker renamed the task and lost its reply.
 // The active task path is never removed here.
-func (c Config) FinishRemoval(profile, id string) error {
+func (c Config) FinishRemoval(ctx context.Context, profile, id string) error {
 	if !taskid.Valid(id) {
 		return errors.New("invalid task ID")
 	}
@@ -261,10 +275,24 @@ func (c Config) FinishRemoval(profile, id string) error {
 		return err
 	}
 	defer s.Close()
-	if err = os.RemoveAll(filepath.Join(s.path, ".removed-"+id)); err != nil {
-		return err
+	return s.finishRemoval(ctx, id)
+}
+
+func (s *Store) finishRemoval(ctx context.Context, id string) error {
+	for {
+		err := os.RemoveAll(filepath.Join(s.path, ".removed-"+id))
+		if err == nil {
+			return s.dir.Sync()
+		}
+		if !errors.Is(err, unix.ENOTEMPTY) && !errors.Is(err, unix.EBUSY) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(40 * time.Millisecond):
+		}
 	}
-	return s.dir.Sync()
 }
 
 func OperatorUID() (int, error) {

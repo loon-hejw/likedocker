@@ -172,7 +172,7 @@ func (b *Backend) Stop(ctx context.Context, key string) error {
 	if v.State == taskstate.Stopped {
 		return nil
 	}
-	return Stop(key)
+	return StopContext(ctx, key)
 }
 
 func (b *Backend) Remove(ctx context.Context, key string, force bool) error {
@@ -181,7 +181,7 @@ func (b *Backend) Remove(ctx context.Context, key string, force bool) error {
 			return err
 		}
 	}
-	return b.Config.Remove(key)
+	return b.Config.Remove(ctx, key)
 }
 
 func (b *Backend) Inspect(_ context.Context, key string) (driver.Instance, error) {
