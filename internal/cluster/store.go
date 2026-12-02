@@ -388,6 +388,8 @@ func (s store) action(ctx context.Context, p Principal, id, op string) error {
 	return tx.Commit()
 }
 
+var errAssignmentChanged = errors.New("sandbox assignment changed during reconciliation")
+
 func (s store) transition(ctx context.Context, t Task, next, reason string) error {
 	var result any
 	if t.Result != nil {
@@ -400,12 +402,12 @@ func (s store) transition(ctx context.Context, t Task, next, reason string) erro
 	update, err := s.db.ExecContext(ctx, `UPDATE lksb_tasks SET state=$4,failure=$5,provisioned=$6,result=CASE WHEN $4='deleted' THEN NULL ELSE COALESCE($7::bytea,result) END,
 	recovery_from=CASE WHEN $4='recovery' THEN state ELSE '' END,
 	disk_ms=$8,boot_ms=$9,ready=CASE WHEN (state IN ('starting','binding','forking') OR recovery_from='starting') AND $4='running' THEN now() ELSE ready END,last_used=now()
-	WHERE id=$1 AND node_id=$2 AND state=$3 AND (state<>'binding' OR deleting=$10)`, t.ID, t.Node, t.State, next, reason, t.Provisioned, result, t.DiskMS, t.BootMS, t.Deleting)
+	WHERE id=$1 AND node_id=$2 AND state=$3 AND (state NOT IN ('binding','forking') OR deleting=$10)`, t.ID, t.Node, t.State, next, reason, t.Provisioned, result, t.DiskMS, t.BootMS, t.Deleting)
 	if err == nil {
 		var count int64
 		count, err = update.RowsAffected()
 		if err == nil && count != 1 {
-			return errors.New("sandbox assignment changed during reconciliation")
+			return errAssignmentChanged
 		}
 		if err == nil {
 			if s.changed != nil {
@@ -464,18 +466,22 @@ func (s store) nextDeadline(ctx context.Context) (time.Duration, error) {
 		       THEN t.last_used + $1*interval '1 second' END) AS deadline
 		  FROM lksb_tasks t LEFT JOIN lksb_sandbox_claims c ON t.id=c.sandbox_id
 		  WHERE NOT t.deleting AND t.state<>'deleted') deadlines WHERE deadline>now()`, s.limits.IdleSeconds).Scan(&seconds)
-	return time.Duration(seconds * float64(time.Second)), err
+	return time.Duration(min(max(seconds, 0), rescanInterval.Seconds()) * float64(time.Second)), err
 }
 
 type dueTask struct {
-	id, state, failure string
-	deleting           bool
+	id, state, failure          string
+	deleting, snapshotDiscarded bool
+	holders                     int64
 }
 
 func (s store) due(ctx context.Context) ([]dueTask, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.state,t.deleting,t.failure FROM lksb_tasks t LEFT JOIN lksb_nodes n ON t.node_id=n.id
+	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.state,t.deleting,t.failure,t.snapshot_discarded,
+	CASE WHEN t.state='removing' THEN (SELECT count(*) FROM lksb_task_holders h WHERE h.task_id=t.id) ELSE 0 END
+	FROM lksb_tasks t LEFT JOIN lksb_nodes n ON t.node_id=n.id
 	WHERE t.state='removing' OR (n.seen>now()-$1*interval '1 second' AND n.id=ANY($3) AND (
 	t.state IN ('forking','binding','starting','executing','stopping','recovery')
+	OR (t.state='failed' AND t.deleting AND t.fork_parent<>'' AND NOT t.provisioned)
 	OR (t.state='running' AND (t.spec->>'kind'='job' OR t.deleting OR
 	($2>0 AND t.tenant<>'@likedocker-warm-pool' AND t.last_used < now()-$2*interval '1 second') OR NOT (n.report->'live' ? t.id)))))
 	ORDER BY t.last_used,t.id`, offlineAfter.Seconds(), s.limits.IdleSeconds, pq.Array(s.workers))
@@ -486,7 +492,7 @@ func (s store) due(ctx context.Context) ([]dueTask, error) {
 	var out []dueTask
 	for rows.Next() {
 		var row dueTask
-		if err = rows.Scan(&row.id, &row.state, &row.deleting, &row.failure); err != nil {
+		if err = rows.Scan(&row.id, &row.state, &row.deleting, &row.failure, &row.snapshotDiscarded, &row.holders); err != nil {
 			return nil, err
 		}
 		out = append(out, row)

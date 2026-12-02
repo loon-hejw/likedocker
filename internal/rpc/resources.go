@@ -111,7 +111,7 @@ func RecordExec(taskDir string, run func() (Result, error)) (Result, error) {
 	if err = safefs.WriteJSON(dir, key+".json", res); err != nil {
 		return res, fmt.Errorf("command completed, saving log: %w", err)
 	}
-	return res, trimLogs(lock)
+	return res, trimLogs(lock, key+".json")
 }
 
 type LogEntry struct {
@@ -224,10 +224,14 @@ func firstPage(dir *os.File, allow func(os.DirEntry) bool) ([]os.DirEntry, error
 	return h.items, err
 }
 
-func trimLogs(dir *os.File) error {
+func trimLogs(dir *os.File, keep string) error {
 	const maxCount = 1000
 	const maxBytes = 32 << 20
-	var total int64
+	protected, err := os.Stat(filepath.Join(dir.Name(), keep))
+	if err != nil {
+		return err
+	}
+	total := protected.Size()
 	h := entryHeap[os.FileInfo]{less: func(a, b os.FileInfo) bool {
 		if a.ModTime().Equal(b.ModTime()) {
 			return a.Name() < b.Name()
@@ -236,7 +240,7 @@ func trimLogs(dir *os.File) error {
 	}}
 	return walkEntries(dir, func(e os.DirEntry) error {
 		key, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || !id.Valid(key) {
+		if e.Name() == keep || !ok || !id.Valid(key) {
 			return nil
 		}
 		st, err := e.Info()
@@ -245,7 +249,7 @@ func trimLogs(dir *os.File) error {
 		}
 		total += st.Size()
 		heap.Push(&h, st)
-		for h.Len() > maxCount || total > maxBytes {
+		for h.Len() > 0 && (h.Len()+1 > maxCount || total > maxBytes) {
 			old := heap.Pop(&h).(os.FileInfo)
 			if err := os.Remove(filepath.Join(dir.Name(), old.Name())); err != nil {
 				return err

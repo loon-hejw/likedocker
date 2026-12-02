@@ -146,8 +146,8 @@ func (s *server) loop(ctx context.Context, checkSession func(context.Context) er
 		at          time.Time
 	}
 	retryAt := make(map[string]retry)
-	slots := make(chan struct{}, maxConcurrentReconciles)
-	available := make(chan struct{}, 1)
+	inFlight := make(map[string]bool)
+	finished := make(chan retry, maxConcurrentReconciles)
 	last := ""
 	var active sync.WaitGroup
 	defer active.Wait()
@@ -192,8 +192,11 @@ func (s *server) loop(ctx context.Context, checkSession func(context.Context) er
 		for offset := range len(ids) {
 			task := ids[(start+offset)%len(ids)]
 			id := task.id
-			if len(slots) == cap(slots) {
+			if len(inFlight) == maxConcurrentReconciles {
 				break
+			}
+			if inFlight[id] {
+				continue
 			}
 			if next, found := retryAt[id]; found && next.observation == task {
 				delay = min(delay, next.at.Sub(now))
@@ -205,18 +208,13 @@ func (s *server) loop(ctx context.Context, checkSession func(context.Context) er
 			}
 			// Repeated observations of the same pending state get a short
 			// retry delay. Finishing a slot still admits other tasks immediately.
-			retryAt[id] = retry{task, now.Add(1500 * time.Millisecond)}
 			last = id
-			slots <- struct{}{}
+			inFlight[id] = true
 			active.Add(1)
 			go func() {
 				defer active.Done()
 				defer func() {
-					<-slots
-					select {
-					case available <- struct{}{}:
-					default:
-					}
+					finished <- retry{task, time.Now().Add(1500 * time.Millisecond)}
 				}()
 				defer release()
 				defer observeReconcile()()
@@ -229,7 +227,10 @@ func (s *server) loop(ctx context.Context, checkSession func(context.Context) er
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-available:
+		case done := <-finished:
+			id := done.observation.id
+			delete(inFlight, id)
+			retryAt[id] = done
 		case <-s.wake:
 		case <-timer.C:
 		}
@@ -257,6 +258,24 @@ func (s *server) reconcile(ctx context.Context, id string) error {
 	switch t.State {
 	case forkState:
 		return s.reconcileFork(ctx, t)
+	case taskstate.Failed:
+		if !t.Deleting || t.ForkParent == "" || t.Provisioned {
+			return nil
+		}
+		o, err := s.rpc(ctx, t, opStatus, rpc.Request{})
+		if err != nil {
+			return err
+		}
+		switch o.State {
+		case taskstate.Absent, taskstate.Stopped:
+			t.Provisioned = o.State == taskstate.Stopped
+			return s.store.transition(ctx, t, taskstate.Removing, "")
+		case taskstate.Running:
+			t.Provisioned = true
+			return s.store.transition(ctx, t, taskstate.Stopping, "")
+		default:
+			return fmt.Errorf("verify deleting fork child: %s %s", o.State, o.Error)
+		}
 	case bindingState:
 		return s.reconcileClaim(ctx, t)
 	case taskstate.Starting:

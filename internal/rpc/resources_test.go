@@ -62,12 +62,13 @@ func TestLogRotationKeepsMostRecent(t *testing.T) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	// Older generations can all have a later, identical mtime after a clock adjustment.
+	when := time.Now().AddDate(1, 0, 0).Truncate(24 * time.Hour)
 	for i := range 1001 {
 		name := filepath.Join(dir, fmt.Sprintf("%024x.json", i))
 		if err := os.WriteFile(name, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		when := time.Unix(int64(i), 0)
 		if err := os.Chtimes(name, when, when); err != nil {
 			t.Fatal(err)
 		}
@@ -83,7 +84,7 @@ func TestLogRotationKeepsMostRecent(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%024x.json", 0))); !os.IsNotExist(err) {
 		t.Fatal("oldest log retained", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, res.ExecutionID+".json")); err != nil {
+	if _, err := ExecutionLogs(parent, Request{Op: OpLog, Path: res.ExecutionID}); err != nil {
 		t.Fatal(err)
 	}
 }

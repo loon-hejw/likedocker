@@ -215,26 +215,51 @@ func (s *server) reconcileFork(ctx context.Context, child Task) error {
 			switch o.State {
 			case taskstate.Absent:
 				state = taskstate.Failed
-				if t.Deleting {
-					state = taskstate.Deleted
-				}
 			case taskstate.Running, taskstate.Stopped:
 				state = o.State
 			default:
 				state = taskstate.Recovery
 			}
 		}
-		t.Provisioned = state != taskstate.Failed && state != taskstate.Deleted
+		if err = s.finishForkChild(ctx, t, state, out.Error); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *server) finishForkChild(ctx context.Context, t Task, observed, failure string) error {
+	node, parent := t.Node, t.ForkParent
+	for t.State == forkState && t.Node == node && t.ForkParent == parent {
+		t.Provisioned = observed != taskstate.Failed
+		next := observed
+		if t.Deleting {
+			switch observed {
+			case taskstate.Failed:
+				next = taskstate.Deleted
+			case taskstate.Stopped:
+				next = taskstate.Removing
+			case taskstate.Running:
+				next = taskstate.Stopping
+			}
+		}
 		reason := ""
-		if state == taskstate.Failed || state == taskstate.Recovery {
-			reason = out.Error
+		if next == taskstate.Failed || next == taskstate.Recovery {
+			reason = failure
 		}
 		if !t.Provisioned && t.Spec.backend() != driver.MicroVM {
-			if err = s.store.ackCleanup(ctx, t.ID, t.Node, opRemove); err != nil {
+			if err := s.store.ackCleanup(ctx, t.ID, node, opRemove); err != nil {
 				return err
 			}
 		}
-		if err = s.store.transition(ctx, t, state, reason); err != nil {
+		err := s.store.transition(ctx, t, next, reason)
+		if !errors.Is(err, errAssignmentChanged) {
+			return err
+		}
+		// DELETE can change a sibling after status was observed. Reapply just
+		// that observation to its current assignment, without another fork RPC.
+		t, err = s.store.task(ctx, t.ID)
+		if err != nil {
 			return err
 		}
 	}

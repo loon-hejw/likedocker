@@ -85,6 +85,12 @@ func TestForkReservesAnIdempotentBatchOnItsParentsNode(t *testing.T) {
 			case c.Op == "fork":
 				jsonReply(w, 200, observation{Error: "batch interrupted"})
 			case c.Op == opStatus && c.Task.ID == children[0]:
+				// DELETE arrives after this sibling was read, before its status reply.
+				if err := st.action(ctx, p, c.Task.ID, "delete"); err != nil {
+					t.Error(err)
+				}
+				jsonReply(w, 200, observation{State: "absent"})
+			case c.Op == opRemove && c.Task.ID == children[0]:
 				jsonReply(w, 200, observation{State: "absent"})
 			default:
 				jsonReply(w, 200, observation{State: "running"})
@@ -116,10 +122,10 @@ func TestForkReservesAnIdempotentBatchOnItsParentsNode(t *testing.T) {
 		}
 	}
 	partial.Store(true)
-	if _, err := st.db.Exec("UPDATE lksb_tasks SET state='forking',deleting=(id=$1) WHERE id=$1 OR id=$2", children[0], children[1]); err != nil {
+	if _, err := st.db.Exec("UPDATE lksb_tasks SET state='forking',deleting=false WHERE id=$1 OR id=$2", children[0], children[1]); err != nil {
 		t.Fatal(err)
 	}
-	if err = control.reconcileFork(ctx, first); err != nil {
+	if err = control.reconcileFork(ctx, Task{ID: children[1], ForkParent: parent.ID}); err != nil {
 		t.Fatal(err)
 	}
 	for i, want := range []string{"deleted", "running"} {
@@ -129,4 +135,21 @@ func TestForkReservesAnIdempotentBatchOnItsParentsNode(t *testing.T) {
 		}
 	}
 
+	// Upgrade an unprovisioned sibling left behind by an older controller.
+	if _, err = st.db.Exec("UPDATE lksb_tasks SET state='failed',deleting=true,provisioned=false WHERE id=$1", children[0]); err != nil {
+		t.Fatal(err)
+	}
+	due, err := st.due(ctx)
+	if err != nil || !slices.ContainsFunc(due, func(t dueTask) bool { return t.id == children[0] }) {
+		t.Fatalf("historical deletion not due: %+v, %v", due, err)
+	}
+	for _, want := range []string{"removing", "deleted"} {
+		if err = control.reconcile(ctx, children[0]); err != nil {
+			t.Fatal(err)
+		}
+		child, err := st.task(ctx, children[0])
+		if err != nil || child.State != want {
+			t.Fatalf("historical deletion: %s, %v", child.State, err)
+		}
+	}
 }

@@ -17,5 +17,9 @@ func TestWorkspaceGuestValidatesWritableRootMasks(t *testing.T) {
 		if err := ApplyPolicy(&s); (err == nil) != tc.accepted {
 			t.Errorf("%s: %v", tc.path, err)
 		}
+		s.Driver = ""
+		if err := Validate(MicroVM, Capabilities{Modes: []Mode{ModeSession}, Networks: []NetworkPolicy{NetNone}}, s); (err == nil) != tc.accepted {
+			t.Errorf("implicitly selected microVM with %s: %v", tc.path, err)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -244,6 +245,30 @@ func TestJobLostReplyAndRecovery(t *testing.T) {
 	}
 }
 
+type disconnectedMetricsWriter struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (w *disconnectedMetricsWriter) Write([]byte) (int, error) {
+	w.writes++
+	return 0, io.ErrClosedPipe
+}
+
+func TestMetricsWriteFailureAbortsResponse(t *testing.T) {
+	key := sha256.Sum256([]byte("metrics-test"))
+	s := server{cfg: ServerConfig{Credentials: map[string]Principal{hex.EncodeToString(key[:]): {Tenant: "t", Owner: "operator", Permissions: []string{permissionNodes}}}}}
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer metrics-test")
+	w := &disconnectedMetricsWriter{ResponseRecorder: httptest.NewRecorder()}
+	defer func() {
+		if p := recover(); p != http.ErrAbortHandler || w.writes != 1 {
+			t.Fatalf("metrics disconnect: panic %v, %d writes", p, w.writes)
+		}
+	}()
+	s.routes().ServeHTTP(w, req)
+}
+
 func TestIdentityAndRPCBoundaries(t *testing.T) {
 	d := sha256.Sum256([]byte("a-test-credential"))
 	cfg := ServerConfig{Credentials: map[string]Principal{hex.EncodeToString(d[:]): {Tenant: "t", Owner: "u", Permissions: []string{"read"}}}}
@@ -459,6 +484,77 @@ func (q *queuedReconciles) task(ctx context.Context, id string) (Task, error) {
 	case <-ctx.Done():
 	}
 	return Task{ID: id, State: taskstate.Queued}, nil
+}
+
+func TestReconcileBackoffStartsAtCompletion(t *testing.T) {
+	q := &queuedReconciles{ids: []string{"pending"}, entered: make(chan string, 1), release: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(t.Context())
+	s := server{store: q}
+	done := make(chan error, 1)
+	go func() { done <- s.loop(ctx, func(context.Context) error { return nil }) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-q.entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("scheduler did not start")
+	}
+	time.Sleep(1550 * time.Millisecond)
+	q.release <- struct{}{}
+	select {
+	case <-q.entered:
+		t.Fatal("unchanged state retried immediately after a slow operation")
+	case <-time.After(250 * time.Millisecond):
+	}
+	select {
+	case <-q.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("pending task did not retry")
+	}
+}
+
+func TestCleanupReceiptsAndDistantDeadline(t *testing.T) {
+	st := testStore(t)
+	ctx := t.Context()
+	p := Principal{Tenant: "red", Owner: "alice"}
+	spec := Spec{Storage: "nfs"}
+	if err := spec.normalize(p); err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.submit(ctx, p, "cleanup", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.db.Exec("UPDATE lksb_tasks SET state='removing',expires_at=now()+interval '1000 years' WHERE id=$1", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	delay, err := st.nextDeadline(ctx)
+	if err != nil || delay != rescanInterval {
+		t.Fatalf("distant deadline: %v, %v", delay, err)
+	}
+	if _, err = st.db.Exec("INSERT INTO lksb_task_holders(task_id,node_id) VALUES($1,'a')", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	progress := func(discarded bool, holders int64) {
+		t.Helper()
+		due, err := st.due(ctx)
+		if err != nil || len(due) != 1 || due[0].snapshotDiscarded != discarded || due[0].holders != holders {
+			t.Fatalf("cleanup progress: %+v, %v", due, err)
+		}
+	}
+	progress(false, 1)
+	if err = st.ackCleanup(ctx, task.ID, "a", opDiscard); err != nil {
+		t.Fatal(err)
+	}
+	progress(true, 1)
+	if err = st.ackCleanup(ctx, task.ID, "a", opRemove); err != nil {
+		t.Fatal(err)
+	}
+	progress(true, 0)
 }
 
 func TestReconcileBoundsAndRotates(t *testing.T) {

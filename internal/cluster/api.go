@@ -45,7 +45,10 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /metrics", s.authorize(permissionNodes, func(w http.ResponseWriter, r *http.Request, p Principal) error {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		_, err := fmt.Fprintf(w, "# TYPE likedocker_reconciles_active gauge\nlikedocker_reconciles_active %d\n# TYPE likedocker_reconciles_total counter\nlikedocker_reconciles_total %d\n", activeReconciles.Load(), totalReconciles.Load())
-		return err
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return nil
 	}))
 	mux.HandleFunc("POST /internal/nodes/{id}", s.heartbeat)
 	handle := func(pattern, perm string, handler authorizedHandler) {
