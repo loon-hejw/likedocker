@@ -16,6 +16,12 @@ import (
 )
 
 func TestWorkerDiscardsClaimThatFinishesStartingOnNFS(t *testing.T) {
+	t.Run("socket not ready", func(t *testing.T) { testCancelStartingClaim(t, true) })
+	t.Run("stop completes during boot", func(t *testing.T) { testCancelStartingClaim(t, false) })
+}
+
+func testCancelStartingClaim(t *testing.T, missedSocket bool) {
+	t.Helper()
 	mount := os.Getenv("LIKEDOCKER_TEST_FORK_NFS")
 	if mount == "" {
 		t.Skip("requires a scratch NFS mount")
@@ -50,12 +56,14 @@ func TestWorkerDiscardsClaimThatFinishesStartingOnNFS(t *testing.T) {
 	w.stop = func(context.Context, string) error {
 		stops++
 		if stops == 1 {
-			// The boot completes just after the recovered worker misses control.sock.
+			// Boot publishes the bound identity while the first Stop is connecting.
 			disk.State, disk.Binding = taskstate.Running, false
 			if err := save(); err != nil {
 				return err
 			}
-			return os.ErrNotExist
+			if missedSocket {
+				return os.ErrNotExist
+			}
 		}
 		disk.State, disk.Host = taskstate.Stopped, ""
 		return errors.Join(save(), writer.Close())
@@ -63,7 +71,11 @@ func TestWorkerDiscardsClaimThatFinishesStartingOnNFS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	out := w.apply(ctx, command{Task: task, Op: bindClaim})
-	if stops != 2 || out.Error != "" || out.State != taskstate.Absent {
+	wantStops := 1
+	if missedSocket {
+		wantStops++
+	}
+	if stops != wantStops || out.Error != "" || out.State != taskstate.Absent {
 		t.Fatalf("cancelled claim: %+v after %d stops", out, stops)
 	}
 }

@@ -251,7 +251,8 @@ func consumedAssignment(t Task, profile string, expected driver.Spec) error {
 		return errors.New("disk does not belong to a cluster assignment")
 	}
 	if reflect.DeepEqual(*t.Spec, expected) {
-		if t.Binding || t.State == taskstate.Faulted {
+		// The worker's first Stop may already have finished while boot cleared Binding.
+		if t.Binding || t.State == taskstate.Stopped || t.State == taskstate.Faulted {
 			return nil
 		}
 		if t.State == taskstate.Running {
