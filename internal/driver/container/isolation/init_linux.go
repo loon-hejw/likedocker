@@ -196,7 +196,28 @@ func (c Config) rootfs() error {
 	if err = unix.Mount("tmpfs", shm, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "mode=1777,size=64m"); err != nil {
 		return err
 	}
-	for _, m := range [][2]string{{c.Workspace, "/workspace"}, {c.Home, "/home/sandbox"}, {c.Temp, "/tmp"}} {
+	// Bind from this mount namespace. The inherited descriptor identifies the
+	// expected inode but still refers to the parent's mount namespace.
+	expected := os.NewFile(3, "workspace")
+	defer expected.Close()
+	original, err := expected.Stat()
+	if err != nil {
+		return err
+	}
+	pinned, err := safefs.OpenPhysicalDirectory(c.Workspace)
+	if err != nil {
+		return err
+	}
+	defer pinned.Close()
+	info, err := pinned.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(original, info) {
+		return errors.New("workspace changed before bind")
+	}
+	workspaceFD := fmt.Sprintf("/proc/self/fd/%d", pinned.Fd())
+	for _, m := range [][2]string{{workspaceFD, "/workspace"}, {c.Home, "/home/sandbox"}, {c.Temp, "/tmp"}} {
 		if err := bind(root, m[0], m[1], false); err != nil {
 			return err
 		}
@@ -207,7 +228,7 @@ func (c Config) rootfs() error {
 		}
 	}
 	if c.WorkspaceTarget != "" && c.WorkspaceTarget != "/workspace" {
-		if err := bind(root, c.Workspace, c.WorkspaceTarget, false); err != nil {
+		if err := bind(root, workspaceFD, c.WorkspaceTarget, false); err != nil {
 			return err
 		}
 	}

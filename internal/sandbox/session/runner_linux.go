@@ -26,6 +26,9 @@ func (m *Manager) runCommand(ctx context.Context, dir string, t Task, opts execu
 	ws := opts.workspace
 	if ws == "" {
 		ws = filepath.Join(dir, "workspace")
+		if t.Workspace != nil {
+			ws = m.slot(t.ID).Work()
+		}
 	}
 	c := isolation.Config{CacheMounts: opts.caches, BundleRoot: filepath.Join(m.runtimeDir, "rootfs"), Workspace: ws, Home: filepath.Join(dir, "home"), Temp: filepath.Join(dir, "tmp"), WorkingDir: "/workspace", Args: req.Args}
 	c.Env = []string{"PATH=/workspace/.venv/bin:/usr/local/bin:/usr/bin:/bin", "HOME=/home/sandbox", "TMPDIR=/tmp", "VIRTUAL_ENV=/workspace/.venv", "SHELL=/bin/bash", "LANG=C.UTF-8", "PYTHONNOUSERSITE=1", "PIP_DISABLE_PIP_VERSION_CHECK=1", "npm_config_update_notifier=false", "GIT_TERMINAL_PROMPT=0"}

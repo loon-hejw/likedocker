@@ -112,7 +112,13 @@ func launch(ctx context.Context, c Config, group *os.File, stdin io.Reader, stdo
 	if err != nil {
 		return process.Result{}, err
 	}
+	workspace, err := safefs.OpenPhysicalDirectory(c.Workspace)
+	if err != nil {
+		return process.Result{}, err
+	}
+	defer workspace.Close()
 	cmd := exec.CommandContext(ctx, "/proc/self/exe", Command)
+	cmd.ExtraFiles = []*os.File{workspace}
 	cmd.Env = []string{"LIKEDOCKER_SANDBOX_INIT=" + string(config)}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{

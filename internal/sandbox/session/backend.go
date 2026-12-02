@@ -11,6 +11,7 @@ import (
 	"github.com/hejw/likedocker/internal/cgroups"
 	taskid "github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/driver"
+	"github.com/hejw/likedocker/internal/driver/container/isolation"
 	"github.com/hejw/likedocker/internal/egress"
 	"github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -226,7 +227,20 @@ func (b *Backend) RunJob(ctx context.Context, s driver.Spec, streams driver.JobI
 	if err = b.Start(ctx, inst.ID); err != nil {
 		return -1, err
 	}
-	res, err := b.Manager.runJob(ctx, inst.ID, execution{stdin: streams.Stdin, workspace: streams.WorkspaceDir, workdir: s.WorkingDir, stdout: streams.Stdout, stderr: streams.Stderr}, rpc.Request{Op: rpc.OpExec, Args: s.Args, Timeout: s.TimeoutSec})
+	var res rpc.Result
+	run := func(dir string) (bool, error) {
+		var runErr error
+		res, runErr = b.Manager.runJob(ctx, inst.ID, execution{stdin: streams.Stdin, workspace: dir, workdir: s.WorkingDir, stdout: streams.Stdout, stderr: streams.Stderr}, rpc.Request{Op: rpc.OpExec, Args: s.Args, Timeout: s.TimeoutSec})
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return false, ctx.Err()
+		}
+		return !res.TimedOut, runErr
+	}
+	if b.Kind == driver.Container {
+		err = isolation.WithJobWorkspace(ctx, streams.WorkspaceDir, b.Manager.dataPath(inst.ID), run)
+	} else {
+		_, err = run(streams.WorkspaceDir)
+	}
 	if err != nil {
 		return -1, err
 	}

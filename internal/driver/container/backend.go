@@ -14,6 +14,7 @@ import (
 	"github.com/hejw/likedocker/internal/core/storage"
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/driver"
+	"github.com/hejw/likedocker/internal/driver/container/isolation"
 	"github.com/hejw/likedocker/internal/image"
 	"github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/registry"
@@ -341,12 +342,31 @@ func (b *Backend) RunJob(ctx context.Context, s driver.Spec, streams driver.JobI
 			return -1, err
 		}
 	}
-	spec := containerSpec(s)
-	if s.TimeoutSec > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(s.TimeoutSec)*time.Second)
-		defer cancel()
+	if streams.WorkspaceDir != "" {
+		if err := storage.PrivateStateRoot(b.Store.Root); err != nil {
+			return -1, err
+		}
 	}
+	err = isolation.WithJobWorkspace(ctx, streams.WorkspaceDir, b.Store.Root, func(dir string) (bool, error) {
+		streams.WorkspaceDir = dir
+		runCtx := ctx
+		if s.TimeoutSec > 0 {
+			var cancel context.CancelFunc
+			runCtx, cancel = context.WithTimeout(ctx, time.Duration(s.TimeoutSec)*time.Second)
+			defer cancel()
+		}
+		var runErr error
+		code, runErr = b.runClassicJob(runCtx, s, streams)
+		return runCtx.Err() == nil, runErr
+	})
+	if err != nil {
+		return -1, err
+	}
+	return code, nil
+}
+
+func (b *Backend) runClassicJob(ctx context.Context, s driver.Spec, streams driver.JobIO) (code int, err error) {
+	spec := containerSpec(s)
 	spec.Context = ctx
 	spec.Stdin, spec.Stdout, spec.Stderr = streams.Stdin, streams.Stdout, streams.Stderr
 	if streams.WorkspaceDir != "" {

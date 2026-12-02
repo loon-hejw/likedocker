@@ -2,6 +2,9 @@
 """Exercise the same public session and Pipeline contract on each installed driver."""
 import argparse
 import json
+import os
+import re
+import stat
 import uuid
 from pathlib import Path
 import subprocess
@@ -41,6 +44,18 @@ def pipeline(binary, driver, directory, image, storage, remote=()):
     output = run([*args, config], 1)
     assert "exit 19" in output.stderr and "failed-log" in output.stderr, output
     if driver == "container" and image and not remote:
+        if os.geteuid() == 0:
+            spec["stages"] = [{"name": "artifacts", "steps": [
+                "echo data > artifact && chmod 6640 artifact && ln artifact linked",
+                "exit 19",
+            ]}]
+            config.write_text(json.dumps(spec))
+            output = run([*args, "--keep-workspace", config], 1)
+            assert "exit 19" in output.stderr, output
+            kept = Path(re.search(r"\(workspace (.+)\)", output.stdout).group(1))
+            artifact = kept / "artifact"
+            assert artifact.read_text() == "data\n" and stat.S_IMODE(artifact.stat().st_mode) == 0o640
+            assert artifact.samefile(kept / "linked")
         # The user-namespace driver must preserve the bounded shared-memory mount.
         spec["workdir"] = "/dev/shm"
         spec["stages"] = [{"name": "reserved", "steps": ["true"]}]
