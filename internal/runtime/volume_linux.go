@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/hejw/likedocker/internal/state"
 	"github.com/hejw/likedocker/internal/volume"
+	"golang.org/x/sys/unix"
 )
 
 // The same store lock covers mount preparation through publishing the Running
@@ -21,12 +21,40 @@ func MigrateVolume(ctx context.Context, root, name string, nobody bool) error {
 	if os.Geteuid() != 0 {
 		return errors.New("volume migration requires root")
 	}
-	vs := volume.NewStore(root)
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	vs := volume.NewStore(abs)
+	if filepath.Base(name) != name || !vs.IsNamedSource(vs.Path(name)) {
+		return errors.New("invalid volume name")
+	}
 	lock, err := vs.Lock()
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	if err := unusedVolume(ctx, vs, name); err != nil {
+		return err
+	}
+	backing, err := reserveIDs(volumeReservation)
+	if err != nil {
+		return err
+	}
+	return vs.Migrate(ctx, name, backing.UID, backing.GID, nobody)
+}
+
+func RemoveVolume(ctx context.Context, root, name string) error {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	vs := volume.NewStore(abs)
+	return vs.Remove(name, func() error { return unusedVolume(ctx, vs, name) })
+}
+
+func unusedVolume(ctx context.Context, vs *volume.Store, name string) error {
+	root := vs.Root
 	st := state.NewStore(root)
 	entries, err := os.ReadDir(filepath.Join(root, "containers"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -48,28 +76,31 @@ func MigrateVolume(ctx context.Context, root, name string, nobody bool) error {
 			continue
 		}
 		for _, m := range c.Mounts {
-			if m.Source == legacy || m.Source == vs.Path(name) {
+			source, err := filepath.Abs(m.Source)
+			if err != nil {
+				return err
+			}
+			if source == legacy || source == vs.Path(name) || source == filepath.Join(vs.Path(name), "data") {
 				return fmt.Errorf("volume in use by container %s", c.ID)
 			}
 		}
 	}
-	if _, err := os.Lstat(legacy); err == nil {
-		if err := checkVolumeMounts(legacy); err != nil {
+	for _, source := range []string{legacy, vs.Path(name)} {
+		if _, err := os.Lstat(source); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
 			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		if err := checkVolumeMounts(ctx, source); err != nil {
+			return err
+		}
 	}
-	backing, err := reserveIDs(volumeReservation)
-	if err != nil {
-		return err
-	}
-	return vs.Migrate(ctx, name, backing.UID, backing.GID, nobody)
+	return nil
 }
 
 // Compare filesystem-relative mount roots, including mounts held in another
 // container's namespace or attached via an alternate state directory.
-func checkVolumeMounts(path string) error {
+func checkVolumeMounts(ctx context.Context, path string) error {
 	var st unix.Statx_t
 	if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &st); err != nil {
 		return err
@@ -109,9 +140,12 @@ func checkVolumeMounts(path string) error {
 		if _, e := strconv.Atoi(d.Name()); e != nil {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		dir := filepath.Join("/proc", d.Name())
 		ns, e := os.Readlink(filepath.Join(dir, "ns", "mnt"))
-		if errors.Is(e, os.ErrNotExist) {
+		if errors.Is(e, os.ErrNotExist) || errors.Is(e, unix.ESRCH) {
 			continue
 		}
 		if e != nil {
@@ -121,7 +155,7 @@ func checkVolumeMounts(path string) error {
 			continue
 		}
 		f, e := os.Open(filepath.Join(dir, "mountinfo"))
-		if errors.Is(e, os.ErrNotExist) {
+		if errors.Is(e, os.ErrNotExist) || errors.Is(e, unix.ESRCH) {
 			continue
 		}
 		if e != nil {
@@ -141,7 +175,10 @@ func checkVolumeMounts(path string) error {
 			}
 		}
 		e = errors.Join(sc.Err(), f.Close())
-		if e != nil && !errors.Is(e, unix.ESRCH) {
+		if errors.Is(e, unix.ESRCH) || errors.Is(e, os.ErrNotExist) {
+			continue
+		}
+		if e != nil {
 			return e
 		}
 		seen[ns] = true

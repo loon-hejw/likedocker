@@ -48,7 +48,7 @@ func addVolumeCommands(rootCmd *cobra.Command, root string) {
 		Short: "Remove a named volume and its data",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := volume.NewStore(root).Remove(args[0]); err != nil {
+			if err := runtime.RemoveVolume(cmd.Context(), root, args[0]); err != nil {
 				return err
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), args[0])

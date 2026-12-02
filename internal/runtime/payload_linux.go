@@ -86,6 +86,7 @@ func Payload(args []string, init bool) error {
 			return err
 		}
 		unix.CloseOnExec(4)
+		unix.CloseOnExec(5)
 	}
 	if init {
 		if os.Getpid() != 1 {
@@ -104,7 +105,16 @@ func Payload(args []string, init bool) error {
 	if err := policy.RestrictSyscalls(); err != nil {
 		return err
 	}
-	return execUser(args)
+	if init {
+		return execUser(args, nil)
+	}
+	// A pollable read lets a normally exiting command stop the signal reader.
+	if err := unix.SetNonblock(5, true); err != nil {
+		return err
+	}
+	control := os.NewFile(5, "foreground exec control")
+	defer control.Close()
+	return execUser(args, control)
 }
 
 // Discover the supervisor's direct namespace-init child. Pin its proc directory

@@ -49,7 +49,19 @@ func privateDirectory(path string, stateRoot bool) error {
 			for _, name := range names {
 				switch name {
 				case "volumes", "containers", "images", "layers", "layers.lock", "roots", "image-roots", "service-subids", "network", "networks", "sandboxes", "tasks", "sessions", "cluster-sessions", "dependency-caches", "cluster-stages",
-					"image-pins", "vm-images", "rootfs-cache", "pipelines":
+					"image-pins", "vm-images", "rootfs-cache", "pipelines", "services":
+				case "lost+found":
+					var child unix.Stat_t
+					if err := unix.Fstatat(fd, name, &child, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+						return err
+					}
+					mount, err := mountRoot(fd)
+					if err != nil {
+						return err
+					}
+					if !mount || child.Mode&unix.S_IFMT != unix.S_IFDIR || child.Uid != st.Uid {
+						return fmt.Errorf("unexpected lost+found in state directory %s", path)
+					}
 				default:
 					return fmt.Errorf("refusing to chmod non-dedicated state root %s (contains %s)", path, name)
 				}

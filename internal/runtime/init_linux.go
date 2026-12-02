@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -105,10 +106,10 @@ func InitMain() error {
 	if os.Getenv("LIKEDOCKER_RESTRICTED") == "1" {
 		return supervisePayload(userArgs)
 	}
-	return execUser(userArgs)
+	return execUser(userArgs, nil)
 }
 
-func execUser(userArgs []string) error {
+func execUser(userArgs []string, control *os.File) error {
 	// Resolve the user command against PATH and exec it, replacing this
 	//    process image. After this call, the user command IS PID 1.
 	finalEnv := mergeEnv(os.Environ(),
@@ -145,7 +146,30 @@ func execUser(userArgs []string) error {
 		}
 		f.Close()
 	}
-	return syscall.Exec(binary, userArgs, finalEnv)
+	if control == nil {
+		return syscall.Exec(binary, userArgs, finalEnv)
+	}
+	cmd := &exec.Cmd{Path: binary, Args: userArgs, Env: finalEnv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+		SysProcAttr: &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var b [1]byte
+		for {
+			if _, err := io.ReadFull(control, b[:]); err != nil {
+				_ = cmd.Process.Kill()
+				return
+			}
+			_ = cmd.Process.Signal(syscall.Signal(b[0]))
+		}
+	}()
+	err = cmd.Wait()
+	control.Close()
+	<-done
+	return err
 }
 
 // openVolumeTarget pins every component to the image root while creating the mount point.

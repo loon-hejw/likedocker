@@ -46,7 +46,7 @@ func TestCreateListRemove(t *testing.T) {
 		t.Errorf("expected 2 volumes, got %d (%v)", len(list), list)
 	}
 
-	if err := s.Remove("vol1"); err != nil {
+	if err := s.Remove("vol1", func() error { return nil }); err != nil {
 		t.Fatalf("Remove vol1: %v", err)
 	}
 	if _, err := os.Stat(s.Path("vol1")); !os.IsNotExist(err) {
@@ -79,7 +79,7 @@ func TestVolumeOperationsValidateNames(t *testing.T) {
 		if err := s.Create(name); err == nil {
 			t.Errorf("Create(%q) succeeded", name)
 		}
-		if err := s.Remove(name); err == nil {
+		if err := s.Remove(name, func() error { return nil }); err == nil {
 			t.Errorf("Remove(%q) succeeded", name)
 		}
 		if name != "" && !filepath.IsAbs(name) {

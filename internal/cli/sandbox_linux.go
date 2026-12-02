@@ -45,7 +45,7 @@ func dispatchSandboxInit(args []string) bool {
 		return true
 	}
 	if len(args) > 1 && (args[0] == ctr.PayloadInit || args[0] == ctr.PayloadExec) {
-		exitOnError(ctr.Payload(args[1:], args[0] == ctr.PayloadInit), "isolated process: ")
+		exitOnError(foregroundExit(ctr.Payload(args[1:], args[0] == ctr.PayloadInit)), "isolated process: ")
 		return true
 	}
 	if len(args) == 1 && args[0] == isolation.LandlockCommand {

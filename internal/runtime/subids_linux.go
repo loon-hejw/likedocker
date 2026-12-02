@@ -85,9 +85,11 @@ func reserveIDs(dir string) (serviceIDs, error) {
 	}
 	usedUID, usedGID := map[int]bool{}, map[int]bool{}
 	for name, r := range leases {
-		if _, e := os.Stat(name); name != volumeReservation && errors.Is(e, os.ErrNotExist) {
-			delete(leases, name)
-			continue
+		if name != volumeReservation {
+			if _, err := os.Stat(name); errors.Is(err, os.ErrNotExist) {
+				delete(leases, name)
+				continue
+			}
 		}
 		usedUID[r.UID], usedGID[r.GID] = true, true
 	}
@@ -176,7 +178,12 @@ func volumeUserNS(ids, backing serviceIDs) (*os.File, error) {
 }
 
 func bindMappedVolume(source string, target, ns *os.File) error {
-	tree, err := unix.OpenTree(unix.AT_FDCWD, source, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+	fd, err := unix.Open(source, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	tree, err := unix.OpenTree(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW|unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
 	if err != nil {
 		return err
 	}
@@ -184,6 +191,9 @@ func bindMappedVolume(source string, target, ns *os.File) error {
 	var backing unix.Stat_t
 	if err := unix.Fstat(tree, &backing); err != nil {
 		return err
+	}
+	if backing.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("named volume %s must be a directory", source)
 	}
 	if backing.Uid < 65536 || backing.Gid < 65536 {
 		return fmt.Errorf("named volume %s has legacy service ownership; migrate its owners before use with subordinate IDs", source)

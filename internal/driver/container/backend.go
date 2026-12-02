@@ -95,8 +95,17 @@ func (b *Backend) service(key string) (driver.Spec, error) {
 	if !id.Valid(key) {
 		return s, os.ErrNotExist
 	}
-	err := storage.ReadJSON(b.servicePath(key), &s)
-	return s, err
+	if err := storage.ReadJSON(b.servicePath(key), &s); err != nil {
+		return s, err
+	}
+	volumes := volume.NewStore(b.Store.Root)
+	for i, m := range s.Mounts {
+		// Historical specs only recorded the resolved store identifier.
+		if !m.Named && m.Source == filepath.Join(b.Store.Root, "volumes", filepath.Base(m.Source)) && volumes.IsNamedSource(m.Source) {
+			s.Mounts[i].Named = true
+		}
+	}
+	return s, nil
 }
 
 func (b *Backend) Create(ctx context.Context, s driver.Spec) (driver.Instance, error) {

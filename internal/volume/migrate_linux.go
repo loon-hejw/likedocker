@@ -112,6 +112,9 @@ type volumeCopy struct {
 
 func (c *volumeCopy) owners(path string, st unix.Stat_t) error {
 	u, g := int(st.Uid), int(st.Gid)
+	if !c.nobody && (u == 65534 || g == 65534) {
+		return fmt.Errorf("ambiguous legacy owner %d:%d on %s; confirm with --legacy-nobody", u, g, path)
+	}
 	if c.nobody {
 		if u == 65534 {
 			u = 0
@@ -147,7 +150,11 @@ func (c *volumeCopy) copyDir(dir *os.File, to string, st unix.Stat_t) error {
 	if err := c.owners(to, st); err != nil {
 		return err
 	}
-	if err := os.Chmod(to, os.FileMode(st.Mode&0777)); err != nil {
+	mode := os.FileMode(st.Mode & 0777)
+	if st.Mode&unix.S_ISVTX != 0 {
+		mode |= os.ModeSticky
+	}
+	if err := os.Chmod(to, mode); err != nil {
 		return err
 	}
 	return syncDirectory(to)

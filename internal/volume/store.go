@@ -87,10 +87,15 @@ type ownership struct {
 	UID, GID int
 }
 
+func (s *Store) IsNamedSource(source string) bool {
+	name := filepath.Base(source)
+	return validName.MatchString(name) && (source == s.Path(name) || source == s.legacy(name))
+}
+
 // Attach resolves current and historical named-volume identifiers under the store lock.
 func (s *Store) Attach(source string, restricted bool, uid, gid int) (string, error) {
 	name := filepath.Base(source)
-	if !validName.MatchString(name) || (source != s.Path(name) && source != s.legacy(name)) {
+	if !s.IsNamedSource(source) {
 		return "", fmt.Errorf("invalid named volume source %q", source)
 	}
 	if err := s.create(name); err != nil {
@@ -157,7 +162,7 @@ func (s *Store) List() ([]string, error) {
 	return slices.Compact(names), nil
 }
 
-func (s *Store) Remove(name string) error {
+func (s *Store) Remove(name string, checkUnused func() error) error {
 	if !validName.MatchString(name) {
 		return fmt.Errorf("invalid volume name %q", name)
 	}
@@ -172,6 +177,9 @@ func (s *Store) Remove(name string) error {
 		return fmt.Errorf("legacy volume %q requires offline migration", name)
 	}
 	if _, err = directory(s.Path(name)); err != nil {
+		return err
+	}
+	if err := checkUnused(); err != nil {
 		return err
 	}
 	return os.RemoveAll(s.Path(name))

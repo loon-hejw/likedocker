@@ -61,14 +61,23 @@ func run(ctx context.Context, cmd *exec.Cmd, limit int, group bool) (Result, err
 	}
 	var err error
 	if group {
-		kill := sync.OnceValue(func() error {
+		var mu sync.Mutex
+		retired := false
+		kill := func() error {
 			err := killProcessGroup(cmd.Process.Pid)
 			if errors.Is(err, unix.ESRCH) {
 				return nil
 			}
 			return err
-		})
-		cmd.Cancel = kill
+		}
+		cmd.Cancel = func() error {
+			mu.Lock()
+			defer mu.Unlock()
+			if retired {
+				return nil
+			}
+			return kill()
+		}
 		if err = cmd.Start(); err != nil {
 			return Result{}, err
 		}
@@ -76,7 +85,13 @@ func run(ctx context.Context, cmd *exec.Cmd, limit int, group bool) (Result, err
 		if err != nil {
 			err = fmt.Errorf("observe process group leader: %w", err)
 		}
-		cleanup := kill()
+		mu.Lock()
+		var cleanup error
+		if err == nil {
+			cleanup = kill()
+		}
+		retired = true
+		mu.Unlock()
 		if cleanup != nil {
 			cleanup = fmt.Errorf("retire process group: %w", cleanup)
 		}

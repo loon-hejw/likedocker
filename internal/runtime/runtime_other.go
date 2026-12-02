@@ -30,4 +30,6 @@ func ExecWithIO(*state.Store, string, []string, io.Reader, io.Writer, io.Writer)
 	return ErrRequiresLinux
 }
 
+func RemoveVolume(context.Context, string, string) error { return ErrRequiresLinux }
+
 func MigrateVolume(context.Context, string, string, bool) error { return ErrRequiresLinux }
