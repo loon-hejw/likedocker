@@ -78,13 +78,18 @@ func Payload(args []string, init bool) error {
 	runtime.LockOSThread()
 	// fd 3 is the trusted executable pinned by the launcher.
 	unix.CloseOnExec(3)
+	drop := policy.DropPrivileges
 	if !init {
+		if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+			return err
+		}
 		if err := unix.Setresgid(0, 0, 0); err != nil {
 			return err
 		}
 		if err := unix.Setresuid(0, 0, 0); err != nil {
 			return err
 		}
+		drop = policy.DropProcessPrivileges
 		// nsenter has finished using the launcher and its pinned proc directory.
 		unix.Close(3)
 		unix.Close(4)
@@ -101,7 +106,7 @@ func Payload(args []string, init bool) error {
 			return err
 		}
 	}
-	if err := policy.DropPrivileges(); err != nil {
+	if err := drop(); err != nil {
 		return err
 	}
 	if err := policy.RestrictSyscalls(); err != nil {

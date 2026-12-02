@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/hejw/likedocker/internal/core/process"
 	"github.com/hejw/likedocker/internal/volume"
 	"golang.org/x/sys/unix"
 )
@@ -148,7 +150,7 @@ func execUser(userArgs []string, control *os.File) error {
 		return syscall.Exec(binary, userArgs, finalEnv)
 	}
 	cmd := &exec.Cmd{Path: binary, Args: userArgs, Env: finalEnv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
-		SysProcAttr: &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}}
+		SysProcAttr: &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -158,16 +160,25 @@ func execUser(userArgs []string, control *os.File) error {
 		var b [1]byte
 		for {
 			if _, err := io.ReadFull(control, b[:]); err != nil {
-				_ = cmd.Process.Kill()
+				if !errors.Is(err, os.ErrClosed) {
+					_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+				}
 				return
 			}
-			_ = cmd.Process.Signal(syscall.Signal(b[0]))
+			_ = unix.Kill(-cmd.Process.Pid, syscall.Signal(b[0]))
 		}
 	}()
-	err = cmd.Wait()
+	err = process.WaitExited(cmd.Process.Pid)
 	control.Close()
 	<-done
-	return err
+	if err == nil {
+		// The zombie leader still reserves the group ID while foreground descendants exit.
+		err = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+		if errors.Is(err, unix.ESRCH) {
+			err = nil
+		}
+	}
+	return errors.Join(err, cmd.Wait())
 }
 
 // openVolumeTarget pins every component to the image root while creating the mount point.

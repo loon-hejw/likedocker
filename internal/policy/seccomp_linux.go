@@ -2,13 +2,14 @@ package policy
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-// RestrictSyscalls installs the workload allowlist on the calling OS thread.
+// RestrictSyscalls installs the workload allowlist on every thread.
 // Its descendants inherit the filter across clone and exec.
 func RestrictSyscalls() error {
 	arch := uint32(unix.AUDIT_ARCH_AARCH64)
@@ -55,8 +56,14 @@ func RestrictSyscalls() error {
 	filter = append(filter, unix.SockFilter{Code: ret, K: deny})
 
 	program := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
-	err := unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&program)), 0, 0)
+	tid, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, unix.SECCOMP_FILTER_FLAG_TSYNC, uintptr(unsafe.Pointer(&program)))
 	runtime.KeepAlive(&program)
 	runtime.KeepAlive(filter)
-	return err
+	if errno != 0 {
+		return errno
+	}
+	if tid != 0 {
+		return fmt.Errorf("seccomp synchronization failed on thread %d", tid)
+	}
+	return nil
 }

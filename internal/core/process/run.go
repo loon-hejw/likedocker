@@ -81,7 +81,7 @@ func run(ctx context.Context, cmd *exec.Cmd, limit int, group bool) (Result, err
 		if err = cmd.Start(); err != nil {
 			return Result{}, err
 		}
-		err = waitExited(cmd.Process.Pid)
+		err = WaitExited(cmd.Process.Pid)
 		if err != nil {
 			err = fmt.Errorf("observe process group leader: %w", err)
 		}

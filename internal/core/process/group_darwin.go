@@ -8,9 +8,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// waitid(P_PID, WNOWAIT) observes an exited child without releasing its PID.
+// WaitExited observes an exited child without releasing its PID.
 // Darwin can also report a stopped child for WEXITED.
-func waitExited(pid int) error {
+func WaitExited(pid int) error {
 	const pPID = 1
 	var info [128]uint32
 	for {

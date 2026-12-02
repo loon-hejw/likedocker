@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"debug/elf"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -38,16 +39,19 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 	}
 
 	if c.Restricted {
-		proc, err := payloadProc(c.PID)
-		if err != nil {
-			return err
-		}
-		defer proc.Close()
 		exe, err := os.Open("/proc/self/exe")
 		if err != nil {
 			return err
 		}
 		defer exe.Close()
+		if err := checkForegroundHelper(exe); err != nil {
+			return err
+		}
+		proc, err := payloadProc(c.PID)
+		if err != nil {
+			return err
+		}
+		defer proc.Close()
 		group, err := cgroups.FromID(c.CgroupID).Open()
 		if err != nil {
 			return err
@@ -84,6 +88,24 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	return cmd.Run()
+}
+
+// The workload root must never supply a loader to the namespace setup helper.
+func checkForegroundHelper(exe *os.File) error {
+	const message = "restricted exec requires the static Linux build from make build-linux"
+	if _, _, err := syscall.AllThreadsSyscall(syscall.SYS_GETPID, 0, 0, 0); err != 0 {
+		return fmt.Errorf("%s: %w", message, err)
+	}
+	binary, err := elf.NewFile(exe)
+	if err != nil {
+		return err
+	}
+	for _, p := range binary.Progs {
+		if p.Type == elf.PT_INTERP {
+			return fmt.Errorf("%s: executable uses a dynamic loader", message)
+		}
+	}
+	return nil
 }
 
 // The pipe belongs to this CLI. Signals queue during nsenter startup and EOF

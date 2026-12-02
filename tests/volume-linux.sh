@@ -44,16 +44,39 @@ def wait_for(predicate):
         time.sleep(.05)
 
 for sig, script in [
-    (signal.SIGINT, "trap 'exit 23' INT; echo $$ > /data/int; while :; do /bin/busybox sleep .1; done"),
-    (signal.SIGKILL, "echo $$ > /data/kill; exec /bin/busybox sleep 60"),
+    (signal.SIGINT, "trap 'exit 23' INT; /bin/busybox sleep 60 & echo $$ $! > /data/int; wait"),
+    (signal.SIGKILL, "/bin/busybox sleep 60 & echo $$ $! > /data/kill; wait"),
 ]:
     marker = Path(backing, "int" if sig == signal.SIGINT else "kill")
-    with subprocess.Popen(command + ["sh", "-c", script], stdout=subprocess.DEVNULL) as p:
+    with subprocess.Popen(command + ["sh", "-c", script], stdout=subprocess.PIPE) as p:
         wait_for(lambda: marker.exists() and marker.stat().st_size > 0)
-        pid = int(marker.read_text())
+        leader, child = map(int, marker.read_text().split())
+        # Observe the resident helper's credentials from the trusted test host.
+        queue = [p.pid]
+        helper = None
+        while queue:
+            proc = Path("/proc", str(queue.pop()))
+            if b"__service_exec" in (proc / "cmdline").read_bytes().split(b"\x00")[1:2]:
+                helper = proc
+                break
+            for thread in (proc / "task").iterdir():
+                queue.extend(map(int, (thread / "children").read_text().split()))
+        assert helper is not None
+        threads = list((helper / "task").iterdir())
+        assert len(threads) > 1
+        for thread in threads:
+            fields = dict(line.split(":", 1) for line in (thread / "status").read_text().splitlines())
+            assert all(int(fields[key], 16) == 0 for key in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"])
+            assert int(fields["NoNewPrivs"]) == 1 and int(fields["Seccomp"]) == 2
         os.kill(p.pid, sig)
-        assert p.wait(timeout=10) == (23 if sig == signal.SIGINT else -signal.SIGKILL)
-        wait_for(lambda: subprocess.run(command + ["test", "!", "-e", f"/proc/{pid}"]).returncode == 0)
+        p.communicate(timeout=10)  # all descendants must close the stdout pipe
+        assert p.returncode == (23 if sig == signal.SIGINT else -signal.SIGKILL)
+        for pid in (leader, child):
+            # The sleep fixture is PID 1 and may leave an exited orphan as a zombie.
+            def exited():
+                status = subprocess.run(command + ["cat", f"/proc/{pid}/status"], capture_output=True)
+                return status.returncode != 0 or b"State:\tZ" in status.stdout
+            wait_for(exited)
     subprocess.run(command + ["true"], check=True)
 PY
 stop_service
