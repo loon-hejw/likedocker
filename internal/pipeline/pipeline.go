@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/hejw/likedocker/internal/cachemount"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -45,6 +46,9 @@ func Parse(data []byte) (*Pipeline, error) {
 	}
 	if len(p.Stages) == 0 {
 		return nil, fmt.Errorf("pipeline has no stages")
+	}
+	if err := safefs.WorkspaceTarget(p.Workdir); err != nil {
+		return nil, err
 	}
 	for _, s := range p.Stages {
 		if err := cachemount.Validate(p.CacheProject, s.CacheMounts); err != nil {

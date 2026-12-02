@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/hejw/likedocker/internal/core/filetree"
+	"github.com/hejw/likedocker/internal/core/safefs"
 )
 
 const StagePath = "/pipeline-stage"
@@ -37,10 +38,10 @@ func (s StageCommand) Validate() error {
 	if err := (Request{Op: OpExec, Args: s.Args, Timeout: s.Timeout, Env: s.Env, WorkingDir: s.WorkingDir}).ValidateTool(); err != nil {
 		return err
 	}
-	if s.WorkspaceAt != "" && (s.WorkspaceAt != s.WorkingDir || s.WorkspaceAt == "/") {
+	if s.WorkspaceAt != "" && s.WorkspaceAt != s.WorkingDir {
 		return errors.New("invalid stage workspace mount")
 	}
-	return nil
+	return safefs.WorkspaceTarget(s.WorkspaceAt)
 }
 
 // ReadStageCommand consumes only the bounded command metadata. Framed requests
@@ -342,7 +343,22 @@ func (c StageClient) Forward(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_ = http.NewResponseController(w).EnableFullDuplex()
-	resp, err := c.send(r.Context(), r.Method, r.Body)
+	var body io.Reader = r.Body
+	if r.Method == http.MethodPost {
+		cmd, err := ReadStageCommand(w, r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var contentType string
+		body, contentType, err = cmd.RequestBody()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		c.Headers.Set("Content-Type", contentType)
+	}
+	resp, err := c.send(r.Context(), r.Method, body)
 	if err != nil {
 		status := http.StatusBadGateway
 		var tooLarge *http.MaxBytesError

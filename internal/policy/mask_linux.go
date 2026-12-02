@@ -14,8 +14,32 @@ import (
 // MaskReadPaths runs after entering the workload root in a private mount namespace.
 // Descriptor targets keep a concurrently renamed entry from redirecting a mount onto the host.
 func MaskReadPaths(denied []string, workspaceAt string) error {
-	if len(denied) == 0 {
-		return nil
+	for _, dir := range []string{"/proc", "/proc/self/fd"} {
+		fd, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		var fs unix.Statfs_t
+		err = unix.Fstatfs(fd, &fs)
+		unix.Close(fd)
+		if err != nil {
+			return err
+		}
+		if fs.Type != unix.PROC_SUPER_MAGIC {
+			return fmt.Errorf("%s must be procfs for mount masks", dir)
+		}
+	}
+	null, err := unix.Open("/dev/null", unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(null)
+	var dev unix.Stat_t
+	if err := unix.Fstat(null, &dev); err != nil {
+		return err
+	}
+	if dev.Mode&unix.S_IFMT != unix.S_IFCHR || unix.Major(uint64(dev.Rdev)) != 1 || unix.Minor(uint64(dev.Rdev)) != 3 {
+		return errors.New("mount masks require the null character device")
 	}
 	root, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -36,7 +60,7 @@ func MaskReadPaths(denied []string, workspaceAt string) error {
 			}
 		}
 		for _, target := range targets {
-			if err := mask(root, target); err != nil {
+			if err := mask(root, null, target); err != nil {
 				return fmt.Errorf("enforce deny_read %q: %w", target, err)
 			}
 		}
@@ -44,7 +68,7 @@ func MaskReadPaths(denied []string, workspaceAt string) error {
 	}
 	return nil
 }
-func mask(root int, name string) error {
+func mask(root, null int, name string) error {
 	fd, err := unix.Openat2(root, name, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -61,20 +85,19 @@ func mask(root int, name string) error {
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 		return unix.Mount("tmpfs", dest, "tmpfs", unix.MS_RDONLY|unix.MS_NODEV|unix.MS_NOEXEC|unix.MS_NOSUID, "mode=000,size=4096")
 	}
-	return unix.Mount("/dev/null", dest, "", unix.MS_BIND, "")
+	return unix.Mount("/proc/self/fd/"+strconv.Itoa(null), dest, "", unix.MS_BIND, "")
 }
 
 // MaskProc hides host-global kernel interfaces when the running kernel exposes them.
 func MaskProc() error {
+	var present []string
 	for _, name := range []string{"/proc/acpi", "/proc/asound", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/sched_debug", "/proc/scsi", "/proc/timer_list", "/proc/timer_stats"} {
 		if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
 			return err
 		}
-		if err := MaskReadPaths([]string{name}, ""); err != nil {
-			return err
-		}
+		present = append(present, name)
 	}
-	return nil
+	return MaskReadPaths(present, "")
 }

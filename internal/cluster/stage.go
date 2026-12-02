@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/rpc"
 )
@@ -37,6 +38,9 @@ func (s *server) stage(w http.ResponseWriter, r *http.Request, p Principal) erro
 	}
 	if t.Spec.Kind != "stage" || t.Spec.Workspace != "" || t.Deleting || t.State != taskstate.Running {
 		return conflict(t.State)
+	}
+	if err := safefs.WorkspaceTarget(t.Spec.WorkingDir); err != nil {
+		return problem(400, err.Error())
 	}
 	if err = s.availability(ctx, &t); err != nil {
 		return err

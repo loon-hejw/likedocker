@@ -13,6 +13,7 @@ import (
 
 	"github.com/hejw/likedocker/internal/cachemount"
 	"github.com/hejw/likedocker/internal/core/process"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/core/userns"
 	"golang.org/x/sys/unix"
 )
@@ -44,6 +45,9 @@ type Config struct {
 }
 
 func Run(ctx context.Context, c Config, group *os.File, stdin io.Reader, stdout, stderr io.Writer) (process.Result, error) {
+	if err := safefs.WorkspaceTarget(c.WorkspaceTarget); err != nil {
+		return process.Result{}, err
+	}
 	if os.Geteuid() == 0 && c.WritableLayer != "" {
 		// On XFS/ext4 a child user namespace cannot chown a copied-up inode
 		// belonging to another image UID. The manager mounts the overlay with the

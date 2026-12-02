@@ -13,6 +13,7 @@ import (
 
 	"github.com/hejw/likedocker/internal/cachemount"
 	"github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/network"
 	"github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -216,6 +217,11 @@ func Validate(name string, c Capabilities, s Spec) error {
 	}
 	if s.WorkingDir != "" && (!filepath.IsAbs(s.WorkingDir) || filepath.Clean(s.WorkingDir) != s.WorkingDir) {
 		return errors.New("working directory must be clean and absolute")
+	}
+	if s.Mode == ModeJob && name != Native {
+		if err := safefs.WorkspaceTarget(s.WorkingDir); err != nil {
+			return err
+		}
 	}
 	if name == Native && s.WorkingDir != "" && s.WorkingDir != rpc.Workspace && !strings.HasPrefix(s.WorkingDir, rpc.Workspace+"/") {
 		return errors.New("native working directory must be within /workspace")

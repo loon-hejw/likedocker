@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/hejw/likedocker/internal/core/netutil"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/policy"
 	"golang.org/x/sys/unix"
 )
@@ -22,6 +23,9 @@ func Init() error {
 	}
 	var c Config
 	if err := json.Unmarshal([]byte(os.Getenv("LIKEDOCKER_SANDBOX_INIT")), &c); err != nil {
+		return err
+	}
+	if err := safefs.WorkspaceTarget(c.WorkspaceTarget); err != nil {
 		return err
 	}
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
@@ -203,16 +207,6 @@ func (c Config) rootfs() error {
 		}
 	}
 	if c.WorkspaceTarget != "" && c.WorkspaceTarget != "/workspace" {
-		// A workspace bind would replace these mounts or add a writable child.
-		top, _, _ := strings.Cut(strings.TrimPrefix(c.WorkspaceTarget, "/"), "/")
-		switch top {
-		case "cache":
-			if len(c.CacheMounts) > 0 {
-				return errors.New("workspace overlaps a package cache")
-			}
-		case "dev", "proc", "run":
-			return fmt.Errorf("workspace cannot be mounted under /%s", top)
-		}
 		if err := bind(root, c.Workspace, c.WorkspaceTarget, false); err != nil {
 			return err
 		}

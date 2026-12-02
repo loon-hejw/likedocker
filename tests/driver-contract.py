@@ -23,14 +23,19 @@ def pipeline(binary, driver, directory, image, storage, remote=()):
         {"name": "verify", "steps": ['test "$(cat artifact)" = built', 'echo second-log']}]}
     if image:
         spec["image"] = image
-        spec["workdir"] = "/build/work"
-        spec["stages"][1]["steps"].insert(0, 'test "$PWD" = /build/work')
+        spec["workdir"] = "/build"
+        spec["stages"][1]["steps"].insert(0, 'test "$PWD" = /build')
     args = [binary, "pipeline", "run", "--driver", driver, *remote]
     if storage:
         args.extend(["--storage", storage])
     config.write_text(json.dumps(spec))
     output = run([*args, config])
     assert "second-log" in output.stdout and "first-log" in output.stderr, output
+    if image:
+        spec["workdir"] = "/build/work"
+        config.write_text(json.dumps(spec))
+        assert "top-level" in run([*args, config], 1).stderr
+        spec["workdir"] = "/build"
     spec["stages"] = [{"name":"failure","steps":["echo failed-log >&2","exit 19"]}]
     config.write_text(json.dumps(spec))
     output = run([*args, config], 1)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hejw/likedocker/internal/cachemount"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -184,8 +185,11 @@ func (s *Spec) normalize(p Principal) error {
 			return err
 		}
 	}
-	if s.WorkingDir != "" && (s.Kind != "stage" || !filepath.IsAbs(s.WorkingDir) || filepath.Clean(s.WorkingDir) != s.WorkingDir) {
+	if s.WorkingDir != "" && (s.Kind != "stage") {
 		return errors.New("invalid stage working directory")
+	}
+	if err := safefs.WorkspaceTarget(s.WorkingDir); err != nil {
+		return err
 	}
 	switch s.Kind {
 	case "job", "stage":

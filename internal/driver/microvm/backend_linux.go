@@ -37,6 +37,9 @@ func (b *Backend) Doctor(context.Context) error { return KVM() }
 func (b *Backend) IsolationMode() string { return "firecracker" }
 
 func (b *Backend) Create(ctx context.Context, s driver.Spec) (driver.Instance, error) {
+	if s.Driver == "" {
+		s.Driver = b.Name()
+	}
 	if err := driver.ApplyPolicy(&s); err != nil {
 		return driver.Instance{}, err
 	}
@@ -131,7 +134,6 @@ func (b *Backend) Create(ctx context.Context, s driver.Spec) (driver.Instance, e
 			s.Args = append(append([]string{}, m.Entrypoint...), m.Cmd...)
 		}
 	}
-	s.Driver = b.Name()
 	t, err := b.Config.createDisk(s.ID, s.Storage, int(s.CPUs), s.MemoryMiB, s.DiskGiB, s.Workspace, b.Managed, &s, drive)
 	if err != nil {
 		return driver.Instance{}, err

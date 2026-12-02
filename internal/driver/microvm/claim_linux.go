@@ -24,6 +24,9 @@ type bindingRequest struct {
 }
 
 func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) error {
+	if s.Driver == "" {
+		s.Driver = b.Name()
+	}
 	if err := driver.ApplyPolicy(&s); err != nil {
 		return err
 	}
