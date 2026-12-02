@@ -330,7 +330,10 @@ func (b *Backend) RunJob(ctx context.Context, s driver.Spec, streams driver.JobI
 	if err = driver.Validate(b.Name(), b.Capabilities(), s); err != nil {
 		return -1, err
 	}
-	if s.DiskGiB > 0 || s.WritableRoot || s.Policy != nil || len(s.CacheMounts) > 0 || s.Rootless || s.Template != "" || s.Network == driver.NetEgress || os.Geteuid() != 0 {
+	// Pipeline stages share a caller-owned directory. The session runner maps
+	// its owner consistently across stages, including after an image change.
+	stageWorkspace := streams.WorkspaceDir != "" && s.Image != "" && s.Network == driver.NetNone && !s.Privileged && len(s.Mounts) == 0
+	if stageWorkspace || s.DiskGiB > 0 || s.WritableRoot || s.Policy != nil || len(s.CacheMounts) > 0 || s.Rootless || s.Template != "" || s.Network == driver.NetEgress || os.Geteuid() != 0 {
 		return b.Sessions.RunJob(ctx, s, streams)
 	}
 	if s.Image != "" {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/core/storage"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/driver/local"
@@ -65,9 +66,8 @@ func (e Executor) Execute(p *Pipeline, keepWorkspace bool) error {
 
 func (e Executor) ExecuteContext(ctx context.Context, p *Pipeline, keepWorkspace bool) error {
 	st := e.Store
-	workdir := p.WorkdirOrDefault()
-	if !filepath.IsAbs(workdir) || filepath.Clean(workdir) != workdir {
-		return fmt.Errorf("workdir must be a clean absolute path: %q", workdir)
+	if err := safefs.WorkspaceTarget(p.WorkdirOrDefault()); err != nil {
+		return err
 	}
 
 	if e.Backend == nil {
@@ -83,7 +83,7 @@ func (e Executor) ExecuteContext(ctx context.Context, p *Pipeline, keepWorkspace
 	}
 	runDir := filepath.Join(st.Root, "pipelines", runID)
 	workspace := filepath.Join(runDir, "workspace")
-	if err := os.MkdirAll(workspace, 0755); err != nil {
+	if err := os.MkdirAll(workspace, 0700); err != nil {
 		return fmt.Errorf("create workspace: %w", err)
 	}
 	if !keepWorkspace {
