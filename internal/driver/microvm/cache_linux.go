@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/hejw/likedocker/internal/cachemount"
@@ -21,12 +23,9 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 	if spec == nil || len(spec.CacheMounts) == 0 {
 		return run(ctx)
 	}
-	// The guest has one disk sized for one complete set of checkouts.
-	select {
-	case s.cacheSlot <- struct{}{}:
-		defer func() { <-s.cacheSlot }()
-	case <-ctx.Done():
-		return result, ctx.Err()
+	// Both cached entry points hold the machine mutation lock through cleanup.
+	if err := s.machine.deleteGuestCaches(ctx, s.machine.pendingDeletes); err != nil {
+		return result, fmt.Errorf("clean previous guest cache checkout: %w", err)
 	}
 	guest := s.machine.guest
 	digest := func(path string) (string, error) {
@@ -53,14 +52,9 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 	limit := min(int64(s.task.Disk)<<30, cache.EntryBytes)
 	var mounts []rpc.GuestCache
 	defer func() {
-		clean, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		for _, m := range mounts {
-			res, e := guest.CacheTransfer(clean, http.MethodDelete, m, limit, nil)
-			if e == nil {
-				e = res.Close()
-			}
-			err = errors.Join(err, e)
+		// A lost cleanup reply must not change the outcome of a completed command.
+		if e := s.machine.deleteGuestCaches(context.WithoutCancel(ctx), mounts); e != nil {
+			slog.Warn("guest cache cleanup pending", "task", s.task.ID, "error", e)
 		}
 	}()
 	for _, e := range cache.Entries {
@@ -86,6 +80,44 @@ func (s *supervisor) withCaches(ctx context.Context, run func(context.Context) (
 		}
 	}
 	return result, cache.Publish()
+}
+
+// Failed leases stay on the machine until DELETE succeeds or the VM exits.
+func (m *machine) deleteGuestCaches(ctx context.Context, mounts []rpc.GuestCache) error {
+	if len(mounts) == 0 {
+		return nil
+	}
+	clean, cancel := context.WithTimeout(ctx, toolDrainTimeout+10*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-m.done:
+			cancel()
+		case <-clean.Done():
+		}
+	}()
+
+	errs := make([]error, len(mounts))
+	var wg sync.WaitGroup
+	for i, mount := range mounts {
+		wg.Go(func() {
+			body, err := m.guest.CacheTransfer(clean, http.MethodDelete, mount, 0, nil)
+			if err == nil {
+				err = body.Close()
+			}
+			if err != nil {
+				errs[i] = fmt.Errorf("delete %s/%s: %w", mount.Lease, mount.Tool, err)
+			}
+		})
+	}
+	wg.Wait()
+	m.pendingDeletes = nil
+	for i, err := range errs {
+		if err != nil {
+			m.pendingDeletes = append(m.pendingDeletes, mounts[i])
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func uploadCache(ctx context.Context, c *rpc.Client, m rpc.GuestCache, dir string, limit int64) error {

@@ -7,11 +7,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/hejw/likedocker/internal/cachemount"
-	"time"
 
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -23,40 +23,44 @@ func TestLocalCachedExecSerializesWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writes := make(chan struct{}, 1)
-	guest := rpc.Serve(l, func(_ context.Context, r rpc.Request) (rpc.Result, error) {
-		if r.Op != rpc.OpWrite {
-			return rpc.Result{}, errors.New("unexpected guest operation")
+	digest := make(chan struct{})
+	calls := make(chan string, 2)
+	guest := rpc.Serve(l, func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+		if r.Op == rpc.OpCacheDigest {
+			close(digest)
+			<-ctx.Done()
+			return rpc.Result{}, ctx.Err()
 		}
-		writes <- struct{}{}
+		calls <- r.Op
 		return rpc.Result{}, nil
 	}, nil)
 	defer guest.Close()
-	s := supervisor{task: Task{Spec: &driver.Spec{CacheMounts: []cachemount.Mount{{Tool: "pip"}}}}, cacheSlot: make(chan struct{}, 1)}
-	s.machine = &machine{guest: rpc.NewClient(func(ctx context.Context) (net.Conn, error) {
+	s := supervisor{task: Task{Spec: &driver.Spec{CacheProject: "project", CacheMounts: []cachemount.Mount{{Tool: "pip", Mode: "locked", Lockfile: "lock"}}}}}
+	s.machine = &machine{install: true, mutations: make(chan struct{}, 1), guest: rpc.NewClient(func(ctx context.Context) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr().String())
 	})}
-	s.cacheSlot <- struct{}{} // Keep the request inside withCaches until cancellation.
-	var mutations sync.Mutex
-	handle := s.toolHandler(nil, &mutations, true)
+	handle := s.toolHandler(nil, true)
 	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
 	defer stop()
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
 	execDone := make(chan error, 1)
 	go func() { _, err := handle(run, rpc.Request{Op: rpc.OpExec, Args: []string{"true"}}); execDone <- err }()
-	for mutations.TryLock() {
-		mutations.Unlock()
-		if ctx.Err() != nil {
-			t.Fatal("local cached execution did not acquire the mutation lock")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-digest:
+	case <-ctx.Done():
+		t.Fatal("cached execution did not reach the guest")
 	}
+	installDone := make(chan error, 1)
+	go func() {
+		_, err := s.machine.installPackages(ctx, rpc.Request{Op: rpc.OpInstall, Args: []string{"make"}})
+		installDone <- err
+	}()
 	writeDone := make(chan error, 1)
 	go func() { _, err := handle(ctx, rpc.Request{Op: rpc.OpWrite, Path: "lock"}); writeDone <- err }()
 	select {
-	case <-writes:
-		t.Fatal("write crossed a running cached execution")
+	case op := <-calls:
+		t.Fatalf("%s crossed a running cached execution", op)
 	case <-time.After(35 * time.Millisecond):
 	}
 	cancel()
@@ -66,10 +70,58 @@ func TestLocalCachedExecSerializesWrites(t *testing.T) {
 	if err := <-writeDone; err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-writes:
-	default:
-		t.Fatal("write did not reach the guest after exec")
+	if err := <-installDone; err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatal("queued write or install did not reach the guest")
+	}
+}
+
+func TestGuestCacheCleanupRetriesOnlyFailedMounts(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrived := make(chan string, 3)
+	resume := make(chan struct{})
+	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- filepath.Base(r.URL.Path)
+		<-resume
+		if strings.HasSuffix(r.URL.Path, "/npm") {
+			http.Error(w, "still draining", http.StatusConflict)
+		}
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(l)
+	defer srv.Close()
+	m := &machine{guest: rpc.NewClient(func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr().String())
+	})}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	mounts := []rpc.GuestCache{{Lease: "123456789abcdef012345678", Tool: "pip"}, {Lease: "123456789abcdef012345678", Tool: "npm"}}
+	done := make(chan error, 1)
+	go func() { done <- m.deleteGuestCaches(ctx, mounts) }()
+	for range mounts {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			close(resume)
+			t.Fatal("one DELETE blocked its sibling")
+		}
+	}
+	close(resume)
+	if err := <-done; err == nil || len(m.pendingDeletes) != 1 || m.pendingDeletes[0] != mounts[1] {
+		t.Fatalf("cleanup: %v, pending %+v", err, m.pendingDeletes)
+	}
+	s := supervisor{machine: m, task: Task{Spec: &driver.Spec{CacheMounts: []cachemount.Mount{{Tool: "pip"}}}}}
+	_, err = s.withCaches(ctx, func(context.Context) (rpc.Result, error) {
+		t.Fatal("execution crossed outstanding cleanup")
+		return rpc.Result{}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "previous guest cache checkout") || <-arrived != "npm" {
+		t.Fatal(err)
 	}
 }
 

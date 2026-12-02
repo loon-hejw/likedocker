@@ -86,7 +86,6 @@ func (c Config) Start(id string) error {
 }
 
 type supervisor struct {
-	cacheSlot  chan struct{}
 	retireWarm bool
 	config     Config
 	store      *Store
@@ -270,15 +269,7 @@ func (s *supervisor) serve() error {
 	bindings := make(chan bindingRequest)
 	control := claimAdmin(stopHandler(stops, closing), bindings, closing)
 	adminOps := &toolServer{}
-	install := adminOps.handler(s.withBranchLease(func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
-		if !m.install {
-			return rpc.Result{}, errors.New("package installation is disabled")
-		}
-		if err := rpc.ValidatePackages(r.Args); err != nil {
-			return rpc.Result{}, err
-		}
-		return m.guest.Call(ctx, rpc.Request{Op: rpc.OpInstall, Args: r.Args})
-	}))
+	install := adminOps.handler(s.withBranchLease(m.installPackages))
 	s.admin = rpc.Serve(ctrl, func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
 		if r.Op == rpc.OpInstall {
 			return install(ctx, r)

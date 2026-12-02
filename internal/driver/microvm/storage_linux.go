@@ -177,6 +177,9 @@ func (s *Store) finish(t Task, disk *os.File, outcome error) error {
 	return errors.Join(outcome, save(s.task(t.ID), t))
 }
 
+// ErrClaimRunning means the assigned writer completed its bind and must be stopped normally.
+var ErrClaimRunning = errors.New("warm claim finished starting")
+
 // DiscardConsumed recovers a bind interrupted before its supervisor could retire the disk.
 func (c Config) DiscardConsumed(ctx context.Context, profile string, expected driver.Spec) error {
 	if err := driver.ApplyPolicy(&expected); err != nil {
@@ -191,7 +194,7 @@ func (c Config) DiscardConsumed(ctx context.Context, profile string, expected dr
 		return errors.New("invalid task ID")
 	}
 	for {
-		err = s.discardConsumed(ctx, expected)
+		err = s.discardConsumed(ctx, profile, expected)
 		if errors.Is(err, os.ErrNotExist) {
 			if _, statErr := os.Lstat(s.task(expected.ID)); errors.Is(statErr, os.ErrNotExist) {
 				return s.finishRemoval(ctx, expected.ID)
@@ -208,7 +211,7 @@ func (c Config) DiscardConsumed(ctx context.Context, profile string, expected dr
 	}
 }
 
-func (s *Store) discardConsumed(ctx context.Context, expected driver.Spec) error {
+func (s *Store) discardConsumed(ctx context.Context, profile string, expected driver.Spec) error {
 	branch, err := branchLock(ctx, s.task(expected.ID), false)
 	if err != nil {
 		return err
@@ -218,21 +221,47 @@ func (s *Store) discardConsumed(ctx context.Context, expected driver.Spec) error
 		return errors.Join(err, branch.Close())
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return errors.Join(err, f.Close(), branch.Close())
+		if closeErr := errors.Join(f.Close(), branch.Close()); closeErr != nil {
+			return closeErr
+		}
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			// A newly booting writer can publish Running without releasing its lock.
+			t, readErr := s.load(expected.ID)
+			if readErr != nil {
+				return readErr
+			}
+			if err := consumedAssignment(t, profile, expected); err != nil {
+				return err
+			}
+		}
+		return err
 	}
 	t, err := s.load(expected.ID)
 	if err != nil {
 		return errors.Join(err, f.Close(), branch.Close())
 	}
-	if !t.ClusterManaged || t.Spec == nil {
-		return errors.Join(errors.New("disk does not belong to a cluster assignment"), f.Close(), branch.Close())
-	}
-	consumed := (t.Binding || t.State == taskstate.Faulted) && reflect.DeepEqual(*t.Spec, expected)
-	failedSource := t.State == taskstate.Faulted && reflect.DeepEqual(*t.Spec, expected.WarmSource())
-	if !consumed && !failedSource {
-		return errors.Join(errors.New("consumed disk assignment changed"), f.Close(), branch.Close())
+	if err = consumedAssignment(t, profile, expected); err != nil {
+		return errors.Join(err, f.Close(), branch.Close())
 	}
 	return s.retire(ctx, expected.ID, f, branch)
+}
+
+func consumedAssignment(t Task, profile string, expected driver.Spec) error {
+	if !t.ClusterManaged || t.Storage != profile || t.Spec == nil {
+		return errors.New("disk does not belong to a cluster assignment")
+	}
+	if reflect.DeepEqual(*t.Spec, expected) {
+		if t.Binding || t.State == taskstate.Faulted {
+			return nil
+		}
+		if t.State == taskstate.Running {
+			return ErrClaimRunning
+		}
+	}
+	if t.State == taskstate.Faulted && reflect.DeepEqual(*t.Spec, expected.WarmSource()) {
+		return nil
+	}
+	return errors.New("consumed disk assignment changed")
 }
 
 func (c Config) Remove(ctx context.Context, id string) error {

@@ -189,6 +189,23 @@ func TestConsumedRemovalWaitsForWriterOnNFS(t *testing.T) {
 	}
 	wait, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelWait()
+	// A restarted worker missed the control socket during boot. The writer keeps its flock.
+	running := Task{ID: key, Storage: "nfs", Spec: &spec, ClusterManaged: true, State: "running"}
+	if err := save(dir, running); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.DiscardConsumed(wait, "nfs", spec); !errors.Is(err, ErrClaimRunning) {
+		t.Fatalf("running writer did not return to normal stop: %v", err)
+	}
+	other := spec
+	other.Owner = "different"
+	if err := cfg.DiscardConsumed(wait, "nfs", other); err == nil || errors.Is(err, ErrClaimRunning) {
+		t.Fatalf("changed assignment signaled stop: %v", err)
+	}
+	running.Binding = true
+	if err := save(dir, running); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() { done <- cfg.DiscardConsumed(wait, "nfs", spec) }()
 	branch, err := branchLock(wait, dir, false)

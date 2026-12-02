@@ -74,6 +74,10 @@ func (t *tail) String() string {
 }
 
 type machine struct {
+	// Shared by the control listener and every tools listener for this machine.
+	mutations      chan struct{}
+	pendingDeletes []rpc.GuestCache // protected by mutations
+
 	requireSeal bool
 	ca          []byte
 	image       bool
@@ -91,7 +95,7 @@ type machine struct {
 }
 
 func newMachine(id string, paths VMPaths) *machine {
-	return &machine{paths: paths, jail: filepath.Join(paths.JailBase, filepath.Base(paths.Firecracker), id, "root"), done: make(chan struct{})}
+	return &machine{mutations: make(chan struct{}, 1), paths: paths, jail: filepath.Join(paths.JailBase, filepath.Base(paths.Firecracker), id, "root"), done: make(chan struct{})}
 }
 
 func (m *machine) bind(source, name string, readonly bool) error {

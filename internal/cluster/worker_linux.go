@@ -243,7 +243,9 @@ func (w *worker) apply(ctx context.Context, c command) observation {
 						return observation{Error: e.Error()}
 					}
 				}
-				if e = w.host.DiscardConsumed(ctx, t.Spec.Storage, expected); e != nil {
+				// A writer can finish booting after Stop first observed a missing socket.
+				// discardBinding re-inspects the assignment and local host before stopping it.
+				if e = w.host.DiscardConsumed(ctx, t.Spec.Storage, expected); e != nil && !errors.Is(e, microvm.ErrClaimRunning) {
 					return observation{Error: e.Error()}
 				}
 			}

@@ -2,11 +2,71 @@ package cluster
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/driver/microvm"
+	"golang.org/x/sys/unix"
 )
+
+func TestWorkerDiscardsClaimThatFinishesStartingOnNFS(t *testing.T) {
+	mount := os.Getenv("LIKEDOCKER_TEST_FORK_NFS")
+	if mount == "" {
+		t.Skip("requires a scratch NFS mount")
+	}
+	cfg := microvm.Config{Profiles: map[string]microvm.Profile{"nfs": {Kind: "nfs", Mount: mount}}}
+	key, err := id.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(mount, key)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	task := Task{ID: key, Tenant: "tenant", Owner: "claimant", Deleting: true, Spec: Spec{Kind: "session", Storage: "nfs", CPUs: 1, Memory: 512, Disk: 2}}
+	spec := task.workload()
+	disk := microvm.Task{ID: key, Spec: &spec, ClusterManaged: true, Binding: true, State: taskstate.Starting, Host: "booting-node", Storage: "nfs", CPUs: 1, Memory: 512, Disk: 2}
+	save := func() error { return safefs.WriteJSON(dir, "task.json", disk) }
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := os.Create(filepath.Join(dir, "writer.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := unix.Flock(int(writer.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	w := worker{host: cfg, disks: cfg, hostname: disk.Host, ready: func(string) bool { return true }}
+	stops := 0
+	w.stop = func(context.Context, string) error {
+		stops++
+		if stops == 1 {
+			// The boot completes just after the recovered worker misses control.sock.
+			disk.State, disk.Binding = taskstate.Running, false
+			if err := save(); err != nil {
+				return err
+			}
+			return os.ErrNotExist
+		}
+		disk.State, disk.Host = taskstate.Stopped, ""
+		return errors.Join(save(), writer.Close())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out := w.apply(ctx, command{Task: task, Op: bindClaim})
+	if stops != 2 || out.Error != "" || out.State != taskstate.Absent {
+		t.Fatalf("cancelled claim: %+v after %d stops", out, stops)
+	}
+}
 
 type stoppedDisks struct {
 	workerDisks

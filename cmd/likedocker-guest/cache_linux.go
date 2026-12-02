@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -52,11 +53,10 @@ func guestCacheTransfer(w http.ResponseWriter, r *http.Request) {
 	parent := filepath.Join(guestCacheBase, lease)
 	dest := filepath.Join(parent, tool)
 	if r.Method == http.MethodDelete {
-		if err := filetree.RemoveTree(dest); err != nil {
+		if err := removeGuestCache(parent, dest); err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		_ = os.Remove(parent) // Sibling tools can still be mounted.
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -64,6 +64,7 @@ func guestCacheTransfer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected PUT, GET or DELETE", 405)
 		return
 	}
+	committed := false
 	op := "export"
 	if r.Method == http.MethodPut {
 		op = r.Header.Get(rpc.StageLimitHeader)
@@ -72,13 +73,26 @@ func guestCacheTransfer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid cache limit", 400)
 			return
 		}
-		if err = os.MkdirAll(parent, 0700); err == nil {
-			err = os.Mkdir(dest, 0700)
-		}
-		if err != nil {
-			http.Error(w, err.Error(), 409)
+		// The guest gate can outlive a disconnected PUT while a writer drains.
+		if err = r.Context().Err(); err != nil {
+			http.Error(w, err.Error(), http.StatusRequestTimeout)
 			return
 		}
+		if err = os.MkdirAll(parent, 0700); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err = os.Mkdir(dest, 0700); err != nil {
+			http.Error(w, errors.Join(err, removeEmptyLease(parent)).Error(), http.StatusConflict)
+			return
+		}
+		defer func() {
+			if !committed {
+				if err := removeGuestCache(parent, dest); err != nil {
+					slog.Warn("remove incomplete guest cache", "lease", lease, "tool", tool, "error", err)
+				}
+			}
+		}()
 		if err = os.Chown(dest, userID, userID); err != nil {
 			http.Error(w, err.Error(), 500)
 			return
@@ -101,6 +115,11 @@ func guestCacheTransfer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
+		if err = r.Context().Err(); err != nil {
+			http.Error(w, err.Error(), http.StatusRequestTimeout)
+			return
+		}
+		committed = true
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -109,6 +128,21 @@ func guestCacheTransfer(w http.ResponseWriter, r *http.Request) {
 	if err = cmd.Run(); err != nil {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func removeGuestCache(parent, dest string) error {
+	if err := filetree.RemoveTree(dest); err != nil {
+		return err
+	}
+	return removeEmptyLease(parent)
+}
+
+func removeEmptyLease(parent string) error {
+	err := os.Remove(parent)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTEMPTY) {
+		return nil
+	}
+	return err
 }
 
 func mountGuestCaches(root string, image bool, workspaceAt string) error {

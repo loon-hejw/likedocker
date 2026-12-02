@@ -99,10 +99,6 @@ func (s *supervisor) startTools(ctx context.Context) (*toolServer, error) {
 
 func (s *supervisor) listenTools(revisions snapshot.Backend) (*toolServer, error) {
 	hasCaches := s.task.Spec != nil && len(s.task.Spec.CacheMounts) != 0
-	var mutations sync.Mutex
-	if hasCaches {
-		s.cacheSlot = make(chan struct{}, 1)
-	}
 	listener, err := netutil.PrivateListener(filepath.Join(s.local, "tools.sock"), s.uid)
 	if err != nil {
 		return nil, err
@@ -121,8 +117,11 @@ func (s *supervisor) listenTools(revisions snapshot.Backend) (*toolServer, error
 			tools.mu.Unlock()
 			defer tools.active.Done()
 			if hasCaches && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
-				mutations.Lock()
-				defer mutations.Unlock()
+				if err := s.machine.lockMutation(r.Context()); err != nil {
+					http.Error(w, err.Error(), http.StatusRequestTimeout)
+					return
+				}
+				defer s.machine.unlockMutation()
 			}
 			r.Header.Set(rpc.StageLimitHeader, fmt.Sprint(int64(s.task.Disk)<<30))
 			if r.Method == http.MethodPost && hasCaches {
@@ -132,7 +131,7 @@ func (s *supervisor) listenTools(revisions snapshot.Backend) (*toolServer, error
 			s.machine.guest.Stage().Forward(w, r)
 		})
 	}
-	base := s.toolHandler(revisions, &mutations, hasCaches)
+	base := s.toolHandler(revisions, hasCaches)
 	taskDir := s.store.task(s.task.ID)
 	observed := func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
 		switch r.Op {
@@ -182,7 +181,36 @@ func (s *supervisor) prepareWorkspace(ctx context.Context) (snapshot.Backend, er
 	return revisions, err
 }
 
-func (s *supervisor) toolHandler(revisions snapshot.Backend, mutations *sync.Mutex, hasCaches bool) rpc.Handler {
+func (m *machine) lockMutation(ctx context.Context) error {
+	select {
+	case m.mutations <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			m.unlockMutation()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *machine) unlockMutation() { <-m.mutations }
+
+func (m *machine) installPackages(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+	if !m.install {
+		return rpc.Result{}, errors.New("package installation is disabled")
+	}
+	if err := rpc.ValidatePackages(r.Args); err != nil {
+		return rpc.Result{}, err
+	}
+	if err := m.lockMutation(ctx); err != nil {
+		return rpc.Result{}, err
+	}
+	defer m.unlockMutation()
+	return m.guest.Call(ctx, rpc.Request{Op: rpc.OpInstall, Args: r.Args})
+}
+
+func (s *supervisor) toolHandler(revisions snapshot.Backend, hasCaches bool) rpc.Handler {
 	var calls sync.RWMutex
 	enabled := s.task.Workspace != nil
 	managed := s.task.ClusterManaged
@@ -195,8 +223,10 @@ func (s *supervisor) toolHandler(revisions snapshot.Backend, mutations *sync.Mut
 			return rpc.Result{}, err
 		}
 		if (managed || hasCaches) && !r.ReadOnly() {
-			mutations.Lock()
-			defer mutations.Unlock()
+			if err := s.machine.lockMutation(ctx); err != nil {
+				return rpc.Result{}, err
+			}
+			defer s.machine.unlockMutation()
 		}
 		if r.IsWorkspace() {
 			if !enabled {

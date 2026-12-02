@@ -3,19 +3,24 @@
 import argparse
 import base64
 import http.client
+import io
 import json
 import math
 import os
 import socket
 import statistics
 import subprocess
+import tarfile
 import tempfile
 import time
 from pathlib import Path
 
 
 def post(path, route, request, timeout):
-    body = json.dumps(request).encode()
+    return exchange(path, "POST", route, json.dumps(request).encode(), timeout, {"Content-Type": "application/json"})
+
+
+def exchange(path, method, route, body, timeout, headers, incomplete=False):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(timeout)
         sock.connect(str(path))
@@ -23,9 +28,12 @@ def post(path, route, request, timeout):
         with sock.makefile("rb") as stream:
             if not stream.readline().startswith(b"OK "):
                 raise ConnectionError("guest is starting")
-        headers = (f"POST {route} HTTP/1.0\r\nHost: guest\r\nContent-Type: application/json\r\n"
-                   f"Content-Length: {len(body)}\r\n\r\n")
-        sock.sendall(headers.encode() + body)
+        extra = "".join(f"{key}: {value}\r\n" for key, value in headers.items())
+        size = len(body) + int(incomplete)
+        head = f"{method} {route} HTTP/1.0\r\nHost: guest\r\n{extra}Content-Length: {size}\r\n\r\n"
+        sock.sendall(head.encode() + body)
+        if incomplete:
+            sock.shutdown(socket.SHUT_WR)
         response = http.client.HTTPResponse(sock)
         response.begin()
         return response.status, response.read()
@@ -37,6 +45,36 @@ def call(path, request, timeout):
     if status != 200 or result.get("error"):
         raise RuntimeError(result)
     return result
+
+
+def check_cache_cleanup(sock):
+    route = "/dependency-cache/123456789abcdef012345678/pip"
+    headers = {"X-Likedocker-Stage-Bytes": "1048576"}
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        data = b"likedocker-dependencies-v1"
+        marker = tarfile.TarInfo("runtime")
+        marker.size = len(data)
+        tar.addfile(marker, io.BytesIO(data))
+    body = archive.getvalue()
+    for method, payload, incomplete, expected in [
+        ("PUT", b"invalid archive", False, 400),
+        ("PUT", body[:10], True, 400),
+        ("PUT", body, False, 204),
+        ("PUT", body, False, 409),
+        ("GET", b"", False, 200),
+        ("DELETE", b"", False, 204),
+        ("DELETE", b"", False, 204),
+        ("GET", b"", False, 404),
+    ]:
+        try:
+            status, result = exchange(sock, method, route, payload, 10, headers, incomplete)
+        except (ConnectionError, http.client.RemoteDisconnected):
+            if incomplete:
+                continue
+            raise
+        if status != expected:
+            raise RuntimeError((method, status, result))
 
 
 def check_stage_mount(sock, pwd):
@@ -127,6 +165,7 @@ assert os.waitpid(child, 0)[1] == 0
                             args_exec = ["python3", "-c", program, str(iteration)]
                             if args.workload_image:
                                 assert health["stdout"] == "ready:oci:rw"
+                                check_cache_cleanup(sock)
                                 shell = "echo sealed > /draft/marker" if iteration == 0 else 'read value < /draft/marker && test "$value" = sealed'
                                 args_exec = ["/bin/busybox", "sh", "-ec", shell]
                             result = call(sock, {"op": "exec", "args": args_exec}, 20)
