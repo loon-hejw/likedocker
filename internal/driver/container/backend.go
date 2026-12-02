@@ -101,7 +101,7 @@ func (b *Backend) service(key string) (driver.Spec, error) {
 	volumes := volume.NewStore(b.Store.Root)
 	for i, m := range s.Mounts {
 		// Historical specs only recorded the resolved store identifier.
-		if !m.Named && m.Source == filepath.Join(b.Store.Root, "volumes", filepath.Base(m.Source)) && volumes.IsNamedSource(m.Source) {
+		if !m.Named && volumes.IsLegacySource(m.Source) {
 			s.Mounts[i].Named = true
 		}
 	}

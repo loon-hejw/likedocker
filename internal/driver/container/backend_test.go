@@ -4,9 +4,27 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/hejw/likedocker/internal/core/storage"
 	"github.com/hejw/likedocker/internal/sandbox/session"
 	"github.com/hejw/likedocker/internal/state"
 )
+
+func TestServiceRecognizesHistoricalNamedVolume(t *testing.T) {
+	root := t.TempDir()
+	b := &Backend{Store: state.NewStore(root)}
+	key := "123456789abcdef012345678"
+	spec := map[string]any{"mounts": []map[string]string{
+		{"source": filepath.Join(root, "volumes", "shared"), "target": "/data"},
+		{"source": filepath.Join(root, "volumes", ".v2", "bind"), "target": "/other"},
+	}}
+	if err := storage.WriteJSON(b.servicePath(key), spec, 0700, 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := b.service(key)
+	if err != nil || len(saved.Mounts) != 2 || !saved.Mounts[0].Named || saved.Mounts[1].Named {
+		t.Fatalf("legacy mounts: %+v, %v", saved.Mounts, err)
+	}
+}
 
 func TestInspectAndListLeavePersistedStateUntouched(t *testing.T) {
 	root := t.TempDir()

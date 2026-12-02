@@ -110,8 +110,6 @@ func InitMain() error {
 }
 
 func execUser(userArgs []string, control *os.File) error {
-	// Resolve the user command against PATH and exec it, replacing this
-	//    process image. After this call, the user command IS PID 1.
 	finalEnv := mergeEnv(os.Environ(),
 		decodeEnvJSON(os.Getenv(envImage)),
 		decodeEnvJSON(os.Getenv(envExplicit)))

@@ -85,7 +85,9 @@ func Payload(args []string, init bool) error {
 		if err := unix.Setresuid(0, 0, 0); err != nil {
 			return err
 		}
-		unix.CloseOnExec(4)
+		// nsenter has finished using the launcher and its pinned proc directory.
+		unix.Close(3)
+		unix.Close(4)
 		unix.CloseOnExec(5)
 	}
 	if init {

@@ -87,15 +87,17 @@ type ownership struct {
 	UID, GID int
 }
 
-func (s *Store) IsNamedSource(source string) bool {
+func ValidName(name string) bool { return validName.MatchString(name) }
+
+func (s *Store) IsLegacySource(source string) bool {
 	name := filepath.Base(source)
-	return validName.MatchString(name) && (source == s.Path(name) || source == s.legacy(name))
+	return ValidName(name) && source == s.legacy(name)
 }
 
 // Attach resolves current and historical named-volume identifiers under the store lock.
 func (s *Store) Attach(source string, restricted bool, uid, gid int) (string, error) {
 	name := filepath.Base(source)
-	if !s.IsNamedSource(source) {
+	if !ValidName(name) || (source != s.Path(name) && source != s.legacy(name)) {
 		return "", fmt.Errorf("invalid named volume source %q", source)
 	}
 	if err := s.create(name); err != nil {

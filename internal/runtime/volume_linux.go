@@ -26,7 +26,7 @@ func MigrateVolume(ctx context.Context, root, name string, nobody bool) error {
 		return err
 	}
 	vs := volume.NewStore(abs)
-	if filepath.Base(name) != name || !vs.IsNamedSource(vs.Path(name)) {
+	if !volume.ValidName(name) {
 		return errors.New("invalid volume name")
 	}
 	lock, err := vs.Lock()
