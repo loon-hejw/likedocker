@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/hejw/likedocker/internal/tracecontext"
 	"net/http"
 
 	"github.com/hejw/likedocker/internal/core/id"
@@ -21,9 +22,10 @@ const bindingState = "binding"
 const bindClaim = "bind-claim"
 
 type SandboxTemplate struct {
-	Version    string `json:"version"`
-	Spec       Spec   `json:"spec"`
-	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+	Version        string `json:"version"`
+	Spec           Spec   `json:"spec"`
+	TTLSeconds     int    `json:"ttl_seconds,omitempty"`
+	SnapshotMemory bool   `json:"snapshot_memory,omitempty"`
 }
 type SandboxWarmPool struct {
 	Template string `json:"template"`
@@ -44,6 +46,7 @@ const poolSchema = `
 CREATE TABLE IF NOT EXISTS lksb_warm_pools (
  name text PRIMARY KEY, template_name text NOT NULL, version text NOT NULL, replicas int NOT NULL, spec jsonb NOT NULL
 );
+ALTER TABLE lksb_warm_pools ADD COLUMN IF NOT EXISTS snapshot_memory boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS lksb_warm_members (
  sandbox_id text PRIMARY KEY REFERENCES lksb_tasks(id),pool_name text NOT NULL,version text NOT NULL
 );
@@ -68,6 +71,9 @@ func (s *server) configurePools(ctx context.Context, st store) error {
 		if t.Spec.Kind != "" && t.Spec.Kind != "session" {
 			return fmt.Errorf("template %s must create a session", name)
 		}
+		if t.SnapshotMemory && t.Spec.backend() != driver.MicroVM {
+			return fmt.Errorf("template %s: snapshot_memory requires microvm driver", name)
+		}
 		if err := s.admitPolicy(&t.Spec, Principal{Tenant: poolTenant, Owner: "pool"}); err != nil {
 			return fmt.Errorf("template %s: %w", name, err)
 		}
@@ -88,8 +94,8 @@ func (s *server) configurePools(ctx context.Context, st store) error {
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO lksb_warm_pools(name,template_name,version,replicas,spec) VALUES($1,$2,$3,$4,$5)
-  ON CONFLICT(name) DO UPDATE SET template_name=excluded.template_name,version=excluded.version,replicas=excluded.replicas,spec=excluded.spec`, name, p.Template, t.Version, p.Replicas, string(data)); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO lksb_warm_pools(name,template_name,version,replicas,spec,snapshot_memory) VALUES($1,$2,$3,$4,$5,$6)
+  ON CONFLICT(name) DO UPDATE SET template_name=excluded.template_name,version=excluded.version,replicas=excluded.replicas,spec=excluded.spec,snapshot_memory=excluded.snapshot_memory`, name, p.Template, t.Version, p.Replicas, string(data), t.SnapshotMemory); err != nil {
 			return err
 		}
 		names = append(names, name)
@@ -312,6 +318,9 @@ func (m *poolManager) claim(ctx context.Context, p Principal, key string, req Sa
 		if _, err = tx.ExecContext(ctx, `INSERT INTO lksb_tasks(id,tenant,owner,request_key,spec,state) VALUES($1,$2,$3,$1,$4,'queued')`, claimed, p.Tenant, p.Owner, string(data)); err != nil {
 			return Task{}, false, err
 		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE lksb_tasks SET traceparent=$2 WHERE id=$1`, claimed, tracecontext.Value(ctx)); err != nil {
+		return Task{}, false, err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO lksb_sandbox_claims(sandbox_id,tenant,owner,request_key,template_name,workspace_id,warm,expires_at)
  VALUES($1,$2,$3,$4,$5,$6,$7,CASE WHEN $8::int>0 THEN now()+$8*interval '1 second' END)`, claimed, p.Tenant, p.Owner, key, req.Template, req.Workspace, hot, t.TTLSeconds); err != nil {

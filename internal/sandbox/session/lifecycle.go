@@ -28,6 +28,22 @@ func (m *Manager) StartWorkspace(ctx context.Context, id, storage string, ref *w
 }
 
 func (m *Manager) lifecycle(ctx context.Context, op, id, storage string, ref *workspace.Ref) error {
+	if op == "stop" || op == "stop-for-removal" {
+		// A pending start may be waiting on another session's dependency cache.
+		// Cancel it before waiting for the exclusive lifecycle lock.
+		read, err := m.lock(ctx, id, unix.LOCK_SH)
+		if err != nil {
+			return err
+		}
+		task, err := m.load(id)
+		if err == nil && (storage == "" || storage == task.Storage) {
+			err = m.quiesceProcesses(ctx, id)
+		}
+		read.Close()
+		if err != nil {
+			return err
+		}
+	}
 	lease, err := m.lock(ctx, id, unix.LOCK_EX)
 	if errors.Is(err, os.ErrNotExist) && op == "start" && storage != "" && storage != "local" {
 		return m.initialize(ctx, id, storage, "none", ref, true, nil)
@@ -45,6 +61,11 @@ func (m *Manager) lifecycle(ctx context.Context, op, id, storage string, ref *wo
 	}
 	if ref != nil && (t.Workspace == nil || *ref != *t.Workspace) {
 		return errors.New("workspace differs from existing task")
+	}
+	if op == "stop" || op == "stop-for-removal" || op == "rm" {
+		if err := m.stopProcesses(ctx, id); err != nil {
+			return err
+		}
 	}
 	switch op {
 	case "start":

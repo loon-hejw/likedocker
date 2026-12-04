@@ -38,20 +38,22 @@ type Manager struct {
 
 // Workload holds the immutable image root and the session's creation options.
 type Workload struct {
-	PidsMax    int         `json:"pids_max,omitempty"`
-	Isolation  string      `json:"isolation_mode,omitempty"`
-	ImageLease *os.File    `json:"-"`
-	Spec       driver.Spec `json:"spec"`
-	ImageRoot  string      `json:"image_root,omitempty"`
-	ImageEnv   []string    `json:"image_env,omitempty"`
-	ImageDir   string      `json:"image_dir,omitempty"`
-	ImageArgs  []string    `json:"image_args,omitempty"`
+	PidsMax     int         `json:"pids_max,omitempty"`
+	Isolation   string      `json:"isolation_mode,omitempty"`
+	ImageLease  *os.File    `json:"-"`
+	Spec        driver.Spec `json:"spec"`
+	ImageRoot   string      `json:"image_root,omitempty"`
+	ImageLayers []string    `json:"image_layers,omitempty"`
+	ImageEnv    []string    `json:"image_env,omitempty"`
+	ImageDir    string      `json:"image_dir,omitempty"`
+	ImageArgs   []string    `json:"image_args,omitempty"`
 }
 
 // A missing kernel cgroup must be restored under the exclusive task lease.
 var errMissingQuota = errors.New("task cgroup needs initialization")
 
 type execution struct {
+	processFiles   []*os.File
 	caches         []cachemount.Lease
 	record         bool
 	bootstrap      bool

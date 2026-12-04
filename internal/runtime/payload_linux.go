@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -46,7 +47,18 @@ func supervisePayload(args []string) error {
 	// Supplementary host groups survive user namespace creation. Clear them on
 	// the supervisor thread before Go clones the payload.
 	if err = unix.Setgroups(nil); err != nil {
-		return err
+		if !rootlessService() || !errors.Is(err, unix.EPERM) {
+			return err
+		}
+		groups, e := unix.Getgroups()
+		if e != nil {
+			return e
+		}
+		for _, g := range groups {
+			if g != os.Getegid() {
+				return errors.New("single-ID rootless service cannot drop supplementary groups")
+			}
+		}
 	}
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
@@ -103,6 +115,15 @@ func Payload(args []string, init bool) error {
 		}
 		if err := policy.MaskProc(); err != nil {
 			return err
+		}
+		if cfg := os.Getenv(envServicePolicy); cfg != "" {
+			var p policy.Policy
+			if err := json.Unmarshal([]byte(cfg), &p); err != nil {
+				return err
+			}
+			if err := policy.MaskReadPaths(p.DenyRead, ""); err != nil {
+				return err
+			}
 		}
 	}
 	if err := drop(); err != nil {

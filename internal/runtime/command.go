@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/hejw/likedocker/internal/network"
+	"github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/volume"
 )
 
@@ -18,6 +19,8 @@ const initSentinel = "__init"
 
 // ContainerSpec describes what to run inside the new namespaces.
 type ContainerSpec struct {
+	Policy                 *policy.Policy
+	Tenant, Owner          string
 	serviceUID, serviceGID int
 	restricted             bool
 	volumeNS               *os.File
@@ -58,6 +61,7 @@ const (
 	envExplicit            = "LIKEDOCKER_EXPLICIT_ENV"
 	envWorkdir             = "LIKEDOCKER_WORKDIR"
 	envPrivileged          = "LIKEDOCKER_PRIVILEGED"
+	envServicePolicy       = "LIKEDOCKER_SERVICE_POLICY"
 )
 
 // buildInitCommand prepares the re-exec command, including its namespaces,
@@ -86,6 +90,13 @@ func buildInitCommand(spec ContainerSpec, rootfs string, syncRead *os.File) *exe
 	}
 
 	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", envHostname + "=" + spec.Hostname}
+	if value := os.Getenv("LIKEDOCKER_ROOTLESS_SERVICE"); value == "1" {
+		env = append(env, "LIKEDOCKER_ROOTLESS_SERVICE=1")
+	}
+	if spec.Policy != nil {
+		p, _ := json.Marshal(spec.Policy)
+		env = append(env, envServicePolicy+"="+string(p))
+	}
 	if rootfs != "" {
 		env = append(env, envRootfs+"="+rootfs)
 	}

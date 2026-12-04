@@ -55,6 +55,40 @@ type Capabilities struct {
 	KernelIsolation     bool
 }
 
+type ImageVolume struct {
+	Image     string `json:"image" yaml:"image"`
+	MountPath string `json:"mount_path" yaml:"mount_path"`
+	ReadOnly  bool   `json:"read_only" yaml:"read_only"`
+}
+
+func ValidateImageVolumes(vols []ImageVolume) error {
+	if len(vols) > 8 {
+		return errors.New("at most 8 image_volumes are supported")
+	}
+	seen := map[string]bool{}
+	for _, v := range vols {
+		if v.Image == "" || len(v.Image) > 1024 || strings.ContainsAny(v.Image, " \t\n\r\x00") {
+			return fmt.Errorf("invalid image_volume image %q", v.Image)
+		}
+		if !v.ReadOnly {
+			return fmt.Errorf("image_volume %q must be read_only: true", v.MountPath)
+		}
+		if !filepath.IsAbs(v.MountPath) || filepath.Clean(v.MountPath) != v.MountPath || v.MountPath == "/" || strings.ContainsRune(v.MountPath, 0) {
+			return fmt.Errorf("invalid image_volume mount_path %q", v.MountPath)
+		}
+		for _, reserved := range []string{"/proc", "/sys", "/dev", "/run/likedocker-trust"} {
+			if v.MountPath == reserved || strings.HasPrefix(v.MountPath, reserved+"/") {
+				return fmt.Errorf("image_volume mount_path %q conflicts with system path", v.MountPath)
+			}
+		}
+		if seen[v.MountPath] {
+			return fmt.Errorf("duplicate image_volume mount_path %q", v.MountPath)
+		}
+		seen[v.MountPath] = true
+	}
+	return nil
+}
+
 type Spec struct {
 	HardDiskQuota       bool                  `json:"hard_disk_quota,omitempty"`
 	WritableRoot        bool                  `json:"writable_root,omitempty"`
@@ -62,6 +96,8 @@ type Spec struct {
 	ForkParent          string                `json:"fork_parent,omitempty"`
 	CacheMounts         []cachemount.Mount    `json:"cache_mounts,omitempty"`
 	CacheProject        string                `json:"cache_project,omitempty"`
+	ImageVolumes        []ImageVolume         `json:"image_volumes,omitempty"`
+	CDIDevices          []string              `json:"cdi_devices,omitempty"`
 	Policy              *policy.Policy        `json:"policy,omitempty"`
 	PolicyDigest        string                `json:"policy_digest,omitempty"`
 	Tenant              string                `json:"tenant,omitempty"`
@@ -184,6 +220,12 @@ func Validate(name string, c Capabilities, s Spec) error {
 	}
 	if len(s.CacheMounts) > 0 && (s.Mode == ModeService || s.Privileged || len(s.Mounts) > 0) {
 		return errors.New("cache mounts require a sandbox session or isolated job")
+	}
+	if err := ValidateImageVolumes(s.ImageVolumes); err != nil {
+		return err
+	}
+	if len(s.ImageVolumes) > 0 && !c.SupportsOCIImages {
+		return fmt.Errorf("%s does not support OCI image_volumes", name)
 	}
 	if err := s.CheckPolicy(); err != nil {
 		return err

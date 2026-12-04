@@ -1,10 +1,48 @@
 package network
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestEnsureMasqueradeStopsOnLockTimeout(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	log := filepath.Join(bin, "calls")
+	t.Setenv("IPTABLES_TEST_LOG", log)
+	script := `#!/bin/sh
+echo "$*" >> "$IPTABLES_TEST_LOG"
+case "$5" in
+  -C) exit "$IPTABLES_TEST_CHECK" ;;
+  -A) exit 0 ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "iptables"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("IPTABLES_TEST_CHECK", "4")
+	var exit *exec.ExitError
+	if err := EnsureMasquerade(); !errors.As(err, &exit) || exit.ExitCode() != 4 {
+		t.Fatalf("lock timeout: %v", err)
+	}
+	check := strings.Join(withVerb("-C", masqueradeRuleArgs()), " ") + "\n"
+	if data, err := os.ReadFile(log); err != nil || string(data) != check {
+		t.Fatalf("unexpected commands after lock timeout: %q, %v", data, err)
+	}
+	t.Setenv("IPTABLES_TEST_CHECK", "1")
+	if err := EnsureMasquerade(); err != nil {
+		t.Fatal(err)
+	}
+	add := strings.Join(withVerb("-A", masqueradeRuleArgs()), " ") + "\n"
+	if data, err := os.ReadFile(log); err != nil || string(data) != check+check+add {
+		t.Fatalf("missing rule was not added: %q, %v", data, err)
+	}
+}
 
 func TestTeardownRetainsAddressUntilPortRulesAreRemoved(t *testing.T) {
 	root := t.TempDir()

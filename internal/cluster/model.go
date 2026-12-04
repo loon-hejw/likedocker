@@ -12,6 +12,7 @@ import (
 	"github.com/hejw/likedocker/internal/cachemount"
 	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/driver"
+	"github.com/hejw/likedocker/internal/driver/cdi"
 	"github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/rpc"
 	"github.com/hejw/likedocker/internal/workspace"
@@ -48,6 +49,7 @@ type Spec struct {
 	DiskQuota           bool                 `json:"hard_disk_quota,omitempty"`
 	CacheMounts         []cachemount.Mount   `json:"cache_mounts,omitempty"`
 	CacheProject        string               `json:"cache_project,omitempty"`
+	ImageVolumes        []driver.ImageVolume `json:"image_volumes,omitempty"`
 	Policy              *policy.Policy       `json:"policy,omitempty"`
 	PolicyDigest        string               `json:"policy_digest,omitempty"`
 	WorkingDir          string               `json:"working_dir,omitempty"`
@@ -61,6 +63,8 @@ type Spec struct {
 	CPUs                float64              `json:"cpus"`
 	Memory              int                  `json:"memory_mib"`
 	Disk                int                  `json:"disk_gib"`
+	GPUs                int                  `json:"gpus,omitempty"`
+	CDIDevices          []string             `json:"cdi_devices,omitempty"`
 	Args                []string             `json:"args,omitempty"`
 	Timeout             int                  `json:"timeout_seconds,omitempty"`
 }
@@ -81,7 +85,7 @@ func (t Task) workload() driver.Spec {
 	if t.Spec.Workspace != "" {
 		ref = &workspace.Ref{Tenant: t.Tenant, Owner: t.Owner, Name: t.Spec.Workspace}
 	}
-	return driver.Spec{HardDiskQuota: t.Spec.DiskQuota, WritableRoot: t.Spec.WritableRoot, AllowPackageInstall: t.Spec.AllowPackageInstall, ForkParent: t.ForkParent, CacheMounts: t.Spec.CacheMounts, CacheProject: t.Spec.CacheProject, Policy: t.Spec.Policy, PolicyDigest: t.Spec.PolicyDigest, ID: t.ID, Driver: t.Spec.backend(), Tenant: t.Tenant, Owner: t.Owner, Mode: mode, Workspace: ref,
+	return driver.Spec{HardDiskQuota: t.Spec.DiskQuota, WritableRoot: t.Spec.WritableRoot, AllowPackageInstall: t.Spec.AllowPackageInstall, ForkParent: t.ForkParent, CacheMounts: t.Spec.CacheMounts, CacheProject: t.Spec.CacheProject, ImageVolumes: t.Spec.ImageVolumes, CDIDevices: t.Spec.CDIDevices, Policy: t.Spec.Policy, PolicyDigest: t.Spec.PolicyDigest, ID: t.ID, Driver: t.Spec.backend(), Tenant: t.Tenant, Owner: t.Owner, Mode: mode, Workspace: ref,
 		WorkingDir: t.Spec.WorkingDir, Storage: t.Spec.Storage, Network: t.Spec.Network, Image: t.Spec.Image, Args: t.Spec.Args, TimeoutSec: t.Spec.Timeout,
 		CPUs: t.Spec.CPUs, MemoryMiB: t.Spec.Memory, DiskGiB: t.Spec.Disk}
 }
@@ -107,8 +111,28 @@ func (s *Spec) normalize(p Principal) error {
 	if s.Image != "" && (s.Driver == driver.Native || len(s.Image) > 1024 || strings.ContainsAny(s.Image, " \t\n\x00")) {
 		return errors.New("invalid or unsupported OCI image")
 	}
+	if err := driver.ValidateImageVolumes(s.ImageVolumes); err != nil {
+		return err
+	}
+	if len(s.ImageVolumes) > 0 && s.backend() == driver.Native {
+		return errors.New("native driver does not support OCI image_volumes")
+	}
 	if s.backend() == driver.Native && s.DiskQuota {
 		return errors.New("native cannot enforce hard_disk_quota")
+	}
+	if s.GPUs < 0 || s.GPUs > 8 {
+		return errors.New("gpus must be between 0 and 8")
+	}
+	if (s.GPUs > 0 || len(s.CDIDevices) > 0) && s.backend() != driver.Container {
+		return errors.New("CDI GPU attachment is currently supported only on the container driver")
+	}
+	for _, dev := range s.CDIDevices {
+		if !cdi.ValidDeviceID(dev) {
+			return fmt.Errorf("invalid CDI device ID %q", dev)
+		}
+	}
+	if len(s.CDIDevices) > 0 && s.GPUs == 0 {
+		s.GPUs = len(s.CDIDevices)
 	}
 	rootSpec := (Task{Spec: *s}).workload()
 	if s.Kind == "" {
@@ -211,31 +235,39 @@ func (s *Spec) normalize(p Principal) error {
 }
 
 type Task struct {
-	ForkParent   string      `json:"fork_parent,omitempty"`
-	ID           string      `json:"id"`
-	Tenant       string      `json:"tenant"`
-	Owner        string      `json:"owner"`
-	Spec         Spec        `json:"spec"`
-	State        string      `json:"state"`
-	RecoveryFrom string      `json:"-"`
-	Node         string      `json:"node_id,omitempty"`
-	Arch         string      `json:"arch,omitempty"`
-	Kernel       string      `json:"kernel_sha256,omitempty"`
-	Template     string      `json:"template_version,omitempty"`
-	Provisioned  bool        `json:"provisioned"`
-	Deleting     bool        `json:"deleting,omitempty"`
-	Failure      string      `json:"error,omitempty"`
-	Result       *rpc.Result `json:"result,omitempty"`
-	Created      time.Time   `json:"created_at"`
-	Queued       time.Time   `json:"queued_at"`
-	Placed       *time.Time  `json:"placed_at,omitempty"`
-	Ready        *time.Time  `json:"ready_at,omitempty"`
-	FirstExec    *time.Time  `json:"first_exec_at,omitempty"`
-	DiskMS       int64       `json:"disk_ms"`
-	BootMS       int64       `json:"boot_ms"`
+	traceparent       string
+	JobReceipt        bool        `json:"job_receipt,omitempty"`
+	ResumeMode        string      `json:"resume_mode,omitempty"`
+	AllowDiskFallback bool        `json:"allow_disk_fallback,omitempty"`
+	ForkParent        string      `json:"fork_parent,omitempty"`
+	ID                string      `json:"id"`
+	Tenant            string      `json:"tenant"`
+	Owner             string      `json:"owner"`
+	Spec              Spec        `json:"spec"`
+	State             string      `json:"state"`
+	RecoveryFrom      string      `json:"-"`
+	Node              string      `json:"node_id,omitempty"`
+	Arch              string      `json:"arch,omitempty"`
+	Kernel            string      `json:"kernel_sha256,omitempty"`
+	Template          string      `json:"template_version,omitempty"`
+	Provisioned       bool        `json:"provisioned"`
+	Deleting          bool        `json:"deleting,omitempty"`
+	Failure           string      `json:"error,omitempty"`
+	Result            *rpc.Result `json:"result,omitempty"`
+	Created           time.Time   `json:"created_at"`
+	Queued            time.Time   `json:"queued_at"`
+	Placed            *time.Time  `json:"placed_at,omitempty"`
+	Ready             *time.Time  `json:"ready_at,omitempty"`
+	FirstExec         *time.Time  `json:"first_exec_at,omitempty"`
+	DiskMS            int64       `json:"disk_ms"`
+	BootMS            int64       `json:"boot_ms"`
 }
 
 type Offer struct {
+	JobReceipts    bool     `json:"job_receipts,omitempty"`
+	MemorySnapshot bool     `json:"memory_snapshot,omitempty"`
+	Preview        bool     `json:"preview,omitempty"`
+	Processes      bool     `json:"processes,omitempty"`
 	DiskQuota      bool     `json:"hard_disk_quota,omitempty"`
 	WritableRoot   bool     `json:"writable_root,omitempty"`
 	PackageInstall bool     `json:"package_install,omitempty"`
@@ -265,13 +297,14 @@ type Report struct {
 	Profiles        []string         `json:"profiles"`
 	CPUs            int              `json:"allocatable_cpus"`
 	Memory          int              `json:"allocatable_memory_mib"`
+	GPUs            int              `json:"allocatable_gpus,omitempty"`
 	StartSlots      int              `json:"start_slots"`
 	AvailableMemory int              `json:"host_available_memory_mib"`
 	Live            []string         `json:"live"`
 }
 
 func (r Report) valid() bool {
-	if r.CPUs < 0 || r.Memory < 0 || r.StartSlots < 1 || r.Arch != "arm64" && r.Arch != "amd64" {
+	if r.CPUs < 0 || r.Memory < 0 || r.GPUs < 0 || r.StartSlots < 1 || r.Arch != "arm64" && r.Arch != "amd64" {
 		return false
 	}
 	if r.Protocol != workerProtocol || len(r.Drivers) == 0 {
@@ -324,6 +357,10 @@ func validWorker(id string) bool {
 const (
 	opStatus          = "status"
 	opStart           = "start"
+	opPause           = "pause"
+	opResume          = "resume"
+	opCheckpoint      = "checkpoint"
+	opRewind          = "rewind"
 	opStop            = "stop"
 	opCall            = "call"
 	opRemove          = "remove"

@@ -3,6 +3,7 @@ package pipeline
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -122,5 +123,22 @@ func TestReadStageLogEmptyRel(t *testing.T) {
 	}
 	if data != nil {
 		t.Errorf("expected nil for empty logRel, got %q", data)
+	}
+}
+
+func TestRunReadersValidatePaths(t *testing.T) {
+	root := t.TempDir()
+	for _, id := range []string{"", ".", "..", "../other", "nested/run", filepath.Join(root, "absolute")} {
+		if _, err := LoadRun(root, id); err == nil || !strings.Contains(err.Error(), "invalid pipeline run ID") {
+			t.Errorf("load run %q: %v", id, err)
+		}
+		if _, err := ReadStageLog(root, id, ""); err == nil || !strings.Contains(err.Error(), "invalid pipeline run ID") {
+			t.Errorf("read log for run %q: %v", id, err)
+		}
+	}
+	for _, log := range []string{".", "logs/..", "../other.log", filepath.Join(root, "absolute.log")} {
+		if _, err := ReadStageLog(root, "legacy-run", log); err == nil || !strings.Contains(err.Error(), "invalid stage log path") {
+			t.Errorf("read log %q: %v", log, err)
+		}
 	}
 }

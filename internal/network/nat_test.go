@@ -73,25 +73,31 @@ func TestWithVerb(t *testing.T) {
 			name: "table specifier splices verb after it",
 			verb: "-A",
 			args: []string{"-t", "nat", "POSTROUTING", "-j", "MASQUERADE"},
-			want: []string{"-t", "nat", "-A", "POSTROUTING", "-j", "MASQUERADE"},
+			want: []string{"-w", "5", "-t", "nat", "-A", "POSTROUTING", "-j", "MASQUERADE"},
 		},
 		{
 			name: "check verb spliced after table",
 			verb: "-C",
 			args: []string{"-t", "nat", "PREROUTING", "--dport", "8080"},
-			want: []string{"-t", "nat", "-C", "PREROUTING", "--dport", "8080"},
+			want: []string{"-w", "5", "-t", "nat", "-C", "PREROUTING", "--dport", "8080"},
+		},
+		{
+			name: "delete port mapping",
+			verb: "-D",
+			args: []string{"-t", "nat", "PREROUTING", "--dport", "8080"},
+			want: []string{"-w", "5", "-t", "nat", "-D", "PREROUTING", "--dport", "8080"},
 		},
 		{
 			name: "no table specifier prepends verb",
 			verb: "-A",
 			args: []string{"FORWARD", "-j", "ACCEPT"},
-			want: []string{"-A", "FORWARD", "-j", "ACCEPT"},
+			want: []string{"-w", "5", "-A", "FORWARD", "-j", "ACCEPT"},
 		},
 		{
 			name: "empty args prepends verb",
 			verb: "-D",
 			args: []string{},
-			want: []string{"-D"},
+			want: []string{"-w", "5", "-D"},
 		},
 	}
 	for _, c := range cases {

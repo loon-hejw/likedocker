@@ -19,7 +19,7 @@ func (s *Store) BindRoot(taskFile string) error {
 	return storage.WriteJSON(filepath.Join(s.Root, "image-pins", name), taskFile, 0700, 0600)
 }
 
-func (s *Store) pinnedRoots() (map[string]bool, error) {
+func (s *Store) pinnedRoots(layers map[string]bool) (map[string]bool, error) {
 	roots := map[string]bool{}
 	dir := filepath.Join(s.Root, "image-pins")
 	pins, err := os.ReadDir(dir)
@@ -35,21 +35,37 @@ func (s *Store) pinnedRoots() (map[string]bool, error) {
 		if err := storage.ReadJSON(name, &path); err != nil {
 			return nil, err
 		}
+		type imageRef struct {
+			Root   string   `json:"image_root"`
+			Layers []string `json:"image_layers"`
+		}
 		var task struct {
-			Root     string `json:"image_root"`
-			Workload struct {
-				Root string `json:"image_root"`
-			} `json:"workload"`
+			imageRef
+			Workload imageRef `json:"workload"`
 		}
 		err := storage.ReadJSON(path, &task)
-		if err == nil && task.Root != "" {
-			roots[filepath.Base(task.Root)] = true
-		} else if err == nil && task.Workload.Root != "" {
-			roots[filepath.Base(task.Workload.Root)] = true
-		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
-		} else if err = os.Remove(name); err != nil {
-			return nil, err
+		}
+		ref := task.imageRef
+		if ref.Root == "" && len(ref.Layers) == 0 {
+			ref = task.Workload
+		}
+		if err != nil || ref.Root == "" && len(ref.Layers) == 0 {
+			if err := os.Remove(name); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if ref.Root != "" {
+			roots[filepath.Base(ref.Root)] = true
+		}
+		for _, lower := range ref.Layers {
+			hex := filepath.Base(lower)
+			if !digestPattern.MatchString("sha256:"+hex) || lower != s.nativePath(hex) {
+				return nil, fmt.Errorf("invalid pinned image layer %q", lower)
+			}
+			layers[hex] = true
 		}
 	}
 	return roots, nil

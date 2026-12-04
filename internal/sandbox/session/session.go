@@ -82,7 +82,7 @@ func (m *Manager) initialize(ctx context.Context, id, storage, network string, r
 		}
 	}
 	if workload != nil && workload.Spec.WritableRoot {
-		if err := prepareUpper(filepath.Join(data, "upper"), workload.ImageRoot); err != nil {
+		if err := prepareUpper(filepath.Join(data, "upper"), workload); err != nil {
 			return err
 		}
 	}
@@ -176,7 +176,13 @@ func (m *Manager) Call(ctx context.Context, id string, r rpc.Request) (rpc.Resul
 	if err != nil {
 		return rpc.Result{}, err
 	}
+	if rpc.IsProcessOp(r.Op) {
+		return m.processes(ctx, t, r)
+	}
 	if r.IsWorkspace() {
+		if err := m.checkIdleProcesses(ctx, t); err != nil {
+			return rpc.Result{}, err
+		}
 		p, err := m.workspaceStorage(t)
 		if err != nil {
 			return rpc.Result{}, err
@@ -241,7 +247,14 @@ func (m *Manager) runJob(ctx context.Context, id string, opts execution, req rpc
 			defer overlay.Close()
 		}
 		opts.sharedLease = true
-		exec := func() (rpc.Result, error) { return m.run(ctx, m.dataPath(id), t, opts, req) }
+		exec := func() (rpc.Result, error) {
+			if opts.workspace == "" {
+				if res, used, err := m.residentExec(ctx, t, req); used {
+					return res, err
+				}
+			}
+			return m.run(ctx, m.dataPath(id), t, opts, req)
+		}
 		if opts.record {
 			return rpc.RecordExec(m.path(id), exec)
 		}

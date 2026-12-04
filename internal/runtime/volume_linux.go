@@ -91,6 +91,9 @@ func unusedVolume(ctx context.Context, vs *volume.Store, name string) error {
 		} else if err != nil {
 			return err
 		}
+		if rootlessService() {
+			continue
+		} // Other users' mount tables are private. Running attachments were checked under the store lock.
 		if err := checkVolumeMounts(ctx, source); err != nil {
 			return err
 		}

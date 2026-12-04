@@ -2,6 +2,7 @@ package microvm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -126,5 +127,109 @@ func TestCompletedCachedExecSurvivesLostDelete(t *testing.T) {
 	}
 	if strings.Join(got, ", ") != "PUT 1, DELETE 1, DELETE 1, PUT 2, DELETE 2" {
 		t.Fatalf("checkout and retry sequences: %v", got)
+	}
+}
+
+// Exercise the background checkout; a detached tool must stay controllable while
+// it owns the machine mutation lock, and its exit includes host-side cleanup.
+func TestBackgroundCacheSurvivesDetachAndDrains(t *testing.T) {
+	if os.Getenv("LIKEDOCKER_TEST_CACHE_MOUNT") != "1" {
+		t.Skip("requires a disposable Linux scratch mount")
+	}
+	t.Setenv("LIKEDOCKER_CACHE_ENTRY_BYTES", "8388608")
+	for _, cancelProcess := range []bool{false, true} {
+		name := "signal"
+		if cancelProcess {
+			name = "stop"
+		}
+		t.Run(name, func(t *testing.T) {
+			key := strings.Repeat("a", 24)
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var exited atomic.Bool
+			var deleted atomic.Int32
+			server := rpc.NewServer(func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+				info := rpc.ProcessInfo{ID: key, State: "running"}
+				if exited.Load() {
+					v := 143
+					info.State = "exited"
+					info.ExitCode = &v
+				}
+				var value any
+				switch r.Op {
+				case rpc.OpCacheDigest:
+					return rpc.Result{Data: []byte(strings.Repeat("0", 64))}, nil
+				case rpc.OpProcessStart:
+					if len(rpc.GuestCaches(ctx)) != 1 {
+						return rpc.Result{}, fmt.Errorf("missing guest cache")
+					}
+					value = info
+				case rpc.OpProcessSignal:
+					exited.Store(true)
+					value = info
+				case rpc.OpProcessList:
+					value = []rpc.ProcessInfo{info}
+				default:
+					return rpc.Result{}, rpc.ErrUnknownTool
+				}
+				data, err := json.Marshal(value)
+				return rpc.Result{Data: data}, err
+			}, nil)
+			server.Handler = rpc.WithGuestCacheRoutes(server.Handler, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deleted.Add(1)
+				} else if r.Method == http.MethodPut {
+					_, _ = io.Copy(io.Discard, r.Body)
+				} else {
+					t.Errorf("unexpected transfer: %s", r.Method)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			go server.Serve(l)
+			defer server.Close()
+			m := newMachine(key, VMPaths{})
+			m.guest = rpc.NewClient(func(ctx context.Context) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr().String())
+			})
+			s := supervisor{machine: m, config: Config{CacheRoot: t.TempDir()}, task: Task{Disk: 1, Spec: &driver.Spec{CacheProject: "test", CacheMounts: []cachemount.Mount{{Tool: "pip", Mode: "readonly", Lockfile: "lock"}}}}}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			lifetime, retire := context.WithCancel(ctx)
+			defer retire()
+			tools := &toolServer{cancel: retire, completions: make(map[string]*cacheCompletion)}
+			client, disconnect := context.WithCancel(ctx)
+			_, err = s.startCachedProcess(client, lifetime, tools, rpc.Request{Op: rpc.OpProcessStart, Args: []string{"sleeper"}})
+			disconnect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if deleted.Load() != 0 {
+				t.Fatal("detaching released the checkout")
+			}
+			if cancelProcess {
+				tools.stopAccepting()
+			} else {
+				_, err = s.toolHandler(nil, true)(ctx, rpc.Request{Op: rpc.OpProcessSignal, ProcessID: key, Signal: "TERM"})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			finished := make(chan struct{})
+			go func() { tools.active.Wait(); close(finished) }()
+			select {
+			case <-finished:
+			case <-ctx.Done():
+				t.Fatal("checkout never drained")
+			}
+			if !exited.Load() || deleted.Load() != 1 {
+				t.Fatal("cleanup:", exited.Load(), deleted.Load())
+			}
+			if err = m.lockMutation(ctx); err != nil {
+				t.Fatal(err)
+			}
+			m.unlockMutation()
+		})
 	}
 }

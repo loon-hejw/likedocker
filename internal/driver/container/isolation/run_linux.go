@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"syscall"
 
@@ -15,33 +16,43 @@ import (
 	"github.com/hejw/likedocker/internal/core/process"
 	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/core/userns"
+	"github.com/hejw/likedocker/internal/image"
+	"github.com/hejw/likedocker/internal/policy"
 	"golang.org/x/sys/unix"
 )
 
 const Command = "__sandbox_init"
 
 type Config struct {
-	WritableLayer   string
-	PreparedRoot    string
-	ProcessLimit    uint64
-	StackLandlock   bool
-	CacheMounts     []cachemount.Lease
-	DenyRead        []string
-	CAFile          string
-	OutputLimit     int
-	Probe           bool
-	BundleRoot      string
-	ImageRoot       string
-	WorkspaceTarget string
-	Workspace       string
-	Home            string
-	Temp            string
-	WorkingDir      string
-	ProxySocket     string
-	ProxyBinary     string
+	WorkspaceParent, WorkspaceRelative string
+	ProcessHandle                      bool
+	Resident                           bool
+	ProcessFiles                       []*os.File `json:"-"`
+	ProcessCaches                      []cachemount.Mount
+	ProcessPolicy                      *policy.Policy
+	WritableLayer                      string
+	PreparedRoot                       string
+	ProcessLimit                       uint64
+	StackLandlock                      bool
+	CacheMounts                        []cachemount.Lease
+	DenyRead                           []string
+	CAFile                             string
+	OutputLimit                        int
+	Probe                              bool
+	BundleRoot                         string
+	ImageRoot                          string
+	ImageLayers                        []string
+	WorkspaceTarget                    string
+	Workspace                          string
+	Home                               string
+	Temp                               string
+	WorkingDir                         string
+	ProxySocket                        string
+	ProxyBinary                        string
 
-	Env, Args []string
-	Scratch   string
+	Env, Args  []string
+	Scratch    string
+	CDIDevices []string
 }
 
 func Run(ctx context.Context, c Config, group *os.File, stdin io.Reader, stdout, stderr io.Writer) (process.Result, error) {
@@ -81,7 +92,17 @@ func withManagedOverlay(ctx context.Context, c Config, group *os.File, stdin io.
 		return out, err
 	}
 	defer os.Remove(root)
-	if err = mountOverlay(c.ImageRoot, c.WritableLayer, root); err != nil {
+	if len(c.ImageLayers) != 0 {
+		ns, mapErr := userns.Mapping(userns.SandboxMap(os.Geteuid()), userns.SandboxMap(os.Getegid()), userns.TaskUID, userns.TaskUID)
+		if mapErr != nil {
+			return out, mapErr
+		}
+		defer ns.Close()
+		err = image.MountLowers(c.ImageLayers, filepath.Join(c.WritableLayer, "upper"), filepath.Join(c.WritableLayer, "work"), root, ns, true)
+	} else {
+		err = mountOverlay(c.ImageRoot, c.WritableLayer, root)
+	}
+	if err != nil {
 		return out, err
 	}
 	defer unix.Unmount(root, unix.MNT_DETACH)
@@ -118,7 +139,7 @@ func launch(ctx context.Context, c Config, group *os.File, stdin io.Reader, stdo
 	}
 	defer workspace.Close()
 	cmd := exec.CommandContext(ctx, "/proc/self/exe", Command)
-	cmd.ExtraFiles = []*os.File{workspace}
+	cmd.ExtraFiles = append([]*os.File{workspace}, c.ProcessFiles...)
 	cmd.Env = []string{"LIKEDOCKER_SANDBOX_INIT=" + string(config)}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -131,15 +152,8 @@ func launch(ctx context.Context, c Config, group *os.File, stdin io.Reader, stdo
 	if c.WritableLayer != "" && os.Geteuid() == 0 {
 		// Cache materialization applies this same mapping before the immutable
 		// lower is published, so copy-up can preserve OCI owners and modes.
-		mapping := func(owner int) []syscall.SysProcIDMap {
-			return []syscall.SysProcIDMap{
-				{ContainerID: 0, HostID: userns.ImageBase, Size: 1000},
-				{ContainerID: 1000, HostID: owner, Size: 1},
-				{ContainerID: 1001, HostID: userns.ImageBase + 1001, Size: userns.ImageCount - 1001},
-			}
-		}
-		cmd.SysProcAttr.UidMappings = mapping(os.Geteuid())
-		cmd.SysProcAttr.GidMappings = mapping(os.Getegid())
+		cmd.SysProcAttr.UidMappings = userns.SandboxMap(os.Geteuid())
+		cmd.SysProcAttr.GidMappings = userns.SandboxMap(os.Getegid())
 	}
 	if group != nil {
 		cmd.SysProcAttr.UseCgroupFD = true

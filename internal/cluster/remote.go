@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -33,8 +34,18 @@ func OpenRemote(name, address, token string, files TLSFiles) (*Remote, error) {
 	if name != driver.Container && name != driver.MicroVM && name != driver.Native {
 		return nil, fmt.Errorf("unknown remote driver %q", name)
 	}
+	c, err := OpenController(address, token, files)
+	if err != nil {
+		return nil, err
+	}
+	c.driver = name
+	return c, nil
+}
+
+// OpenController connects to the public v1 API with the same TLS settings as remote stages.
+func OpenController(address, token string, files TLSFiles) (*Remote, error) {
 	if !endpoint(address) || token == "" {
-		return nil, errors.New("remote pipeline requires an HTTPS controller and LIKEDOCKER_TOKEN")
+		return nil, errors.New("remote access requires an HTTPS controller and a bearer token")
 	}
 	config := &tls.Config{MinVersion: tls.VersionTLS12}
 	serverName := "" // The system trust store verifies the hostname from address.
@@ -57,26 +68,41 @@ func OpenRemote(name, address, token string, files TLSFiles) (*Remote, error) {
 		}
 		config.Certificates = []tls.Certificate{cert}
 	}
-	return &Remote{driver: name, http: client(config, serverName), url: address + "/v1/sandboxes", headers: http.Header{"Authorization": []string{"Bearer " + token}}}, nil
+	return &Remote{http: client(config, serverName), url: address + "/v1", headers: http.Header{"Authorization": []string{"Bearer " + token}}}, nil
 }
 
 func (c *Remote) Name() string { return c.driver }
 
 func (c *Remote) Close() { c.http.CloseIdleConnections() }
 
-func (c *Remote) request(ctx context.Context, method, address, key string, in any) (Task, error) {
-	var t Task
+type ControllerError struct {
+	Status int
+	Body   []byte
+}
+
+const maxControllerDiagnostic = 8192
+
+func (e *ControllerError) Error() string {
+	diagnostic := e.Body[:min(len(e.Body), maxControllerDiagnostic)]
+	return fmt.Sprintf("controller HTTP %d: %s", e.Status, strings.TrimSpace(string(diagnostic)))
+}
+
+// Request sends one JSON request to a resource below /v1.
+func (c *Remote) Request(ctx context.Context, method, path, key string, in, out any) error {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return errors.New("invalid controller resource")
+	}
 	var body io.Reader
 	if in != nil {
 		data, err := json.Marshal(in)
 		if err != nil {
-			return t, err
+			return err
 		}
 		body = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, address, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.url+path, body)
 	if err != nil {
-		return t, err
+		return err
 	}
 	req.Header = c.headers.Clone()
 	if in != nil {
@@ -87,14 +113,32 @@ func (c *Remote) request(ctx context.Context, method, address, key string, in an
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return t, err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return t, fmt.Errorf("controller HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		// A rejected merge returns its structured list of conflicting paths.
+		if resp.StatusCode == http.StatusConflict && method == http.MethodPost &&
+			strings.HasPrefix(path, "/sandboxes/") && strings.HasSuffix(path, "/merge") {
+			b, err := safefs.ReadLimited(resp.Body, rpc.MaxMessage)
+			if err != nil {
+				return fmt.Errorf("read controller merge report: %w", err)
+			}
+			return &ControllerError{Status: resp.StatusCode, Body: b}
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxControllerDiagnostic))
+		return &ControllerError{Status: resp.StatusCode, Body: b}
 	}
-	err = json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&t)
+	data, err := safefs.ReadLimited(resp.Body, rpc.MaxMessage)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, out)
+}
+
+func (c *Remote) request(ctx context.Context, method, path, key string, in any) (Task, error) {
+	var t Task
+	err := c.Request(ctx, method, path, key, in, &t)
 	return t, err
 }
 
@@ -158,7 +202,7 @@ func (c *Remote) RunJob(ctx context.Context, s driver.Spec, streams driver.JobIO
 	if err != nil {
 		return -1, err
 	}
-	t, err := c.request(ctx, http.MethodPost, c.url, key, spec)
+	t, err := c.request(ctx, http.MethodPost, "/sandboxes", key, spec)
 	if err != nil {
 		return -1, err
 	}
@@ -166,7 +210,7 @@ func (c *Remote) RunJob(ctx context.Context, s driver.Spec, streams driver.JobIO
 		return -1, errors.New("controller returned an invalid stage ID")
 	}
 	stage.Timeout = t.Spec.Timeout
-	address := c.url + "/" + t.ID
+	address := "/sandboxes/" + t.ID
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
@@ -181,6 +225,6 @@ func (c *Remote) RunJob(ctx context.Context, s driver.Spec, streams driver.JobIO
 	if err = c.wait(ctx, address, taskstate.Running); err != nil {
 		return -1, err
 	}
-	transport := rpc.StageClient{HTTP: c.http, URL: address + "/stage", Headers: c.headers, Delta: true, MaxBytes: int64(t.Spec.Disk) << 30}
+	transport := rpc.StageClient{HTTP: c.http, URL: c.url + address + "/stage", Headers: c.headers, Delta: true, MaxBytes: int64(t.Spec.Disk) << 30}
 	return transport.Run(ctx, stage, streams.WorkspaceDir, streams.Stdout, streams.Stderr)
 }

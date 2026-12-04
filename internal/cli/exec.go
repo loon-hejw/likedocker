@@ -22,6 +22,7 @@ func foregroundExit(err error) error {
 }
 
 func addExecCommands(rootCmd *cobra.Command, root string) {
+	var interactive, tty bool
 	execCmd := &cobra.Command{
 		Annotations: map[string]string{linuxOnly: "true"},
 		Use:         "exec <id> -- COMMAND [ARG...]",
@@ -30,9 +31,14 @@ func addExecCommands(rootCmd *cobra.Command, root string) {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st := state.NewStore(root)
 			id := args[0]
+			if tty {
+				return foregroundExit(runtime.ExecTerminal(st, id, args[1:], interactive, cmd.InOrStdin(), cmd.OutOrStdout()))
+			}
 			return foregroundExit(runtime.ExecWithIO(st, id, args[1:], cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()))
 		},
 	}
 
+	execCmd.Flags().BoolVarP(&interactive, "interactive", "i", false, "Keep standard input open")
+	execCmd.Flags().BoolVarP(&tty, "tty", "t", false, "Allocate a controlling terminal")
 	rootCmd.AddCommand(execCmd)
 }

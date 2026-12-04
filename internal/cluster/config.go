@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/hejw/likedocker/internal/policy"
+	"github.com/hejw/likedocker/internal/preview"
 )
 
 const controllerName = "likedocker-server"
@@ -23,9 +24,11 @@ type Limits struct {
 	Tenant      int `json:"per_tenant"`
 	Queue       int `json:"queue"`
 	IdleSeconds int `json:"idle_seconds"`
+	MaxGPUs     int `json:"max_gpus,omitempty"`
 }
 
 type ServerConfig struct {
+	Preview         *preview.Config            `json:"preview,omitempty"`
 	Templates       map[string]SandboxTemplate `json:"templates,omitempty"`
 	WarmPools       map[string]SandboxWarmPool `json:"warm_pools,omitempty"`
 	PolicyCeiling   *policy.Policy             `json:"policy_ceiling,omitempty"`

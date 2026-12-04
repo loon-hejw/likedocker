@@ -22,6 +22,7 @@ type Mount = volume.Mount
 
 // Container is the on-disk metadata model, serialized to config.json.
 type Container struct {
+	Rootless   bool          `json:"rootless,omitempty"`
 	ImageEnv   []string      `json:"image_env,omitempty"`
 	Env        []string      `json:"env,omitempty"`
 	WorkingDir string        `json:"working_dir,omitempty"`

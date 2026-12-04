@@ -27,6 +27,9 @@ func ExecInContainer(st *state.Store, id string, args []string) error {
 }
 
 func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	return execWithIO(st, id, args, stdin, stdout, stderr, false)
+}
+func execWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) error {
 	c, err := st.Load(id)
 	if err != nil {
 		return err
@@ -64,6 +67,12 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 		cmd.Env = append(cmd.Env, envImage+"="+string(imageEnv), envExplicit+"="+string(explicitEnv), envWorkdir+"="+c.WorkingDir)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL, Credential: &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{}}, UseCgroupFD: true, CgroupFD: int(group.Fd())}
+		if rootlessService() {
+			cmd.SysProcAttr.Credential.NoSetGroups = true
+		}
+		if tty {
+			cmd.Env = append(cmd.Env, "LIKEDOCKER_EXEC_TTY=1")
+		}
 		return runForegroundExec(cmd)
 	}
 	// nsenter -t <pid> -m -u -i -n -p -- <cmd...>
@@ -75,6 +84,9 @@ func ExecWithIO(st *state.Store, id string, args []string, stdin io.Reader, stdo
 	nsenterArgs = append(nsenterArgs, args...)
 
 	cmd := exec.Command("nsenter", nsenterArgs...)
+	if tty {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	}
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr

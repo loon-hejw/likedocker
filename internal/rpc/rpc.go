@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/hejw/likedocker/internal/tracecontext"
 	"io"
 	"io/fs"
 	"net"
@@ -25,13 +26,16 @@ import (
 )
 
 const (
-	OpExec     = "exec"
-	OpRead     = "read"
-	OpWrite    = "write"
-	OpHealth   = "health"
-	OpShutdown = "shutdown"
-	Sealed     = "sealed"
-	OpStop     = "stop"
+	OpExec            = "exec"
+	OpRead            = "read"
+	OpWrite           = "write"
+	OpHealth          = "health"
+	OpShutdown        = "shutdown"
+	OpQuiesce         = "quiesce"
+	OpPostRestore     = "post_restore"
+	OpSnapshotSupport = "memory_snapshot_support"
+	Sealed            = "sealed"
+	OpStop            = "stop"
 	// These wire values and the streaming path are shared with earlier guest templates.
 	OpWorkspaceEnabled = "project_enabled"
 	OpWorkspacePrepare = "project_prepare"
@@ -58,6 +62,13 @@ type Request struct {
 	Env        []string  `json:"env,omitempty"`
 	WorkingDir string    `json:"working_dir,omitempty"`
 	Op         string    `json:"op"`
+	ProcessID  string    `json:"process_id,omitempty"`
+	PTY        bool      `json:"pty,omitempty"`
+	Rows       uint16    `json:"rows,omitempty"`
+	Cols       uint16    `json:"cols,omitempty"`
+	Offset     int64     `json:"offset,omitempty"`
+	Signal     string    `json:"signal,omitempty"`
+	EOF        bool      `json:"eof,omitempty"`
 	Args       []string  `json:"args,omitempty"`
 	Path       string    `json:"path,omitempty"`
 	Cursor     string    `json:"cursor,omitempty"`
@@ -95,6 +106,9 @@ func ProcessResult(r process.Result) Result {
 }
 
 func (r Request) ValidateTool() error {
+	if IsProcessOp(r.Op) {
+		return r.validateProcess()
+	}
 	switch r.Op {
 	case WorkspaceSave, WorkspaceSync:
 		if (r.Revision != "") != (len(r.Resolve) > 0) || (r.Revision != "" && !taskid.Valid(r.Revision)) {
@@ -217,6 +231,7 @@ func NewServer(handler Handler, workspaceFiles http.Handler, stage ...http.Handl
 			}
 		}
 	})
+	srv.Handler = tracecontext.Handler("guest.request", srv.Handler)
 	return srv
 }
 
@@ -225,7 +240,7 @@ type Client struct{ http *http.Client }
 
 func NewClient(dial Dial) *Client {
 	t := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx) }}
-	return &Client{&http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &Client{&http.Client{Transport: tracecontext.Transport{Base: t, Name: "guest.request"}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
 func LocalTool(id string) Handler {
@@ -278,8 +293,10 @@ func (c *Client) Call(ctx context.Context, r Request) (Result, error) {
 		}
 	}
 	if out.Error != "" {
-		if out.Error == ErrUnknownTool.Error() {
-			return out, ErrUnknownTool
+		for _, known := range []error{ErrUnknownTool, ErrProcessNotFound, ErrProcessCapacity, ErrActiveProcesses} {
+			if out.Error == known.Error() {
+				return out, known
+			}
 		}
 		return out, errors.New(out.Error)
 	}

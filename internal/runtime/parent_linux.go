@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/hejw/likedocker/internal/cgroups"
 	taskid "github.com/hejw/likedocker/internal/core/id"
+	"github.com/hejw/likedocker/internal/core/netutil"
 	"github.com/hejw/likedocker/internal/core/storage"
 	"github.com/hejw/likedocker/internal/image"
 	"github.com/hejw/likedocker/internal/network"
@@ -40,9 +42,18 @@ type startupOps struct {
 }
 
 func RunAt(st *state.Store, spec ContainerSpec) (string, error) {
+	if rootlessService() && spec.Privileged {
+		return "", errors.New("rootless services cannot be privileged")
+	}
 	spec.restricted = !spec.Privileged
 	if spec.restricted && spec.Image == "" {
 		return "", errors.New("an isolated container requires --image; host filesystem access requires --privileged")
+	}
+	if spec.Policy != nil && (!spec.restricted || spec.NetworkMode != network.ModeNone && spec.NetworkMode != network.ModeEgress || len(spec.Ports) > 0) {
+		return "", errors.New("service policy requires a restricted none or egress container")
+	}
+	if spec.NetworkMode == network.ModeEgress && spec.Policy == nil {
+		return "", errors.New("classic egress services require a policy")
 	}
 	ops := startupOps{
 		group:    cgroups.New,
@@ -54,6 +65,9 @@ func RunAt(st *state.Store, spec ContainerSpec) (string, error) {
 			_, err := w.Write([]byte{syncReady})
 			return err
 		},
+	}
+	if rootlessService() {
+		ops.network = rootlessNetwork
 	}
 	return startContainer(st, spec, ops)
 }
@@ -124,13 +138,19 @@ func (s *startup) prepare(spec *ContainerSpec, w io.Writer) error {
 		}
 		c.Rootfs, s.unmount = rootfs, cleanup
 		spec.ImageEnv = m.Env
+		if err = spec.Policy.CheckEnv(spec.ImageEnv); err != nil {
+			return err
+		}
+		if spec.Policy != nil && spec.NetworkMode == network.ModeEgress {
+			spec.Env = spec.Policy.TrustEnv(netutil.ProxyEnv(spec.Env, serviceProxyURL), serviceCAFile)
+		}
 		if spec.WorkingDir == "" {
 			spec.WorkingDir = m.WorkingDir
 		}
 		if len(spec.Args) == 0 {
 			spec.Args = append(append([]string{}, m.Entrypoint...), m.Cmd...)
 		}
-		if spec.NetworkMode != network.ModeNone {
+		if spec.NetworkMode != network.ModeNone && spec.NetworkMode != network.ModeEgress {
 			if err = writeResolvConf(rootfs); err != nil {
 				fmt.Fprintf(w, "likedocker: warning: write resolv.conf: %v\n", err)
 			}
@@ -151,7 +171,11 @@ func (s *startup) prepare(spec *ContainerSpec, w io.Writer) error {
 	s.group = group
 	c.CgroupID = c.ID
 	if spec.restricted {
-		if err := group.SetPids(cgroups.DefaultPidsMax); err != nil {
+		maxPids := cgroups.DefaultPidsMax
+		if spec.Policy != nil && spec.Policy.PidsMax > 0 {
+			maxPids = spec.Policy.PidsMax
+		}
+		if err := group.SetPids(maxPids); err != nil {
 			return err
 		}
 	}
@@ -204,7 +228,7 @@ func startContainer(st *state.Store, spec ContainerSpec, ops startupOps) (string
 			return id, nil
 		}
 		if spec.restricted && old.Restricted {
-			if old.ServiceUID == 0 || old.ServiceGID == 0 {
+			if (old.ServiceUID == 0 || old.ServiceGID == 0) && !old.Rootless {
 				return "", errors.New("legacy container ownership requires migration before restarting; retain its upper directory")
 			}
 			previousIDs = serviceIDs{old.ServiceUID, old.ServiceGID}
@@ -214,7 +238,7 @@ func startContainer(st *state.Store, spec ContainerSpec, ops startupOps) (string
 		}
 		restarting = true
 	}
-	c := &state.Container{ServiceUID: previousIDs.UID, ServiceGID: previousIDs.GID, Restricted: spec.restricted, ID: id, Name: spec.Name, Image: spec.Image, Ports: spec.Ports, Mounts: spec.Mounts, CreatedAt: time.Now().UTC()}
+	c := &state.Container{Rootless: rootlessService(), ServiceUID: previousIDs.UID, ServiceGID: previousIDs.GID, Restricted: spec.restricted, ID: id, Name: spec.Name, Image: spec.Image, Ports: spec.Ports, Mounts: spec.Mounts, CreatedAt: time.Now().UTC()}
 	if c.Name == "" {
 		c.Name = id
 	}
@@ -276,11 +300,19 @@ func (s *startup) configureNetwork(spec ContainerSpec, w io.Writer) error {
 	if mode == "" {
 		mode = network.ModeBridge
 	}
+	if mode == network.ModeEgress {
+		mode = network.ModeNone
+	}
 	c := s.container
 	res, err := s.ops.network(s.store.Root, network.Request{ContainerID: c.ID, PID: c.PID, Mode: mode, Ports: c.Ports})
 	if res != nil {
 		s.network = res
 		c.IP, c.HostVeth, c.Ports = res.IP, res.HostVeth, res.Ports
+		if res.DNS != "" && c.Rootfs != "" {
+			if dnsErr := writeImageConfig(c.Rootfs, "etc/resolv.conf", "nameserver "+res.DNS+"\n"); dnsErr != nil {
+				fmt.Fprintf(w, "likedocker: warning: write rootless resolv.conf: %v\n", dnsErr)
+			}
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("setup network: %w", err)
@@ -325,7 +357,9 @@ func (s *startup) launch(spec ContainerSpec, warnings io.Writer) error {
 				return err
 			}
 			defer guard.Close()
-			if spec.restricted {
+			if rootlessService() {
+				backing = rootlessIDs()
+			} else if spec.restricted {
 				backing, err = reserveIDs(volumeReservation)
 				if err == nil {
 					spec.volumeNS, err = volumeUserNS(serviceIDs{spec.serviceUID, spec.serviceGID}, backing)
@@ -337,7 +371,7 @@ func (s *startup) launch(spec ContainerSpec, warnings io.Writer) error {
 				defer spec.volumeNS.Close()
 			}
 		}
-		spec.Mounts[i].Source, err = volumes.Attach(m.Source, spec.restricted, backing.UID, backing.GID)
+		spec.Mounts[i].Source, err = volumes.Attach(m.Source, spec.restricted, backing.UID, backing.GID, rootlessService())
 		if err != nil {
 			reader.Close()
 			return err
@@ -375,12 +409,24 @@ func (s *startup) launch(spec ContainerSpec, warnings io.Writer) error {
 	if err = s.configureNetwork(spec, warnings); err != nil {
 		return err
 	}
+	var trust []byte
+	if spec.Policy != nil && spec.NetworkMode == network.ModeEgress {
+		trust, err = startServiceEgress(spec, c.PID)
+		if err != nil {
+			return err
+		}
+	}
 	c.Status = state.StatusRunning
 	if err = s.ops.save(c); err != nil {
 		return err
 	}
 	if err = s.ops.release(writer); err != nil {
 		return fmt.Errorf("signal child to proceed: %w", err)
+	}
+	if spec.Policy != nil && len(spec.Policy.Secrets) > 0 {
+		if err = json.NewEncoder(writer).Encode(trust); err != nil {
+			return fmt.Errorf("send service trust bundle: %w", err)
+		}
 	}
 	if ready != nil {
 		if err := waitForParent(ready); err != nil {

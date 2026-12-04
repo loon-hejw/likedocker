@@ -110,7 +110,7 @@ Linux 上的 `likedocker sandbox` 默认使用 Firecracker，也可通过 `--dri
 
 ## 在 Apple Silicon Mac 运行
 
-现有发行包使用 Seatbelt 运行原生任务。Linux OCI 路线的两套原型已完成对照测试，记录包括 VZ 与现有 guest 的互通、文件持久性、资源限制和启动时间。[macOS microVM 评估](../docs/superpowers/specs/2026-12-01-macos-microvm-evaluation.md)
+现有发行包使用 Seatbelt 运行原生任务。Linux OCI 路线的两套原型已完成对照测试，记录包括 VZ 与现有 guest 的互通、文件持久性、资源限制和启动时间。[macOS microVM 评估](../docs/specs/2026-12-01-macos-microvm-evaluation.md)
 
 将发行包解压到当前用户可写的位置。CLI、Bash、GNU 文件工具、Python、pip、Node.js、npm、Git 和 curl 均随包提供。普通用户可以直接离线创建任务，免装 Lima、Docker、Linux 和 Homebrew。以下命令从发行包及校验文件所在目录执行。
 
@@ -334,6 +334,20 @@ bash sandbox/examples/reconnect-lima-lab.sh
 
 ## 多后端集群与远程 Pipeline
 
+远程 CLI 通过 HTTPS 控制面操作当前租户及归属人的会话。将 `LIKEDOCKER_SERVER`、`LIKEDOCKER_TOKEN` 指向部署地址和 Bearer 凭证，使用私有 CA 时设置 `LIKEDOCKER_CA`。也可传入 `likedocker sandbox --client-config client.json`，配置键为 `server`、`token` 和 `ca`。保存凭证的配置文件使用 `0600`。连接选项位于子命令之前，命令行的 `--server` 和 `--ca` 优先于环境变量，环境变量优先于配置文件。
+
+```sh
+likedocker sandbox --server "$LIKEDOCKER_SERVER" claim --idempotency-key demo-1 python
+likedocker sandbox ps
+likedocker sandbox logs "$id"
+likedocker sandbox fork --idempotency-key branch-1 "$id"
+likedocker sandbox merge "$child"
+likedocker sandbox preview "$id" 8080
+likedocker sandbox release "$id"
+```
+
+`claim` 返回会话 ID，`fork` 返回子会话 ID 列表。用同一个幂等键重试同一次认领或分支操作。合并冲突以退出码 2 和 JSON 路径列表返回。预览需要先配置独立 HTTPS 域，在策略中允许目标端口，并在沙箱内启动相应服务。[部署与策略](POLICY.md) · [客户端和终端示例](../sdk/README.md) · [OpenAPI](../docs/openapi.yaml)
+
 控制面用 PostgreSQL 记录租户、资源预留、节点、作业结果和阶段执行状态。Worker 使用 mTLS 上报能力并接收分配。Worker JSON 的 `drivers` 可指定 Linux 的 `["container"]`、KVM 节点的 `["microvm","container"]`，或 macOS 的 `["native"]`。省略该字段时按本机条件探测。`state_root` 指定本地任务和镜像存储目录，`bundle` 指向解包的离线运行时，`vm_config` 指向 Firecracker 的宿主配置。控制面和 Worker 使用同一版本的心跳协议。
 
 会话或作业请求可设置 `driver` 和 `image`，省略驱动沿用 Firecracker。容器和 Seatbelt 默认使用 `local`，恢复时返回原节点。使用相同架构、运行时版本和远程存储 profile 的节点可恢复已停机的会话。Firecracker 冷恢复还要求内核摘要、架构和模板版本匹配。Seatbelt 使用本地真实工作目录，Pipeline 脚本可用相对路径访问阶段产物。
@@ -499,11 +513,13 @@ curl --cacert ca.pem -H "Authorization: Bearer $SANDBOX_TOKEN" \
 
 ### 沙箱与容器运行时路线图
 
+长期架构定位、各阶段目标和当前实施顺序分别见 [ADR-0001](../docs/adr/0001-cloud-native-and-ai-sandbox-substrate.md)、[Phase 2–4 路线图](../docs/specs/2026-12-02-phase2-to-phase4-roadmap-design.md)和 [Phase 2 实施与验收](../docs/plans/2026-12-02-phase2-implementation.md)。
+
 | 阶段 | AI 沙箱 | 通用运行时 | 验收 |
 | --- | --- | --- | --- |
 | 首版，共用 Linux 基线 | 可写 OCI 根盘、受控软件包安装、会话持久化，提供 Python/TypeScript 客户端 | 新建经典容器默认使用用户与 IPC 命名空间、seccomp 白名单、能力清零和进程上限。container 沙箱在 XFS 上执行硬磁盘配额 | 从公共 CLI 创建、执行、停启和恢复，在第二个实例检查隔离。记录两个镜像在四种启动场景下的 P50、P95 和失败数 |
-| 第二阶段 | 将现有命令与输出接口扩展为异步进程、PTY、重连和带认证的 Preview URL。完善域名及凭据策略对这些入口的覆盖 | 为常驻服务增加非 root 管理路径，直接组合 OCI 多层 OverlayFS，覆盖 whiteout、opaque、共享层与回收 | 两个 SDK 能重连同一进程，租户之间无法访问对方的预览。多层镜像与当前根文件树逐项对比，记录实际物化字节 |
-| 第三阶段 | 扩展现有预热模板认领，增加 Firecracker 内存与磁盘的一致暂停、恢复。按缺页和恢复耗时评估 UFFD | 提供 OCI bundle 生命周期适配，通过 containerd shim、现有 CRI 和 CNI 对接 Kubernetes，随后验证按需镜像后端 | 恢复 Python 进程内变量，以首条命令完成作为延迟终点。Kubernetes Pod 完成创建、网络配置、退出和资源回收；远端大镜像记录首次可用前读取的字节 |
+| 第二阶段 | Linux 容器与 Firecracker 的异步进程、PTY 重连及认证 Preview，支持仅 Bearer 的浏览器部署 | 直接组合 OCI 多层，经典容器接入服务策略与交互终端，补齐远程 CLI 和 OpenAPI | 1 GiB 镜像已导入后首次创建至首条命令 P50 < 150 ms，同时报告全冷耗时与物化字节。两个 SDK 在双后端重连原进程，Preview 按归属隔离 |
+| 第三阶段 | 扩展现有预热模板认领，增加 Firecracker 内存与磁盘的一致暂停、恢复。按缺页和恢复耗时评估 UFFD | 为经典常驻服务增加非 root 管理路径。通过 OCI bundle、containerd shim、CRI 和 CNI 对接 Kubernetes，评估按需镜像后端 | 恢复 Python 进程内变量，以首条命令完成作为延迟终点。Kubernetes Pod 完成创建、网络配置、退出和资源回收。远端大镜像记录首次可用前读取的字节 |
 | 第四阶段 | 事件驱动调度、分区故障恢复、指标审计和按租户计量，再评估 GPU 调度 | 验证 Podman 与 BuildKit 互操作，将 Apple Silicon 虚拟机原型接入发布版 | 用真实构建、控制面故障切换及 macOS OCI 工作负载分别验收 |
 
 ### Linux 启动延迟基线

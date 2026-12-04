@@ -7,6 +7,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 )
 
 // vethNames returns the host-side and container-side veth interface names for a
@@ -148,7 +149,8 @@ func TeardownVeth(hostName string) error {
 		}
 		return fmt.Errorf("look up veth %s: %w", hostName, err)
 	}
-	if err := netlink.LinkDel(link); err != nil {
+	// The exiting container's network namespace may remove the pair after lookup.
+	if err := netlink.LinkDel(link); err != nil && !errors.Is(err, unix.ENODEV) {
 		return fmt.Errorf("delete veth %s: %w", hostName, err)
 	}
 	return nil

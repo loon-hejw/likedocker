@@ -61,9 +61,15 @@ sudo ./bin/native/likedocker rm "$container_id"
 
 ## 镜像如何运行
 
-likedocker 最初是一个学习 Linux 容器原理的项目。它按内容存储 OCI 镜像层，合并成可复用的根文件树，再将其作为经典容器服务的 OverlayFS 下层。Firecracker 从可信模板启动客机，将 OCI 文件系统作为独立磁盘挂载。停机时保留磁盘，下次启动时重新引导内核和用户空间。
+Linux 上导入和拉取镜像时，likedocker 按 DiffID 准备只读 OverlayFS 层。经典容器服务与容器沙箱各自映射 UID/GID，并将写入保存在实例私有层。旧镜像及需要物化的文件系统可继续使用已合并的根文件树。Firecracker 从可信模板启动客机，将 OCI 文件系统作为独立磁盘挂载。停机时保留磁盘，下次启动时重新引导内核和用户空间。
 
-直接挂载多层镜像、按需拉取、内存态恢复、PTY 终端、需要认证的预览 URL 和 Kubernetes 对接都已列入[运行时路线图](sandbox/README.md#沙箱与容器运行时路线图)。
+拉取或导入镜像时，每层默认最多 4 GiB、250,000 个条目。在宿主或 Worker 上设置正整数环境变量 `LIKEDOCKER_IMAGE_LAYER_MAX_BYTES`（按字节，最大 1 PiB）和 `LIKEDOCKER_IMAGE_LAYER_MAX_ENTRIES` 即可调整。解压后的 tar 流和文件逻辑大小总和分别受同一字节上限约束。tar 成员数和实际展开的不同路径数也分别受条目上限约束，包括解包时自动创建的父目录。
+
+在 Linux arm64 节点的 50 轮 1 GiB 镜像测试中，导入后首次创建至命令完成的 **P50 为 28.04 ms，P95 为 92.25 ms**。包含导入的完整冷启动 P50 为 **1,059.55 ms**。[计时条件与原始样本](docs/plans/2026-12-02-phase2-implementation.md)
+
+Linux 容器和 Firecracker 会话支持后台进程、可重连 PTY 和经认证的浏览器预览。经典容器可用 `likedocker exec -it` 打开终端。远程 CLI、Python 和 TypeScript SDK 共用同一套控制面 API。[SDK 示例](sdk/README.md) · [HTTP 与 WebSocket 契约](docs/openapi.yaml)
+
+按需拉取镜像、内存态恢复及 Kubernetes 集成列入后续阶段。[架构与路线图](docs/specs/2026-12-02-phase2-to-phase4-roadmap-design.md)
 
 ## 许可
 

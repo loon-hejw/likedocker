@@ -23,11 +23,45 @@ Pipeline 顶层的 `policy: policies/build.yaml` 相对 Pipeline 文件解析，
 | --- | --- |
 | `network`、`allow_domains` | 默认断网。`egress` 通过宿主代理访问 HTTP 80 或 HTTPS 443。域名列表只接受精确 DNS 名，空列表拒绝所有域名，省略列表沿用代理对公网的过滤。显式列出域名会启用 egress。 |
 | `secrets` | 宿主授权目录中的引用名，同时作为沙箱内的环境变量名。需要 egress 和非空域名列表。配置 `policy_ceiling` 后，只有上限中显式列出的引用可用。省略 `secrets` 和空列表都会禁止引用凭据。 |
+| `allow_preview_ports` | 允许通过浏览器预览的会话 TCP 端口，例如 `[3000, 8080]`。默认禁用。配置集群上限时取交集。端口 3128 由出口代理使用。 |
 | `deny_read` | 沙箱内的绝对路径，目录规则覆盖其子树。Linux 用户命名空间和微虚拟机在每次执行前遮蔽目标，目标须存在且路径不能经过符号链接。可写挂载下只接受挂载根或其直接子项，保护目录会覆盖整棵子树。策略也必须保留 `/dev/null` 和 `/proc/self/fd`。文件工具也检查请求路径及打开后的实际路径。 |
 | `cpus`、`memory_mib`、`pids_max` | Linux 容器使用 cgroup v2 和已委派的控制器。微虚拟机使用整核 vCPU、VM 内存和 guest pids cgroup。Seatbelt 收到这些硬限制时拒绝创建。 |
 | `disk_gib` | Firecracker 限制可写系统盘大小。Linux 容器需要启用项目配额的 XFS、配额权限和任务自有工作区，外部共享缓存只能只读挂载。Seatbelt 拒绝硬磁盘上限。 |
 | `timeout_seconds`、`max_output_bytes` | 每次命令的时间和每个输出流的字节上限，分别最多 600 秒和 65,536 字节。未指定时使用原有默认值。 |
 | `allow_landlock` | 允许 Linux 用户命名空间叠加 Landlock；用户命名空间不可用时允许离线进程模式。 |
+
+### 经典 Linux 服务
+
+常驻容器通过 `likedocker run --image IMAGE --policy FILE -d -- COMMAND` 加载策略。`-e NAME=value` 为主进程和之后的 `likedocker exec` 设置环境。CPU、内存和 PID 上限应用于同一 cgroup，`deny_read` 掩码保留在容器挂载命名空间。经典服务的根目录可写，涉及可替换祖先的读取掩码会在创建时报告错误。
+
+策略选择 `none` 或 `egress`。受控出口仅在容器回环地址上监听 3128，随容器终止；凭据占位符和公有 CA 同时可用于主进程和 exec。显式 bridge、特权模式、发布宿主端口以及经典服务无法执行的 `disk_gib`、`timeout_seconds` 和 `max_output_bytes` 均会报错。
+
+### 部署浏览器预览
+
+以下例子使用 `api.example.com` 提供控制面，`*.apps.example.net` 提供应用页面。将通配 DNS 通过 CNAME 或 A/AAAA 指向 HTTPS 入口。在同一监听器上终止 TLS 时，`tls.cert` 的证书须覆盖 `api.example.com` 和 `*.apps.example.net`。下面的 `preview` 是集群控制面配置的一部分。
+
+```json
+{
+  "preview": {
+    "control_origin": "https://api.example.com",
+    "domain": "apps.example.net",
+    "signing_key_file": "/etc/likedocker/preview.key"
+  }
+}
+```
+
+用 `(umask 077 && openssl rand -out /etc/likedocker/preview.key 32)` 创建签名密钥。控制面应使用同一把密钥；更换密钥会撤销已签发的预览凭证。部署身份网关时，将登录 Cookie 限定在控制面主机，原样保留经验证的原始 Host，并通过已配置的 mTLS 连接向控制面转发身份。示例将控制面和预览内容放在不同的可注册域下。
+
+在会话策略中配置 `allow_preview_ports`，运行应用并监听沙箱的 `127.0.0.1`。从具有执行权限的账号调用 `POST /v1/sandboxes/{id}/preview/{port}`，浏览器打开响应中的 `url`。仅使用 Bearer 的部署在控制面页面输入令牌；可信身份网关使用现有身份。交换票据有效期 60 秒，并绑定发起请求的浏览器，成功后签发有效期十分钟的目标域专有 HttpOnly Cookie。每个沙箱端口的预览页面与子资源使用独立 HTTPS 来源。
+
+控制面按租户和归属人限速，每次请求检查实例状态与允许端口。停止实例、释放认领或重新启动后，旧授权失效。应用的请求头中剥离控制面认证和身份信息，应用返回的 Cookie 限定在自身主机。预览使用 Linux 用户命名空间容器后端或安装了预览 Guest agent 的 Firecracker 模板。
+
+```sh
+# 使用当前会话的 ID。CLI 从 LIKEDOCKER_TOKEN 读取控制面凭据。
+likedocker sandbox --server https://api.example.com preview "$SANDBOX_ID" 3000
+```
+
+管理员可使用 `python3 sandbox/tests/service-policy.py ./likedocker` 在配置好委派 UID/GID 和 cgroup v2 的 Linux 验收节点检查经典容器主进程与 exec。控制面的浏览器测试使用 `LIKEDOCKER_PREVIEW_BROWSER=python3 go test ./internal/cluster -run TestPreviewChromium -count=1`，需要 Playwright 和 Chromium。
 
 ### 配置凭据
 

@@ -19,6 +19,7 @@ import (
 	"github.com/hejw/likedocker/internal/core/netutil"
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/driver"
+	"github.com/hejw/likedocker/internal/driver/cdi"
 	"github.com/hejw/likedocker/internal/driver/local"
 	"github.com/hejw/likedocker/internal/driver/microvm"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -103,6 +104,9 @@ func hostCapacity(cfg WorkerConfig) (Report, error) {
 			break
 		}
 	}
+	if reg, err := cdi.Load(); err == nil {
+		r.GPUs = reg.GPUCount()
+	}
 	return r, nil
 }
 
@@ -122,7 +126,11 @@ func (w *worker) describe(r *Report) error {
 	r.Template = w.host.TemplateVersion
 	r.Profiles = profiles
 	writable := w.host.GuestInit && w.host.GuestWritableRoot
-	r.Backends[driver.MicroVM] = Offer{WritableRoot: writable, PackageInstall: writable, Isolation: "firecracker", Fork: true, CacheMounts: w.host.GuestInit, WarmClaims: true, Policy: w.host.GuestInit, Arch: r.Arch, Profiles: profiles, Template: r.Template, OCI: true, Offline: true, Stages: true}
+	r.Backends[driver.MicroVM] = Offer{Processes: w.host.GuestInit, WritableRoot: writable, PackageInstall: writable, Isolation: "firecracker", Fork: true, CacheMounts: w.host.GuestInit, WarmClaims: true, Policy: w.host.GuestInit, Arch: r.Arch, Profiles: profiles, Template: r.Template, OCI: true, Offline: true, Stages: true}
+	offer := r.Backends[driver.MicroVM]
+	offer.MemorySnapshot = w.host.GuestInit
+	offer.Preview = w.host.GuestInit
+	r.Backends[driver.MicroVM] = offer
 	dirs, err := os.ReadDir(netutil.RunDir)
 	if os.IsNotExist(err) {
 		return nil
@@ -153,6 +161,21 @@ func (w *worker) describe(r *Report) error {
 		}
 	}
 	return nil
+}
+
+func (w *worker) servePreview(out http.ResponseWriter, r *http.Request, id string, port int) {
+	st, t, err := w.host.Find(id)
+	if err != nil {
+		http.Error(out, "preview target unavailable", http.StatusConflict)
+		return
+	}
+	st.Close()
+	if !t.ClusterManaged || t.Host != w.hostname || t.State != taskstate.Running || !allowsLocalPreview(t.Spec, r, port) {
+		http.Error(out, "preview target denied", http.StatusForbidden)
+		return
+	}
+	transport := w.host.PreviewTransport(id)
+	forwardGuestPreview(out, r, port, transport)
 }
 
 func (w *worker) stage(rw http.ResponseWriter, r *http.Request, id string, store filetree.BlobStore, limit int64) {
@@ -215,7 +238,7 @@ func (w *worker) inspect(t Task) (string, error) {
 	} else if m.Workspace != nil {
 		return taskstate.Unknown, errors.New("unexpected workspace binding")
 	}
-	if m.State == taskstate.Running || m.State == taskstate.Starting {
+	if m.State == taskstate.Running || m.State == taskstate.Starting || m.State == taskstate.Resuming {
 		if m.Host != w.hostname {
 			return taskstate.Unknown, errors.New("disk has another writer")
 		}
@@ -270,7 +293,34 @@ func (w *worker) apply(ctx context.Context, c command) observation {
 	}
 	switch c.Op {
 	case "fork":
-		err = w.backend.Fork(ctx, t.ID, c.Children)
+		if c.ForkMode == "memory" || c.CheckpointID != "" {
+			err = w.backend.ForkFromCheckpoint(ctx, t.ID, c.CheckpointID, c.Children)
+		} else {
+			err = w.backend.Fork(ctx, t.ID, c.Children)
+		}
+	case opCheckpoint:
+		if state != taskstate.Running {
+			out.Error = "checkpoint requires a running session"
+			return out
+		}
+		info, e := microvm.CheckpointContext(ctx, t.ID, c.CheckpointID, c.CheckpointName)
+		if e != nil {
+			out.Error = e.Error()
+			return out
+		}
+		out.Checkpoint = &Checkpoint{
+			ID: info.ID, SandboxID: t.ID, Name: info.Name, ParentCheckpoint: info.Parent,
+			Generation: info.Generation, MemorySHA256: info.MemorySHA256,
+			StateSHA256: info.StateSHA256, RootSHA256: info.RootSHA256, CreatedAt: info.CreatedAt,
+		}
+		return out
+	case opRewind:
+		err = w.host.Rewind(t.ID, c.CheckpointID)
+		out = w.after(t, out, err)
+		if out.State == taskstate.Running && out.Error == "" {
+			out.ResumeMode = "memory"
+		}
+		return out
 	case "merge":
 		var merged *workspace.Report
 		merged, err = w.backend.Merge(ctx, t.ID)
@@ -278,6 +328,29 @@ func (w *worker) apply(ctx context.Context, c command) observation {
 			out.Result = &rpc.Result{Workspace: merged}
 		}
 	case opStatus:
+		return out
+	case opPause:
+		if state == taskstate.Paused {
+			return out
+		}
+		if state != taskstate.Running {
+			out.Error = "pause requires a running session"
+			return out
+		}
+		err = microvm.PauseContext(ctx, t.ID)
+	case opResume:
+		if state == taskstate.Paused {
+			err = w.host.Resume(t.ID, t.AllowDiskFallback)
+		}
+		out = w.after(t, out, err)
+		if out.State == taskstate.Running && out.Error == "" {
+			disk, e := w.disks.Inspect(t.Spec.Storage, t.ID)
+			if e != nil || disk == nil {
+				out.Error = "cannot verify resume receipt"
+			} else {
+				out.ResumeMode = disk.ResumeMode
+			}
+		}
 		return out
 	case opStart:
 		if state == taskstate.Running {
@@ -317,7 +390,7 @@ func (w *worker) apply(ctx context.Context, c command) observation {
 			}
 			return out
 		}
-		if state == taskstate.Stopped {
+		if state == taskstate.Stopped || state == taskstate.Paused {
 			err = w.disks.Remove(ctx, t.ID)
 		} else {
 			err = fmt.Errorf("cannot remove disk in state %s", state)

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/hejw/likedocker/internal/driver"
+	"github.com/hejw/likedocker/internal/tracecontext"
 )
 
 func TestRemoteTLSIdentity(t *testing.T) {
@@ -23,7 +24,12 @@ func TestRemoteTLSIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		transport := r.http.Transport.(*http.Transport)
+		var transport *http.Transport
+		if tt, ok := r.http.Transport.(tracecontext.Transport); ok {
+			transport = tt.Base.(*http.Transport)
+		} else {
+			transport = r.http.Transport.(*http.Transport)
+		}
 		if got := transport.TLSClientConfig.ServerName; got != tc.name {
 			t.Fatalf("CA %q: server name %q, want %q", tc.ca, got, tc.name)
 		}

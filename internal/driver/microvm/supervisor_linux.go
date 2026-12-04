@@ -33,14 +33,14 @@ const (
 )
 
 // SupervisorLauncher starts the supplied management executable and waits for its JSON readiness reply.
-func SupervisorLauncher(exe string, configs ...string) func(string, string, int) error {
-	return func(profile, id string, uid int) error {
+func SupervisorLauncher(exe string, configs ...string) func(string, string, int, ...string) error {
+	return func(profile, id string, uid int, mode ...string) error {
 		r, w, err := os.Pipe()
 		if err != nil {
 			return err
 		}
 		defer r.Close()
-		cmd := exec.Command(exe, SupervisorCommand, profile, id, strconv.Itoa(uid))
+		cmd := exec.Command(exe, append([]string{SupervisorCommand, profile, id, strconv.Itoa(uid)}, mode...)...)
 		if len(configs) == 1 {
 			cmd.Env = append(os.Environ(), "LIKEDOCKER_VM_CONFIG="+configs[0])
 		}
@@ -86,6 +86,7 @@ func (c Config) Start(id string) error {
 }
 
 type supervisor struct {
+	resume     string
 	retireWarm bool
 	config     Config
 	store      *Store
@@ -98,8 +99,14 @@ type supervisor struct {
 	admin      *http.Server
 }
 
-func (c Config) Supervise(profile, id string, uid int, ready *os.File) error {
+func (c Config) Supervise(profile, id string, uid int, ready *os.File, mode ...string) error {
 	s := supervisor{config: c, uid: uid, ready: ready, local: filepath.Join(netutil.RunDir, id)}
+	if len(mode) != 0 {
+		if len(mode) != 1 || mode[0] != "memory" && mode[0] != "allow-disk" {
+			return errors.New("invalid resume mode")
+		}
+		s.resume = mode[0]
+	}
 	err := s.claimAndRun(profile, id)
 	if err != nil && s.ready != nil {
 		s.notify(err.Error())
@@ -139,7 +146,11 @@ func (s *supervisor) claimAndRun(profile, id string) error {
 }
 
 func (s *supervisor) withWriter(store *Store, id string, run func() error) error {
-	task, lock, err := store.claimWriter(id, true)
+	want := taskstate.Stopped
+	if s.resume != "" {
+		want = taskstate.Paused
+	}
+	task, lock, err := store.claimWriter(id, true, want)
 	if err != nil {
 		return err
 	}
@@ -200,20 +211,27 @@ func (s *supervisor) run(profile string) error {
 
 func (s *supervisor) runDisk() error {
 	dir := s.store.task(s.task.ID)
+	previous := s.task.Checkpoint
+	paths := s.config.VM
+	if err := os.MkdirAll(paths.JailBase, 0700); err != nil {
+		return err
+	}
+	m := newMachine(s.task.ID, paths)
+	if _, err := os.Lstat(filepath.Dir(m.jail)); !os.IsNotExist(err) {
+		return errors.New("existing or inaccessible task jail")
+	}
+	s.machine = m
+	m.snapshotAPI = s.task.GuestInit && s.task.Spec != nil && s.task.Spec.Mode == driver.ModeSession
+	if s.resume != "" {
+		if err := s.prepareResume(); err != nil {
+			return err
+		}
+	}
 	disk, err := os.OpenFile(filepath.Join(dir, "root.ext4"), os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
 	defer disk.Close()
-	paths := s.config.VM
-	if err = os.MkdirAll(paths.JailBase, 0700); err != nil {
-		return err
-	}
-	m := newMachine(s.task.ID, paths)
-	if _, err = os.Lstat(filepath.Dir(m.jail)); !os.IsNotExist(err) {
-		return errors.New("existing or inaccessible task jail")
-	}
-	s.machine = m
 	if err = m.prepare(s.config, s.store, s.task); err != nil {
 		return errors.Join(err, m.close())
 	}
@@ -222,6 +240,9 @@ func (s *supervisor) runDisk() error {
 		return errors.Join(err, m.close())
 	}
 	s.task.State = taskstate.Starting
+	if s.resume != "" {
+		s.task.State = taskstate.Resuming
+	}
 	if err = save(dir, s.task); err != nil {
 		return errors.Join(err, m.close())
 	}
@@ -230,7 +251,20 @@ func (s *supervisor) runDisk() error {
 	defer runtime.UnlockOSThread()
 	err = s.serve()
 	m.kill()
-	return s.store.finish(s.task, disk, errors.Join(err, m.close()))
+	err = errors.Join(err, m.close())
+	if err != nil && s.resume != "" && s.ready != nil {
+		return errors.Join(err, s.rollbackResume())
+	}
+	if err == nil && s.task.State != taskstate.Paused {
+		s.task.Checkpoint, s.task.ResumeMode = "", ""
+	}
+	if err := s.store.finish(s.task, disk, err); err != nil {
+		return err
+	}
+	if taskid.Valid(previous) && s.task.Checkpoint != previous && !hasNamedCheckpoint(dir, previous) {
+		return errors.Join(os.RemoveAll(filepath.Join(dir, "memory-"+previous)), os.RemoveAll(s.localCheckpoint(previous)))
+	}
+	return nil
 }
 
 func (s *supervisor) serve() error {
@@ -238,10 +272,14 @@ func (s *supervisor) serve() error {
 	if err := m.launch(s.task.ID); err != nil {
 		return err
 	}
-	if err := m.boot(); err != nil {
+	if m.restore != nil {
+		if err := s.loadMemory(); err != nil {
+			return err
+		}
+	} else if err := m.boot(); err != nil {
 		return err
 	}
-	if spec := s.task.Spec; spec != nil && spec.Policy != nil {
+	if spec := s.task.Spec; spec != nil && spec.Policy != nil && m.restore == nil {
 		payload, err := json.Marshal(rpc.GuestPolicy{Policy: spec.Policy, CA: m.ca})
 		if err != nil {
 			return err
@@ -278,11 +316,84 @@ func (s *supervisor) serveTools(tools *toolServer, drainTimeout time.Duration) e
 	stops := make(chan chan error)
 	closing := make(chan struct{})
 	defer close(closing)
+	type checkpointReq struct {
+		id, name string
+		reply    chan struct {
+			info CheckpointInfo
+			err  error
+		}
+	}
+	pauses := make(chan chan error)
+	checkpoints := make(chan checkpointReq)
 	bindings := make(chan bindingRequest)
 	control := claimAdmin(stopHandler(stops, closing), bindings, closing)
 	adminOps := &toolServer{}
 	install := adminOps.handler(s.withBranchLease(m.installPackages))
 	s.admin = rpc.Serve(ctrl, func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+		if r.Op == rpc.OpSnapshotSupport {
+			if !m.snapshotAPI {
+				return rpc.Result{}, rpc.ErrUnknownTool
+			}
+			return m.guest.Call(ctx, r)
+		}
+		if r.Op == opCheckpointMemory {
+			reply := make(chan struct {
+				info CheckpointInfo
+				err  error
+			}, 1)
+			select {
+			case checkpoints <- checkpointReq{id: r.Path, name: r.Cursor, reply: reply}:
+			case <-ctx.Done():
+				return rpc.Result{}, ctx.Err()
+			case <-closing:
+				return rpc.Result{}, ErrAlreadyStopping
+			}
+			select {
+			case res := <-reply:
+				if res.err != nil {
+					return rpc.Result{}, res.err
+				}
+				raw, err := json.Marshal(res.info)
+				if err != nil {
+					return rpc.Result{}, err
+				}
+				return rpc.Result{Data: raw}, nil
+			case <-ctx.Done():
+				return rpc.Result{}, ctx.Err()
+			}
+		}
+		if r.Op == opPauseMemory {
+			reply := make(chan error, 1)
+			select {
+			case pauses <- reply:
+			case <-ctx.Done():
+				return rpc.Result{}, ctx.Err()
+			case <-closing:
+				return rpc.Result{}, ErrAlreadyStopping
+			}
+			select {
+			case err := <-reply:
+				return rpc.Result{}, err
+			case <-ctx.Done():
+				return rpc.Result{}, ctx.Err()
+			}
+		}
+		if r.Op == "branch_process_idle" {
+			select {
+			case m.mutations <- struct{}{}:
+				defer m.unlockMutation()
+			default:
+				return rpc.Result{}, rpc.ErrActiveProcesses
+			}
+			res, err := m.guest.Call(ctx, rpc.Request{Op: rpc.OpProcessList})
+			if errors.Is(err, rpc.ErrUnknownTool) {
+				return rpc.Result{}, nil
+			}
+			if err == nil {
+				err = rpc.CheckIdleProcesses(res)
+			}
+			return rpc.Result{}, err
+		}
 		if r.Op == rpc.OpInstall {
 			return install(ctx, r)
 		}
@@ -298,6 +409,27 @@ func (s *supervisor) serveTools(tools *toolServer, drainTimeout time.Duration) e
 	s.notify("")
 	for {
 		select {
+		case req := <-checkpoints:
+			info, err := s.checkpointMemory(tools, adminOps, req.id, req.name)
+			req.reply <- struct {
+				info CheckpointInfo
+				err  error
+			}{info: info, err: err}
+			if s.task.State == taskstate.Faulted {
+				return err
+			}
+		case reply := <-pauses:
+			err := s.pauseMemory(tools, adminOps)
+			if s.task.State == taskstate.Faulted {
+				s.reply = reply
+				return err
+			}
+			if err != nil {
+				reply <- err
+				continue
+			}
+			s.reply = reply
+			return nil
 		case req := <-bindings:
 			if !s.task.ClusterManaged || s.task.Spec == nil || !reflect.DeepEqual(*s.task.Spec, req.spec.WarmSource()) {
 				req.reply <- errors.New("warm disk assignment changed")
@@ -325,6 +457,9 @@ func (s *supervisor) serveTools(tools *toolServer, drainTimeout time.Duration) e
 			defer cancel()
 			adminOps.stopAccepting()
 			tools.stopAccepting()
+			if err := tools.retireProcesses(ctx, m.guest); err != nil {
+				return err
+			}
 			if err := adminOps.drainContext(ctx); err != nil {
 				return fmt.Errorf("drain package operations: %w", err)
 			}

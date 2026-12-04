@@ -53,7 +53,7 @@ def stop_process(process):
 
 
 class Node:
-    def __init__(self, lima, name, directory, worker_bin, control_port, tag, guest_bin, profile, *, driver="microvm", image_cache=None, writable_fork=False):
+    def __init__(self, lima, name, directory, worker_bin, control_port, tag, guest_bin, profile, *, driver="microvm", image_cache=None, writable_fork=False, quota_volume=False, memory_mib=768, memory_backend="File"):
         self.lima, self.name = lima, name
         self.host_port, self.local_port, self.uplink = port(), port(), port()
         self.unit = "lksb-pilot-" + tag
@@ -61,11 +61,13 @@ class Node:
         self.tunnel = None
         self.control_port = control_port
         self.project_dir = None
+        self.quota_mounted = False
         self.writable_fork = writable_fork
+        self.memory_backend = memory_backend
         self.ssh_config = Path(os.environ.get("LIMA_HOME", Path.home() / ".lima")) / lima / "ssh.config"
         issue(directory, name)
         cfg = {"id": name, "listen": f"127.0.0.1:{self.local_port}", "server": f"https://127.0.0.1:{self.uplink}",
-               "cpus": 2 if writable_fork else 1, "memory_mib": 768, "start_slots": 1,
+               "cpus": 2 if writable_fork else 1, "memory_mib": memory_mib, "start_slots": 1,
                "tls": {k: f"{self.remote}/{v}" for k, v in
                        {"cert": name + ".pem", "key": name + ".key", "ca": "ca.pem"}.items()}}
         cfg.update(drivers=[driver], state_root=self.remote+"/state")
@@ -85,8 +87,15 @@ class Node:
                     archive.add(image_cache, arcname="cache.tgz")
             with bundle.open("rb") as f:
                 self.shell("sudo", "tar", "-xf", "-", "-C", self.remote, stdin=f)
-            if image_cache:
+            if quota_volume or image_cache:
                 self.shell("sudo","mkdir",self.remote+"/state")
+            if quota_volume:
+                volume = self.remote+"/quota.xfs"
+                self.shell("sudo", "truncate", "-s", "4G", volume)
+                self.shell("sudo", "mkfs.xfs", "-q", volume)
+                self.shell("sudo", "mount", "-o", "loop,prjquota", volume, self.remote+"/state")
+                self.quota_mounted = True
+            if image_cache:
                 self.shell("sudo","tar","-xzf",self.remote+"/cache.tgz","-C",self.remote+"/state")
             properties = ["--property=KillMode=process"]
             if guest_bin:
@@ -108,14 +117,16 @@ class Node:
         script = """
 import json,os,subprocess,sys
 from pathlib import Path
-root,tag,profile,node,writable=sys.argv[1:]
+root,tag,profile,node,writable,mount,backend=sys.argv[1:]
 cfg=json.load(open('/etc/likedocker-sandbox/config.json'))
+if mount:
+    cfg['profiles'][profile]['mount']=mount
 disk=root+'/test.ext4'
 subprocess.run(['cp','--sparse=always','--reflink=auto',cfg['template'],disk],check=True)
 for op in ['rm /usr/local/bin/likedocker-guest','write '+root+'/guest /usr/local/bin/likedocker-guest',
            'set_inode_field /usr/local/bin/likedocker-guest mode 0100755']:
     subprocess.run(['debugfs','-w','-R',op,disk],check=True,stdout=subprocess.DEVNULL)
-cfg.update(template=disk,template_version='cluster-pilot-'+tag)
+cfg.update(template=disk,template_version='cluster-pilot-'+tag,memory_backend=backend)
 if writable=='1':
     cfg.update(guest_init=True,guest_writable_root=True)
 shared=Path(cfg['profiles'][profile]['mount'])/('.cluster-pilot-projects-'+tag)
@@ -126,6 +137,7 @@ Path(root+'/host.json').write_text(json.dumps(cfg))
 print(shared)
 """
         path = self.shell("sudo","python3","-c",script,self.remote,tag,profile,self.name,"1" if self.writable_fork else "0",
+                          os.environ.get("LIKEDOCKER_TEST_PROFILE_MOUNT",""), self.memory_backend,
                           capture_output=True,text=True).stdout.strip()
         if self.name == "node-a":
             self.project_dir = path
@@ -144,6 +156,8 @@ print(shared)
         self.disconnect()
         subprocess.run(["limactl", "shell", "--workdir=/", self.lima, "--", "sudo", "systemctl", "stop", self.unit],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if self.quota_mounted:
+            self.shell("sudo", "umount", self.remote+"/state")
         self.shell("sudo", "rm", "-r", "--", self.remote)
         if self.project_dir:
             self.shell("sudo","rm","-r","--",self.project_dir)
@@ -321,13 +335,28 @@ def main():
     parser.add_argument("--container-node", help="additional Linux worker without KVM for OCI and remote Pipeline checks")
     parser.add_argument("--image-cache", type=Path, help="tar.gz of a likedocker image store containing alpine:latest")
     parser.add_argument("--levels", default="1,2", help="comma-separated burst sizes after the recovery test")
-    parser.add_argument("nodes", nargs=2)
+    parser.add_argument("nodes", nargs="+")
+    parser.add_argument("--snapshot-memory-mib", type=int, choices=(256, 1024, 4096), default=256)
+    parser.add_argument("--snapshot-backend", choices=("File", "Uffd"), default="File")
+    parser.add_argument("--snapshot-rounds", type=int, help="measure resident Python across this many pause/resume cycles on one KVM worker")
+    parser.add_argument("--phase2", action="store_true", help="exercise both SDKs, CLI, MCP and Chromium with a container and a Firecracker worker")
+    parser.add_argument("--phase2-compat", choices=("guest","worker"), help="use one KVM node and previous-release binaries to verify rolling upgrades")
+    parser.add_argument("--image", default="alpine:latest", help="Phase 2 fixture image with BusyBox sh, stty, head and httpd")
     parser.add_argument("--writable-fork", action="store_true",
                         help="exercise writable OCI fork, cold migration and merge using the supplied image cache")
     args = parser.parse_args()
     if args.writable_fork and (not args.guest_bin or not args.image_cache):
         parser.error("--writable-fork requires --guest-bin and --image-cache")
-    if args.nodes[0] == args.nodes[1]:
+    if args.snapshot_rounds is not None:
+        if args.snapshot_rounds < 1 or len(args.nodes) != 1 or not args.guest_bin or args.container_node or args.phase2 or args.phase2_compat:
+            parser.error("--snapshot-rounds requires one KVM node and --guest-bin")
+    elif args.phase2_compat:
+        if args.phase2 or len(args.nodes) != 1 or not args.guest_bin or args.container_node:
+            parser.error("--phase2-compat requires exactly one KVM node and a previous-release --guest-bin")
+    elif args.phase2:
+        if len(args.nodes) != 1 or not (args.guest_bin and args.container_node):
+            parser.error("--phase2 requires one KVM node, --container-node and --guest-bin")
+    elif len(args.nodes) != 2 or args.nodes[0] == args.nodes[1]:
         parser.error("two different test nodes are required")
     run("local-pg", "guard", "likedocker-sandbox")
     # Evaluate only the configuration emitted by the local-pg project manager.
@@ -348,21 +377,25 @@ def main():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="lksb-pilot-") as tmp, contextlib.ExitStack() as stack:
         directory = Path(tmp)
+        if args.phase2 and not args.image_cache:
+            from phase2_roundtrip import fixture_image
+            args.image_cache = fixture_image(directory, args.server_bin, args.nodes[0])
+            args.image = "phase2:local"
         run("openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256","-nodes","-days","1",
             "-keyout",directory/"ca.key","-out",directory/"ca.pem","-subj","/CN=pilot-ca",stderr=subprocess.DEVNULL)
-        issue(directory,"likedocker-server",",IP:127.0.0.1")
+        issue(directory,"likedocker-server",",IP:127.0.0.1" + (",DNS:*.preview.test" if args.phase2 else ""))
         control = port()
         nodes = {}
         for i,lima in enumerate(args.nodes):
             name = ("node-a","node-b")[i]
-            node = Node(lima,name,directory,args.worker_bin,control,tag,args.guest_bin,args.profile,image_cache=args.image_cache,writable_fork=args.writable_fork)
+            node = Node(lima,name,directory,args.worker_bin,control,tag,args.guest_bin,args.profile,image_cache=args.image_cache,writable_fork=bool(args.writable_fork or args.phase2 or args.phase2_compat or args.snapshot_rounds), memory_mib=max(768, args.snapshot_memory_mib), memory_backend=args.snapshot_backend)
             stack.callback(node.close)
             nodes[name] = node
         if args.container_node:
             if not args.image_cache:
                 parser.error("--container-node requires --image-cache")
-            extra = Node(args.container_node,"node-container",directory,args.worker_bin,control,tag,None,args.profile,
-                         driver="container",image_cache=args.image_cache)
+            extra = Node(args.container_node,"node-container",directory,args.worker_bin,control,tag+"-ctr",None,args.profile,
+                         driver="container",image_cache=args.image_cache,quota_volume=args.phase2)
             stack.callback(extra.close)
             nodes[extra.name] = extra
         tokens = [secrets.token_urlsafe(32) for _ in range(3)]
@@ -377,6 +410,9 @@ def main():
             cfg["credentials"][hashlib.sha256(token.encode()).hexdigest()] = {
                 "tenant":tenant,"owner":owner,"permissions":["read","execute","manage","nodes"]}
         config = directory/"server.json"
+        if args.phase2 or args.phase2_compat:
+            from phase2_roundtrip import configure
+            configure(cfg, directory, args.profile, args.image)
         config.write_text(json.dumps(cfg))
         sql("CREATE SCHEMA "+schema)
         stack.callback(sql,"DROP SCHEMA "+schema+" CASCADE")
@@ -396,6 +432,18 @@ def main():
         try:
             until(ready, 45)
             print("Registered workers:", ", ".join(cfg["workers"]), flush=True)
+            if args.snapshot_rounds:
+                from snapshot_roundtrip import exercise_snapshot
+                exercise_snapshot(apis, tracked, args.profile, args.snapshot_rounds, args.snapshot_memory_mib, args.snapshot_backend)
+                return
+            if args.phase2_compat:
+                from phase2_compat import exercise as exercise_compat
+                exercise_compat(apis[0], args.phase2_compat, args.profile, tracked)
+                return
+            if args.phase2:
+                from phase2_roundtrip import exercise_clients
+                exercise_clients(apis, directory/"ca.pem", args.server_bin, tracked)
+                return
             if args.writable_fork:
                 writable_fork(apis[0], args.profile, tracked)
                 return

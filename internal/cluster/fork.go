@@ -13,6 +13,7 @@ import (
 	"github.com/hejw/likedocker/internal/core/taskstate"
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
+	"github.com/hejw/likedocker/internal/tracecontext"
 	"github.com/lib/pq"
 )
 
@@ -26,6 +27,8 @@ CREATE TABLE IF NOT EXISTS lksb_fork_batches (
  tenant text NOT NULL, owner text NOT NULL, request_key text NOT NULL, parent text NOT NULL REFERENCES lksb_tasks(id),
  children text[] NOT NULL, PRIMARY KEY(tenant,owner,request_key)
 );
+ALTER TABLE lksb_fork_batches ADD COLUMN IF NOT EXISTS checkpoint_id text NOT NULL DEFAULT '';
+ALTER TABLE lksb_fork_batches ADD COLUMN IF NOT EXISTS fork_mode text NOT NULL DEFAULT 'disk';
 WITH RECURSIVE expiry(id, deadline) AS (
  SELECT sandbox_id,expires_at FROM lksb_sandbox_claims WHERE expires_at IS NOT NULL
  UNION ALL SELECT t.id,e.deadline FROM lksb_tasks t JOIN expiry e ON t.fork_parent=e.id
@@ -36,6 +39,35 @@ UPDATE lksb_tasks t SET expires_at=e.deadline FROM expiry e WHERE t.id=e.id AND 
 type forkStore interface {
 	reserveFork(context.Context, Principal, string, string, int) ([]string, error)
 	forkChildren(context.Context, string) ([]string, error)
+	existingFork(context.Context, Principal, string, string, int) ([]string, error)
+	pendingFork(context.Context, string) (bool, error)
+}
+
+type forkQuery interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func lookupFork(ctx context.Context, db forkQuery, p Principal, parent, key string, count int) ([]string, error) {
+	var prior string
+	var children []string
+	err := db.QueryRowContext(ctx, "SELECT parent,children FROM lksb_fork_batches WHERE tenant=$1 AND owner=$2 AND request_key=$3", p.Tenant, p.Owner, key).Scan(&prior, pq.Array(&children))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err == nil && (prior != parent || len(children) != count) {
+		return nil, taskProblem(unavailable, "fork idempotency key used with a different request")
+	}
+	return children, err
+}
+
+func (s store) existingFork(ctx context.Context, p Principal, parent, key string, count int) ([]string, error) {
+	return lookupFork(ctx, s.db, p, parent, key, count)
+}
+
+func (s store) pendingFork(ctx context.Context, parent string) (bool, error) {
+	var pending bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM lksb_tasks WHERE fork_parent=$1 AND state=$2)", parent, forkState).Scan(&pending)
+	return pending, err
 }
 
 func (s store) reserveFork(ctx context.Context, p Principal, parent, key string, count int) ([]string, error) {
@@ -47,17 +79,9 @@ func (s store) reserveFork(ctx context.Context, p Principal, parent, key string,
 	if err = lockScope(ctx, tx, "tenant/"+p.Tenant); err != nil {
 		return nil, err
 	}
-	var prior string
-	var children []string
-	err = tx.QueryRowContext(ctx, "SELECT parent,children FROM lksb_fork_batches WHERE tenant=$1 AND owner=$2 AND request_key=$3", p.Tenant, p.Owner, key).Scan(&prior, pq.Array(&children))
-	if err == nil {
-		if prior != parent || len(children) != count {
-			return nil, taskProblem(unavailable, "fork idempotency key used with a different request")
-		}
-		return children, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+	children, err := lookupFork(ctx, tx, p, parent, key, count)
+	if err != nil || children != nil {
+		return children, err
 	}
 	t, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM lksb_tasks WHERE id=$1 AND tenant=$2 AND owner=$3 FOR UPDATE", parent, p.Tenant, p.Owner))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -101,8 +125,8 @@ func (s store) reserveFork(ctx context.Context, p Principal, parent, key string,
 		if err != nil {
 			return nil, err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO lksb_tasks(id,tenant,owner,request_key,spec,state,node_id,arch,kernel,template,placed,fork_parent,expires_at)
-		 VALUES($1,$2,$3,$4,$5,'forking',$6,$7,$8,$9,now(),$10,(SELECT expires_at FROM lksb_tasks WHERE id=$10))`, id, p.Tenant, p.Owner, "fork-"+id, string(spec), t.Node, t.Arch, t.Kernel, t.Template, parent)
+		_, err = tx.ExecContext(ctx, `INSERT INTO lksb_tasks(id,tenant,owner,request_key,spec,state,node_id,arch,kernel,template,placed,fork_parent,expires_at,traceparent)
+		 VALUES($1,$2,$3,$4,$5,'forking',$6,$7,$8,$9,now(),$10,(SELECT expires_at FROM lksb_tasks WHERE id=$10),$11)`, id, p.Tenant, p.Owner, "fork-"+id, string(spec), t.Node, t.Arch, t.Kernel, t.Template, parent, tracecontext.Value(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -141,7 +165,9 @@ func (s *server) forkSandbox(w http.ResponseWriter, r *http.Request, p Principal
 		return problem(400, "provide an Idempotency-Key of 1..128 bytes")
 	}
 	var args struct {
-		Count int `json:"count"`
+		Count          int    `json:"count"`
+		FromCheckpoint string `json:"from_checkpoint"`
+		Mode           string `json:"mode"`
 	}
 	args.Count = 1
 	if r.ContentLength != 0 {
@@ -152,11 +178,74 @@ func (s *server) forkSandbox(w http.ResponseWriter, r *http.Request, p Principal
 	if args.Count < 1 || args.Count > 32 {
 		return problem(400, "fork count must be 1..32")
 	}
+	if args.Mode != "" && args.Mode != "disk" && args.Mode != "memory" {
+		return problem(400, "fork mode must be disk or memory")
+	}
+	if args.Mode == "memory" && !taskid.Valid(args.FromCheckpoint) {
+		return problem(400, "memory fork requires a valid from_checkpoint ID")
+	}
+	if args.FromCheckpoint != "" {
+		if !taskid.Valid(args.FromCheckpoint) {
+			return problem(400, "invalid from_checkpoint ID")
+		}
+		if args.Mode == "" {
+			args.Mode = "memory"
+		}
+	}
 	st, ok := s.store.(forkStore)
 	if !ok {
 		return problem(503, "fork store unavailable")
 	}
-	ids, err := st.reserveFork(r.Context(), p, id, key, args.Count)
+	ctx := r.Context()
+	unlock, ok := s.locks.Enter(ctx, id, true)
+	if !ok {
+		return ctx.Err()
+	}
+	defer unlock()
+	ids, err := st.existingFork(ctx, p, id, key, args.Count)
+	if err == nil && ids == nil {
+		t, e := s.store.owned(ctx, p, id)
+		if e != nil {
+			return e
+		}
+		offer, e := s.taskOffer(ctx, t)
+		if e != nil {
+			return e
+		}
+		if args.Mode == "memory" {
+			if !offer.MemorySnapshot {
+				return problem(409, "worker does not offer memory snapshots")
+			}
+			cpStore, ok := s.store.(checkpointStore)
+			if !ok {
+				return problem(503, "checkpoint store unavailable")
+			}
+			if _, e := cpStore.getCheckpoint(ctx, p, id, args.FromCheckpoint); e != nil {
+				return e
+			}
+		}
+		if offer.Processes && t.State == taskstate.Running && args.Mode != "memory" {
+			probe, e := s.rpc(ctx, t, opCall, rpc.Request{Op: rpc.OpProcessCapabilities})
+			if e != nil {
+				return problem(503, "worker capability probe unavailable")
+			}
+			if probe.Result != nil && probe.Result.Stdout == rpc.ProcessCapability {
+				out, e := s.rpc(ctx, t, opCall, rpc.Request{Op: rpc.OpProcessList})
+				if e != nil || out.Result == nil || out.Error != "" {
+					return problem(503, "worker process list unavailable")
+				}
+				if e = rpc.CheckIdleProcesses(*out.Result); e != nil {
+					return problem(409, e.Error())
+				}
+			}
+		}
+		ids, err = st.reserveFork(ctx, p, id, key, args.Count)
+		if err == nil && args.FromCheckpoint != "" {
+			if dbStore, ok := s.store.(store); ok && dbStore.db != nil {
+				_, err = dbStore.db.ExecContext(ctx, "UPDATE lksb_fork_batches SET checkpoint_id=$4,fork_mode=$5 WHERE tenant=$1 AND owner=$2 AND request_key=$3", p.Tenant, p.Owner, key, args.FromCheckpoint, args.Mode)
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -193,7 +282,12 @@ func (s *server) reconcileFork(ctx context.Context, child Task) error {
 		if client == nil {
 			return errors.New("fork worker is not registered")
 		}
-		err = post(ctx, client, s.cfg.Workers[p.Node]+"/internal/command", command{Op: "fork", Task: p, Children: ids}, &out)
+		var cpID, forkMode string
+		if dbStore, ok := s.store.(store); ok && dbStore.db != nil {
+			_ = dbStore.db.QueryRowContext(ctx, "SELECT checkpoint_id,fork_mode FROM lksb_fork_batches WHERE $1 = ANY(children) LIMIT 1", child.ID).Scan(&cpID, &forkMode)
+		}
+		forkCtx := tracecontext.With(ctx, child.traceparent)
+		err = post(forkCtx, client, s.cfg.Workers[p.Node]+"/internal/command", command{Op: "fork", Task: p, Children: ids, CheckpointID: cpID, ForkMode: forkMode}, &out)
 		if err != nil {
 			return err
 		} // Retry the same reserved IDs after transport loss.
@@ -314,6 +408,9 @@ func (s *server) mergeSandbox(w http.ResponseWriter, r *http.Request, p Principa
 		return err
 	}
 	if out.Error != "" || out.Result == nil || out.Result.Workspace == nil {
+		if out.Error == rpc.ErrActiveProcesses.Error() {
+			return problem(http.StatusConflict, out.Error)
+		}
 		return fmt.Errorf("merge: %s", out.Error)
 	}
 	status := http.StatusOK

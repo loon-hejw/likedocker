@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/hejw/likedocker/internal/policy"
+	"github.com/hejw/likedocker/internal/procman"
 	"github.com/hejw/likedocker/internal/rpc"
 	"golang.org/x/sys/unix"
 )
@@ -241,6 +242,16 @@ func runImageCommand(raw string, image bool) error {
 	if err := os.Chdir(request.WorkingDir); err != nil {
 		return err
 	}
+	resident := os.Getenv("LIKEDOCKER_PROCESS_INIT") == "1"
+	var ready *os.File
+	if resident {
+		var err error
+		ready, err = procman.InitReadyFile()
+		if err != nil {
+			return err
+		}
+		defer ready.Close()
+	}
 	os.Clearenv()
 	for _, kv := range request.Env {
 		k, v, _ := strings.Cut(kv, "=")
@@ -251,6 +262,9 @@ func runImageCommand(raw string, image bool) error {
 	program, err := exec.LookPath(request.Args[0])
 	if err != nil {
 		return fmt.Errorf("image executable: %w", err)
+	}
+	if resident {
+		return procman.RunAsInit(program, request.Args, os.Environ(), ready)
 	}
 	return unix.Exec(program, request.Args, os.Environ())
 }

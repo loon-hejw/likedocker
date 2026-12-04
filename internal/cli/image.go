@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/hejw/likedocker/internal/core/storage"
 	"github.com/hejw/likedocker/internal/driver/local"
@@ -25,6 +26,11 @@ func openImageStore(root string) (*image.Store, error) {
 			return nil, err
 		}
 		root = filepath.Join(dir, "likedocker")
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+		if err := storage.PrivateStateRoot(root); err != nil {
+			return nil, err
+		}
 	}
 	return image.NewStore(root), nil
 }
@@ -79,6 +85,7 @@ func addImageCommands(rootCmd *cobra.Command, root string) {
 		},
 	}
 
+	imageArchiveCommands(imageCmd, root)
 	imageCmd.AddCommand(imageImportCmd)
 	imageCmd.AddCommand(imagePruneCmd)
 	rootCmd.AddCommand(imageCmd)

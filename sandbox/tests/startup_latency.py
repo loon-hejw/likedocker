@@ -7,6 +7,7 @@ import math
 import os
 import platform
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,24 @@ def run(args, state):
     if result.returncode:
         raise RuntimeError(f"{args[1:]} exited {result.returncode}: {result.stderr[-1000:]}")
     return result, (time.monotonic_ns() - started) / 1e6
+
+
+def materialized_bytes(state):
+    """Allocated image payload blocks, counting shared inodes only once."""
+    seen = set()
+    total = 0
+    trees = [state / path for path in ("layers/sha256", "layers/overlay-v1", "rootfs-cache", "vm-images")]
+    trees.extend(state.glob("sessions/*/private/upper"))
+    trees.extend(state.glob("sessions/*/data/private/upper"))
+    for tree in trees:
+        for directory, _, names in os.walk(tree):
+            for name in names:
+                entry = os.lstat(os.path.join(directory, name))
+                key = (entry.st_dev, entry.st_ino)
+                if stat.S_ISREG(entry.st_mode) and key not in seen:
+                    seen.add(key)
+                    total += entry.st_blocks * 512
+    return total
 
 
 def trial(options, root, rows):
@@ -64,6 +83,10 @@ def trial(options, root, rows):
                 if scenario in ("cold_create", "cached_create"):
                     if scenario == "cold_create" and options.archive:
                         _, phases["import_cli_ms"] = run([options.binary, "image", "import", str(options.archive), image], root)
+                    before = materialized_bytes(root)
+                    if scenario == "cold_create" and options.archive:
+                        phases["import_materialized_bytes"] = before
+                    started = time.monotonic_ns()
                     sid, creation = create()
                     phases.update(creation)
                 elif scenario == "disk_restart":
@@ -72,6 +95,11 @@ def trial(options, root, rows):
                     raise ValueError("no running session")
                 phases["exec_cli_ms"] = execute(sid)
                 phases["total_ms"] = (time.monotonic_ns() - started) / 1e6
+                if scenario in ("cold_create", "cached_create"):
+                    if scenario == "cold_create" and options.archive:
+                        phases["first_create_to_command_ms"] = phases["total_ms"]
+                        phases["total_ms"] += phases["import_cli_ms"]
+                    phases["create_materialized_bytes"] = materialized_bytes(root) - before
                 rows[scenario].append(phases)
             except (OSError, RuntimeError, ValueError) as error:
                 rows[scenario].append({"error": str(error)})
@@ -93,12 +121,16 @@ def main():
     group.add_argument("--archive", type=Path, help="offline rootfs tar")
     parser.add_argument("--sha256", help="expected SHA256 for an offline tar")
     parser.add_argument("--iterations", type=int, default=50)
+    parser.add_argument("--max-first-create-p50-ms", type=float,
+                        help="require offline first create through first command to be below this threshold")
     parser.add_argument("--root-parent", type=Path, help="private store location on the benchmark node")
     parser.add_argument("--create-flag", action="append", default=[], help="one CLI argument, e.g. --create-flag=--memory=256")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.iterations < 1 or args.image and not re.search(r"@sha256:[a-f0-9]{64}$", args.image):
         parser.error("use a pinned image and a positive iteration count")
+    if args.max_first_create_p50_ms is not None and (not args.archive or args.max_first_create_p50_ms <= 0):
+        parser.error("--max-first-create-p50-ms requires an archive and a positive threshold")
     if args.archive:
         with args.archive.open("rb") as stream:
             digest = hashlib.sha256()
@@ -127,7 +159,12 @@ def main():
                       "architecture": platform.machine(), "source": args.image or str(args.archive),
                       "sha256": args.sha256, "command": args.command, "creation_flags": args.create_flag,
                       "summary": summary, "samples": rows}))
-    return int(any(s["failures"] for s in summary.values()))
+    if any(s["failures"] for s in summary.values()):
+        return 1
+    if args.max_first_create_p50_ms is not None:
+        times = sorted(row["first_create_to_command_ms"] for row in rows["cold_create"])
+        return int(times[(len(times) - 1) // 2] >= args.max_first_create_p50_ms)
+    return 0
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ func (o Options) Root() (string, error) {
 		}
 		return "", err
 	}
-	return filepath.Join(base, "likedocker"), nil
+	return userDataRoot(base)
 }
 
 func (o Options) bundlePath() (string, error) {

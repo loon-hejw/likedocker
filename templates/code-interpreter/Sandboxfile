@@ -1,0 +1,13 @@
+version: 1
+name: code-interpreter
+image: python:3.12-slim
+driver: auto
+working_dir: /workspace
+resources:
+  cpus: 2
+  memory_mib: 1024
+  disk_gib: 4
+snapshot_memory: true
+policy:
+  version: 1
+  network: none

@@ -2,11 +2,13 @@
 """Measure Firecracker launch to guest health using disposable copies of two images."""
 import argparse
 import base64
+import filecmp
 import http.client
 import io
 import json
 import math
 import os
+import shutil
 import socket
 import statistics
 import subprocess
@@ -109,12 +111,114 @@ def check_stage_mount(sock, pwd):
                 raise RuntimeError((target, frames))
 
 
+def check_preview(sock, image):
+    port = 18080
+    headers = {"X-Likedocker-Preview-Path": "/phase2-preview.txt"}
+    status, _ = exchange(sock, "HEAD", "/preview", b"", 5, {})
+    assert status == 204, status
+    assert call(sock, {"op": "process_capabilities"}, 5)["stdout"] == "process-v1"
+    assert exchange(sock, "GET", f"/preview/{port}", b"", 5, headers)[0] == 403
+    cfg = {"policy": {"version": 1, "network": "none", "allow_preview_ports": [port]}}
+    call(sock, {"op": "configure_policy_v1", "data": base64.b64encode(json.dumps(cfg).encode()).decode()}, 5)
+    for denied in [3128, port + 1]:
+        assert exchange(sock, "GET", f"/preview/{denied}", b"", 5, headers)[0] == 403
+    serve = (["/bin/busybox", "sh", "-ec", "echo workspace-preview > /workspace/phase2-preview.txt; "
+              f"exec /bin/busybox httpd -f -p 127.0.0.1:{port} -h /workspace"] if image else
+             ["python3", "-c", "import http.server, os; os.chdir('/workspace'); "
+              "open('phase2-preview.txt','w').write('workspace-preview'); "
+              f"http.server.HTTPServer(('127.0.0.1',{port}),http.server.SimpleHTTPRequestHandler).serve_forever()"])
+    result = call(sock, {"op": "process_start", "args": serve}, 5)
+    pid = json.loads(base64.b64decode(result["data"]))["process_id"]
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            status, body = exchange(sock, "GET", f"/preview/{port}", b"", 5, headers)
+            if status == 200 and body.strip() == b"workspace-preview":
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError(("guest preview", status, body))
+    finally:
+        call(sock, {"op": "process_signal", "process_id": pid, "signal": "TERM"}, 5)
+
+
+def check_processes(sock, image):
+    capability = call(sock, {"op": "process_capabilities"}, 3)
+    assert capability["stdout"] == "process-v1"
+
+    def control(op, **fields):
+        result = call(sock, {"op": "process_" + op, **fields}, 5)
+        return json.loads(base64.b64decode(result["data"]))
+
+    shell = ["/bin/busybox", "sh", "-ec"] if image else ["/bin/sh", "-ec"]
+    stty = "/bin/busybox stty" if image else "stty"
+    tty = control("start", args=shell + [
+        f'{stty} size; read -r line; printf "received=%s " "$line"; {stty} size; exit 17'],
+        pty=True, rows=20, cols=61)["process_id"]
+
+    def read_until(key, offset, marker, exited=False):
+        output = bytearray()
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            page = control("read", process_id=key, offset=offset)
+            for frame in page["frames"]:
+                assert frame["offset"] == offset
+                raw = base64.b64decode(frame["data"])
+                output.extend(raw)
+                offset += len(raw)
+            if marker in output and (not exited or page["state"] == "exited"):
+                return page
+            if page["state"] == "exited":
+                raise RuntimeError((page, output))
+            time.sleep(0.02)
+        raise TimeoutError((marker, output))
+
+    first = read_until(tty, 0, b"20 61")
+    control("resize", process_id=tty, rows=31, cols=92)
+    control("input", process_id=tty, data=base64.b64encode(b"reconnect\n").decode())
+    end = read_until(tty, first["next"], b"received=reconnect 31 92", True)
+    assert end["exit_code"] == 17 and len({frame["channel"] for frame in end["frames"]} - {"pty"}) == 0
+    command = "/bin/busybox " if image else ""
+    for _ in range(5):
+        early = control("start", args=shell + [f"exec {command}sleep 60"])["process_id"]
+        control("signal", process_id=early, signal="TERM")
+        assert read_until(early, 0, b"", True)["exit_code"] == 143
+    long = control("start", args=shell + [f'echo ready; {command}sleep 60'])["process_id"]
+    read_until(long, 0, b"ready")
+    status, _ = exchange(sock, "GET", "/project-files", b"", 3, {})
+    assert status == 409
+    assert long in [p["process_id"] for p in control("list")]
+    control("signal", process_id=long, signal="TERM")
+    assert read_until(long, 0, b"ready", True)["exit_code"] == 143
+    flood = control("start", args=shell + [f'{command}dd if=/dev/zero bs=65536 count=70 2>/dev/null'])["process_id"]
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        page = control("read", process_id=flood, offset=0)
+        if page["state"] == "exited":
+            assert page["truncated"] and page["earliest"] == (70 - 64) * 65536
+            assert page["next"] - page["earliest"] <= 65536
+            return
+        time.sleep(0.02)
+    raise TimeoutError("process output did not finish")
+
+
 def measure(args, template, pid1):
     with tempfile.TemporaryDirectory(dir=args.tmpdir, prefix="fc-boot-") as name:
         directory = Path(name)
         disk = directory / "root.ext4"
         subprocess.run(["cp", "--sparse=always", "--reflink=auto", "--", template, disk], check=True)
         disk.chmod(0o600)
+        if pid1 and args.guest_binary:
+            staged = directory / "candidate-guest"
+            shutil.copyfile(args.guest_binary, staged)
+            target = "/usr/local/bin/likedocker-guest"
+            for command in (f"rm {target}", f"write candidate-guest {target}", f"sif {target} mode 0100755",
+                            f"dump {target} guest-check"):
+                subprocess.run(["debugfs", "-w", "-R", command, "root.ext4"], cwd=directory,
+                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if not filecmp.cmp(staged, directory / "guest-check", shallow=False):
+                raise RuntimeError("guest binary was not installed in the disposable disk")
+
         capacity = args.disk_gib << 30
         if disk.stat().st_size > capacity:
             raise ValueError("template exceeds --disk-gib")
@@ -165,6 +269,10 @@ def measure(args, template, pid1):
                         if iteration < args.iterations:
                             samples.append(round((time.monotonic() - started) * 1000, 1))
                         if pid1:
+                            if args.processes and iteration == 0:
+                                check_processes(sock, args.workload_image)
+                            if args.preview and iteration == 0:
+                                check_preview(sock, args.workload_image)
                             program = """from pathlib import Path as P
 import os, sys, time
 assert os.getuid() == 1000
@@ -213,9 +321,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--guest-binary", type=Path, help="install this static guest in the disposable candidate disk")
     parser.add_argument("--workload-image", type=Path, help="OCI test drive containing /bin/busybox and a writable /draft directory")
     parser.add_argument("--clone-after-stop", action="store_true", help="boot a fresh copy of the sealed disk on the second iteration")
+    parser.add_argument("--processes", action="store_true", help="verify asynchronous processes and PTY using a process-v1 guest")
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--preview", action="store_true", help="verify the guest vsock application preview and its port policy")
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--disk-gib", type=int, default=2)
     parser.add_argument("--firecracker", default="firecracker")

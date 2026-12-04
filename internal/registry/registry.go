@@ -110,7 +110,11 @@ func pull(ctx context.Context, store *image.Store, ref, platform string, creds a
 	if err != nil {
 		return nil, err
 	}
-	m := image.ImageManifest{ManifestDigest: digest.String(),
+	rawConfig, err := img.RawConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	m := image.ImageManifest{RawConfig: rawConfig, ManifestDigest: digest.String(),
 		Name: localRef.Repository, Tag: localRef.Tag, Digest: localRef.Digest,
 		Registry:   r.Context().RegistryStr(),
 		Platform:   plat.OS + "/" + plat.Architecture,

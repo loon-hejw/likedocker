@@ -1,0 +1,1065 @@
+openapi: "3.1.1"
+info:
+  title: likedocker cluster API
+  version: "1"
+  description: Public HTTPS controller API. Access is scoped to the authenticated tenant and owner. A configured identity gateway may attest a principal over mutual TLS.
+security:
+  - bearer: []
+  - identityGateway: []
+paths:
+  /v1/sandboxes:
+    post:
+      operationId: createSandbox
+      summary: "Submit a sandbox, job or pipeline stage"
+      x-permission: "manage (plus execute for jobs and stages)"
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SandboxSpec"}
+      responses:
+        '202': {$ref: "#/components/responses/Task"}
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: listSandboxes
+      summary: List up to 100 owned sandboxes in ID order
+      x-permission: read
+      parameters:
+        - {$ref: "#/components/parameters/After"}
+      responses:
+        '200':
+          description: Page of sandboxes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/Task"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    get:
+      operationId: getSandbox
+      summary: Inspect an owned sandbox
+      x-permission: read
+      responses:
+        '200': {$ref: "#/components/responses/Task"}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: deleteSandbox
+      summary: Schedule deletion and cleanup
+      x-permission: manage
+      responses:
+        '202': {$ref: "#/components/responses/Task"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/start:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: startSandbox
+      summary: Schedule sandbox start
+      x-permission: manage
+      responses:
+        '202': {$ref: "#/components/responses/Task"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/stop:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: stopSandbox
+      summary: Schedule sandbox stop
+      x-permission: manage
+      responses:
+        '202': {$ref: "#/components/responses/Task"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/pause:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: pauseSandbox
+      summary: Save a running MicroVM session and release its writer
+      x-permission: manage
+      responses:
+        '200': {$ref: "#/components/responses/Task"}
+        '409': {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/resume:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: resumeSandbox
+      summary: Restore a paused MicroVM session
+      x-permission: manage
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                allow_disk_fallback: {type: boolean, default: false}
+      responses:
+        '200':
+          description: Session ready for tools
+          headers:
+            X-Likedocker-Resume:
+              schema: {type: string, enum: [memory, disk]}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Task"}
+        '409': {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/checkpoints:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: createCheckpoint
+      summary: Create a named live memory+disk checkpoint of a running MicroVM session
+      x-permission: manage
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: {type: string, maxLength: 64}
+      responses:
+        '201':
+          description: Created checkpoint metadata.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Checkpoint"}
+        '409': {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: listCheckpoints
+      summary: List checkpoints belonging to an owned sandbox
+      x-permission: read
+      responses:
+        '200':
+          description: Checkpoints ordered newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/Checkpoint"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/rewind:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: rewindSandbox
+      summary: Rewind a MicroVM session to a previously recorded checkpoint
+      x-permission: manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [checkpoint_id]
+              properties:
+                checkpoint_id: {$ref: "#/components/schemas/SandboxID"}
+      responses:
+        '200':
+          description: Session rewound and ready for tools.
+          headers:
+            X-Likedocker-Resume:
+              schema: {type: string, enum: [memory]}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Task"}
+        '409': {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxclaims:
+    post:
+      operationId: claimSandbox
+      summary: Claim a warm or cold instance of a named template
+      x-permission: manage
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template]
+              properties:
+                template: {type: string}
+                workspace_id: {type: string}
+      responses:
+        '200':
+          description: Claimed sandbox and its source.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Task"}
+          headers:
+            Location:
+              schema: {type: string}
+            X-Likedocker-Claim:
+              schema:
+                type: string
+                enum: [warm, cold]
+        '202':
+          description: Claimed sandbox and its source.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Task"}
+          headers:
+            Location:
+              schema: {type: string}
+            X-Likedocker-Claim:
+              schema:
+                type: string
+                enum: [warm, cold]
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxclaims/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    delete:
+      operationId: releaseClaim
+      summary: Release a sandbox claim
+      x-permission: manage
+      responses:
+        '202': {$ref: "#/components/responses/Task"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/fork:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: forkSandbox
+      summary: Reserve independent disk forks of a session
+      description: Live background processes prevent a new fork. Reusing the successful request's idempotency key returns the original children.
+      x-permission: manage and execute
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                count:
+                  type: integer
+                  minimum: 1
+                  maximum: 32
+                  default: 1
+                from_checkpoint: {$ref: "#/components/schemas/SandboxID"}
+                mode:
+                  type: string
+                  enum: [disk, memory]
+                  default: disk
+      responses:
+        '202':
+          description: Preallocated child sandbox IDs.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [children]
+                properties:
+                  children:
+                    type: array
+                    items: {$ref: "#/components/schemas/SandboxID"}
+        '409': {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/merge:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: mergeSandbox
+      summary: Merge a child workspace into its parent
+      description: Both sessions must have idle workspaces. A running background process returns HTTP 409.
+      x-permission: manage and execute
+      responses:
+        '200':
+          description: Merge report.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkspaceReport"}
+        '409':
+          description: "Conflicting or stale workspace, or a lifecycle conflict."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - {$ref: "#/components/schemas/WorkspaceReport"}
+                  - {$ref: "#/components/schemas/Error"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/install:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: installPackages
+      summary: Install packages on an authorized writable microVM
+      x-permission: manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [packages]
+              properties:
+                packages:
+                  type: array
+                  items: {type: string}
+      responses:
+        '200':
+          description: Execution result.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ToolResult"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/call:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: callTool
+      summary: Call a sandbox tool
+      x-permission: "read or execute, depending on operation"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ToolRequest"}
+      responses:
+        '200':
+          description: Tool result or ordered NDJSON frames ending in a result frame.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ToolResult"}
+            application/vnd.likedocker.exec-ndjson:
+              schema: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/mcp:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: mcpRequest
+      summary: Send a stateless MCP JSON-RPC message
+      x-permission: "read or execute, checked per tool"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {}
+      responses:
+        '200':
+          description: Negotiated MCP reply.
+          content:
+            application/json:
+              schema: {}
+            text/event-stream:
+              schema: {type: string}
+        '202':
+          description: Notification accepted.
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: mcpClose
+      summary: Close a legacy MCP session when the transport compatibility option is enabled
+      x-permission: read or execute
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          schema: {type: string}
+      responses:
+        '204':
+          description: Session closed.
+        '405':
+          description: Stateless MCP accepts POST by default.
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/stage:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    options:
+      operationId: stageCapabilities
+      summary: Negotiate incremental workspace synchronization
+      x-permission: execute
+      parameters:
+        - {$ref: "#/components/parameters/StageSync"}
+      responses:
+        '204':
+          description: Transfer mode and byte limit.
+          headers:
+            X-Likedocker-Stage-Bytes:
+              schema: {type: integer}
+            X-Likedocker-Stage-Sync:
+              schema: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: exportStage
+      summary: Download the stage workspace
+      x-permission: execute
+      responses:
+        '200':
+          description: Compressed tar archive.
+          content:
+            application/gzip:
+              schema: {type: string, format: binary}
+        default: {$ref: "#/components/responses/Error"}
+    put:
+      operationId: uploadStage
+      summary: Upload context or exchange an incremental manifest
+      description: Send a full gzip tar, or negotiate manifest-v1 with OPTIONS. The offer returns missing SHA-256 digests, apply sends content, and download returns a delta archive.
+      x-permission: execute
+      parameters:
+        - {$ref: "#/components/parameters/StageSync"}
+      requestBody:
+        required: true
+        content:
+          application/gzip:
+            schema: {type: string, format: binary}
+          application/octet-stream:
+            schema: {type: string, format: binary}
+          application/json:
+            schema: {$ref: "#/components/schemas/StageManifest"}
+      responses:
+        '200':
+          description: Delta manifest or transfer.
+          content:
+            application/json:
+              schema:
+                type: [array, "null"]
+                items: {type: string, pattern: "^[0-9a-f]{64}$"}
+            application/vnd.likedocker.stage-delta+gzip:
+              schema: {type: string, format: binary}
+            application/octet-stream:
+              schema: {type: string, format: binary}
+            application/gzip:
+              schema: {type: string, format: binary}
+        '204':
+          description: Context installed.
+        '422':
+          description: Retry with full transfer when instructed by the stage sync header.
+        default: {$ref: "#/components/responses/Error"}
+    post:
+      operationId: runStage
+      summary: Execute a pipeline stage once
+      x-permission: execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/StageCommand"}
+          application/vnd.likedocker.stage-stdin:
+            schema:
+              type: string
+              format: binary
+              description: "Four-byte big-endian JSON length, command JSON, then stdin bytes."
+      responses:
+        '200':
+          description: Channel frames ending in an exit frame.
+          content:
+            application/x-ndjson:
+              schema: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/usage:
+    get:
+      operationId: getUsage
+      summary: Query allocations for the authenticated tenant and owner in a half-open UTC window
+      x-permission: read
+      parameters:
+        - {in: query, name: tenant, schema: {type: string}}
+        - {in: query, name: from, schema: {type: string, format: date-time}}
+        - {in: query, name: until, schema: {type: string, format: date-time}}
+        - {in: query, name: after, schema: {type: string}}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 1000, default: 100}}
+      responses:
+        '200':
+          description: Per-sandbox allocations, ordered by sandbox ID
+          headers:
+            X-Likedocker-Next:
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tenant: {type: string}
+                  owner: {type: string}
+                  from: {type: string, format: date-time}
+                  until: {type: string, format: date-time}
+                  items: {type: array, items: {$ref: "#/components/schemas/Usage"}}
+                  next: {type: string}
+            application/x-ndjson:
+              schema: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/nodes:
+    get:
+      operationId: listNodes
+      summary: List configured workers and their reported capabilities
+      x-permission: nodes
+      responses:
+        '200':
+          description: Workers.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/Worker"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/processes:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+    post:
+      operationId: startProcess
+      summary: Start a session-owned background process
+      x-permission: execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProcessStart"}
+      responses:
+        '201': {$ref: "#/components/responses/Process"}
+        '409': {$ref: "#/components/responses/Error"}
+        '429': {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: listProcesses
+      summary: List the active and retained exited processes
+      x-permission: read
+      responses:
+        '200':
+          description: Processes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/ProcessInfo"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/processes/{process_id}/signal:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+      - {$ref: "#/components/parameters/Process"}
+    post:
+      operationId: signalProcess
+      summary: Signal a background process
+      x-permission: execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProcessSignal"}
+      responses:
+        '200': {$ref: "#/components/responses/Process"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/processes/{process_id}/resize:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+      - {$ref: "#/components/parameters/Process"}
+    post:
+      operationId: resizePty
+      summary: Resize a process terminal
+      x-permission: execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TerminalSize"}
+      responses:
+        '200': {$ref: "#/components/responses/Process"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/processes/{process_id}/output:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+      - {$ref: "#/components/parameters/Process"}
+    get:
+      operationId: readProcessOutput
+      summary: Read bounded output from a byte offset
+      x-permission: read
+      parameters:
+        - {$ref: "#/components/parameters/Offset"}
+      responses:
+        '200':
+          description: Output and the next offset.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProcessPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/processes/{process_id}/attach:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+      - {$ref: "#/components/parameters/Process"}
+    get:
+      operationId: attachProcess
+      summary: Attach a bidirectional WebSocket to a process
+      x-permission: execute
+      parameters:
+        - {$ref: "#/components/parameters/Offset"}
+      description: Send JSON input frames and receive output pages. Reconnect with the next offset. A page with exited state and next equal to end is terminal.
+      x-websocket-messages:
+        client: {$ref: "#/components/schemas/ProcessInput"}
+        server:
+          oneOf:
+            - {$ref: "#/components/schemas/ProcessPage"}
+            - {$ref: "#/components/schemas/Error"}
+      responses:
+        '101':
+          description: WebSocket opened.
+        '400': {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/preview/{port}:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+      - {$ref: "#/components/parameters/Port"}
+    post:
+      operationId: previewURL
+      summary: Request the browser entry URL for a permitted loopback port
+      x-permission: execute
+      responses:
+        '200':
+          description: "Browser entry requiring the owner's identity."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url]
+                properties:
+                  url: {type: string, format: uri}
+        '403': {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sandboxes/{id}/preview/{port}/{path}:
+    parameters:
+      - {$ref: "#/components/parameters/Sandbox"}
+      - {$ref: "#/components/parameters/Port"}
+      - name: path
+        in: path
+        required: true
+        description: "Remaining application path, including subpaths. An empty suffix is accepted."
+        schema: {type: string}
+    get:
+      operationId: openPreview
+      summary: Open an isolated preview origin for this application path
+      x-permission: execute at login
+      security:
+        - {}
+        - bearer: []
+        - identityGateway: []
+      responses:
+        '303':
+          description: Redirect to the isolated origin and browser authentication flow.
+          headers:
+            Location:
+              schema: {type: string}
+        '403': {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+    identityGateway:
+      type: mutualTLS
+      description: "Configured identity proxy attesting tenant, owner and permissions."
+  parameters:
+    Sandbox:
+      name: id
+      in: path
+      required: true
+      schema: {$ref: "#/components/schemas/SandboxID"}
+    Process:
+      name: process_id
+      in: path
+      required: true
+      schema: {$ref: "#/components/schemas/SandboxID"}
+    Port:
+      name: port
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1, maximum: 65535}
+    Offset:
+      name: offset
+      in: query
+      description: Byte index of the next output to read.
+      schema: {type: integer, minimum: 0}
+    After:
+      name: after
+      in: query
+      schema: {$ref: "#/components/schemas/SandboxID"}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    StageSync:
+      name: X-Likedocker-Stage-Sync
+      in: header
+      schema: {type: string, enum: [manifest-v1, offer, apply, download]}
+  responses:
+    Task:
+      description: Current sandbox record.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Task"}
+    Process:
+      description: Process state.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ProcessInfo"}
+    Error:
+      description: Request rejected. Retry-After can accompany 429 and 503. An unknown outcome means a mutating operation must not be replayed automatically.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+      headers:
+        Retry-After:
+          schema: {type: integer}
+  schemas:
+    SandboxID: {type: string, pattern: "^[0-9a-f]{24}$"}
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+        outcome_unknown: {type: boolean}
+    ImageVolume:
+      type: object
+      required: [image, mount_path, read_only]
+      properties:
+        image: {type: string}
+        mount_path: {type: string}
+        read_only: {type: boolean, const: true}
+    HTTPRule:
+      type: object
+      required: [host]
+      properties:
+        host: {type: string}
+        methods:
+          type: array
+          items: {type: string, enum: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS]}
+        path_prefixes:
+          type: array
+          items: {type: string}
+        redact_headers:
+          type: array
+          items: {type: string}
+    Policy:
+      type: object
+      properties:
+        version: {type: integer}
+        network:
+          type: string
+          enum: [none, egress]
+        allow_domains:
+          type: [array, "null"]
+          items: {type: string}
+        http_rules:
+          type: array
+          items: {$ref: "#/components/schemas/HTTPRule"}
+        allow_preview_ports:
+          type: array
+          items: {type: integer, minimum: 1, maximum: 65535}
+        deny_read:
+          type: array
+          items: {type: string}
+        cpus: {type: number}
+        memory_mib: {type: integer}
+        pids_max: {type: integer}
+        disk_gib: {type: integer}
+        timeout_seconds: {type: integer}
+        max_output_bytes: {type: integer}
+        secrets:
+          type: array
+          items: {type: string}
+        allow_landlock: {type: boolean}
+    SandboxSpec:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum: [session, job, stage]
+        driver:
+          type: string
+          enum: [container, microvm, native]
+        image: {type: string}
+        storage: {type: string}
+        arch:
+          type: string
+          enum: [amd64, arm64]
+        workspace_id: {type: string}
+        network:
+          type: string
+          enum: [none, egress]
+        cpus: {type: number}
+        memory_mib: {type: integer}
+        disk_gib: {type: integer}
+        gpus: {type: integer, minimum: 0, maximum: 8}
+        cdi_devices:
+          type: array
+          items: {type: string}
+        hard_disk_quota: {type: boolean}
+        writable_root: {type: boolean}
+        allow_package_install: {type: boolean}
+        working_dir: {type: string}
+        args:
+          type: array
+          items: {type: string}
+        timeout_seconds: {type: integer}
+        cache_project: {type: string}
+        cache_mounts:
+          type: array
+          items:
+            type: object
+            required: [tool, mode, lockfile]
+            properties:
+              tool: {type: string}
+              mode:
+                type: string
+                enum: [readonly, locked]
+              lockfile: {type: string}
+        image_volumes:
+          type: array
+          items: {$ref: "#/components/schemas/ImageVolume"}
+        policy: {$ref: "#/components/schemas/Policy"}
+        policy_digest: {type: string, readOnly: true}
+    Task:
+      type: object
+      required: [id, tenant, owner, state, spec]
+      properties:
+        id: {$ref: "#/components/schemas/SandboxID"}
+        tenant: {type: string}
+        owner: {type: string}
+        state: {type: string}
+        spec: {$ref: "#/components/schemas/SandboxSpec"}
+        node_id: {type: string}
+        arch: {type: string}
+        kernel_sha256: {type: string}
+        template_version: {type: string}
+        resume_mode: {type: string, enum: [memory, disk]}
+        allow_disk_fallback: {type: boolean}
+        job_receipt: {type: string}
+        fork_parent: {$ref: "#/components/schemas/SandboxID"}
+        provisioned: {type: boolean}
+        deleting: {type: boolean}
+        created_at: {type: string, format: date-time}
+        queued_at: {type: string, format: date-time}
+        placed_at: {type: string, format: date-time}
+        ready_at: {type: string, format: date-time}
+        first_exec_at: {type: string, format: date-time}
+        disk_ms: {type: integer}
+        boot_ms: {type: integer}
+        error: {type: string}
+        result: {$ref: "#/components/schemas/ToolResult"}
+    Usage:
+      type: object
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxID"}
+        driver: {type: string}
+        vcpu_seconds: {type: number}
+        mem_mib_seconds: {type: number}
+        disk_gib_hours: {type: number}
+    Checkpoint:
+      type: object
+      required: [id, sandbox_id, generation, created_at]
+      properties:
+        id: {$ref: "#/components/schemas/SandboxID"}
+        sandbox_id: {$ref: "#/components/schemas/SandboxID"}
+        tenant: {type: string}
+        owner: {type: string}
+        name: {type: string}
+        parent_checkpoint: {$ref: "#/components/schemas/SandboxID"}
+        generation: {$ref: "#/components/schemas/SandboxID"}
+        memory_sha256: {type: string}
+        state_sha256: {type: string}
+        root_sha256: {type: string}
+        created_at: {type: string, format: date-time}
+    WorkspaceReport:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string}
+        base_revision: {type: string}
+        revision: {type: string}
+        conflicts:
+          type: array
+          items: {type: string}
+    ToolRequest:
+      type: object
+      required: [op]
+      properties:
+        op: {type: string}
+        args:
+          type: array
+          items: {type: string}
+        env:
+          type: array
+          items: {type: string}
+        working_dir: {type: string}
+        path: {type: string}
+        cursor: {type: string}
+        data: {type: string, contentEncoding: base64}
+        timeout_seconds: {type: integer}
+        revision: {type: string}
+        resolve:
+          type: array
+          items: {type: string}
+        process_id: {$ref: "#/components/schemas/SandboxID"}
+        pty: {type: boolean}
+        rows: {type: integer}
+        cols: {type: integer}
+        offset: {type: integer, minimum: 0}
+        signal: {type: string}
+        eof: {type: boolean}
+    ToolResult:
+      type: object
+      properties:
+        exit_code: {type: integer}
+        timed_out: {type: boolean}
+        truncated: {type: boolean}
+        data: {type: string, contentEncoding: base64}
+        stdout: {type: string}
+        stderr: {type: string}
+        execution_id: {$ref: "#/components/schemas/SandboxID"}
+        outcome_unknown: {type: boolean}
+        error: {type: string}
+        workspace: {$ref: "#/components/schemas/WorkspaceReport"}
+    ProcessStart:
+      type: object
+      required: [args]
+      properties:
+        args:
+          type: array
+          items: {type: string}
+          minItems: 1
+        env:
+          type: array
+          items: {type: string}
+        working_dir: {type: string}
+        timeout_seconds: {type: integer, minimum: 0, maximum: 600}
+        pty: {type: boolean}
+        rows: {type: integer, minimum: 0, maximum: 65535}
+        cols: {type: integer, minimum: 0, maximum: 65535}
+    ProcessInfo:
+      type: object
+      required: [process_id, state, pty]
+      properties:
+        process_id: {$ref: "#/components/schemas/SandboxID"}
+        state:
+          type: string
+          enum: [running, exited]
+        pty: {type: boolean}
+        exit_code: {type: integer}
+        signal: {type: string}
+        error: {type: string, description: Backend cleanup failure for this process.}
+    ProcessFrame:
+      type: object
+      required: [channel, offset, data]
+      properties:
+        channel:
+          type: string
+          enum: [stdout, stderr, pty]
+        offset: {type: integer, minimum: 0}
+        data: {type: string, contentEncoding: base64}
+    ProcessPage:
+      allOf:
+        - {$ref: "#/components/schemas/ProcessInfo"}
+        - type: object
+          required: [earliest, next, end, truncated, frames]
+          properties:
+            earliest: {type: integer, minimum: 0}
+            next: {type: integer, minimum: 0}
+            end: {type: integer, minimum: 0}
+            truncated: {type: boolean}
+            frames:
+              type: [array, "null"]
+              items: {$ref: "#/components/schemas/ProcessFrame"}
+    ProcessInput:
+      type: object
+      properties:
+        data: {type: string, contentEncoding: base64}
+        eof: {type: boolean}
+    ProcessSignal:
+      type: object
+      required: [signal]
+      properties:
+        signal:
+          type: string
+          enum: [TERM, INT, KILL, HUP, SIGTERM, SIGINT, SIGKILL, SIGHUP]
+    TerminalSize:
+      type: object
+      required: [rows, cols]
+      properties:
+        rows: {type: integer, minimum: 1, maximum: 65535}
+        cols: {type: integer, minimum: 1, maximum: 65535}
+    StageCommand:
+      type: object
+      required: [args]
+      properties:
+        args:
+          type: array
+          items: {type: string}
+        env:
+          type: array
+          items: {type: string}
+        working_dir: {type: string}
+        workspace_at: {type: string}
+        timeout_seconds: {type: integer}
+    StageManifest:
+      type: array
+      items:
+        type: object
+        required: [path, kind, mode, mtime]
+        properties:
+          path: {type: string}
+          kind: {type: string, enum: [dir, link, file]}
+          mode: {type: integer}
+          mtime: {type: string, format: date-time}
+          size: {type: integer, minimum: 0}
+          sha256: {type: string, pattern: "^[0-9a-f]{64}$"}
+          target: {type: string}
+    Worker:
+      type: object
+      required: [id]
+      properties:
+        id: {type: string}
+        last_seen: {type: string, format: date-time}
+        arch: {type: string}
+        protocol: {type: integer}
+        runtime: {type: string}
+        kernel_sha256: {type: string}
+        template_version: {type: string}
+        profiles: {type: [array, "null"], items: {type: string}}
+        allocatable_cpus: {type: integer}
+        allocatable_memory_mib: {type: integer}
+        allocatable_gpus: {type: integer}
+        start_slots: {type: integer}
+        host_available_memory_mib: {type: integer}
+        live: {type: [array, "null"], items: {$ref: "#/components/schemas/SandboxID"}}
+        drivers:
+          type: array
+          items: {type: string}
+        backends:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              isolation_mode: {type: string}
+              job_receipts: {type: boolean}
+              memory_snapshot: {type: boolean}
+              processes: {type: boolean}
+              preview: {type: boolean}
+              arch: {type: string}
+              profiles: {type: array, items: {type: string}}
+              template: {type: string}
+              hard_disk_quota: {type: boolean}
+              writable_root: {type: boolean}
+              package_install: {type: boolean}
+              fork: {type: boolean}
+              cache_mounts: {type: boolean}
+              warm_claims: {type: boolean}
+              policy_v1: {type: boolean}
+              oci: {type: boolean}
+              offline: {type: boolean}
+              stages: {type: boolean}

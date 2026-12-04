@@ -3,6 +3,9 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -64,6 +67,59 @@ func TestExecutorUsesLiteralWorkingDirectory(t *testing.T) {
 	p.Workdir = "relative"
 	if err := e.Execute(p, false); err == nil {
 		t.Fatal("accepted relative workdir")
+	}
+}
+
+func TestExecutorCleansReadOnlyWorkspace(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		keep bool
+	}{
+		{"success", 0, false},
+		{"failed stage", 1, false},
+		{"keep workspace", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			e := NewExecutor(state.NewStore(root), io.Discard, io.Discard)
+			var workspace string
+			e.Backend = testJobs{run: func(_ driver.Spec, streams driver.JobIO) (int, error) {
+				workspace = streams.WorkspaceDir
+				dir := filepath.Join(workspace, "modules")
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "module"), []byte("ok"), 0444); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0555); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+				_, err := io.WriteString(streams.Stdout, "stage output")
+				return tc.code, err
+			}}
+			p := &Pipeline{Stages: []Stage{{Name: "build", Steps: []string{"build"}}}}
+			err := e.Execute(p, tc.keep)
+			if (err != nil) != (tc.code != 0) {
+				t.Fatalf("stage result: %v", err)
+			}
+			if tc.keep {
+				if data, err := os.ReadFile(filepath.Join(workspace, "modules", "module")); err != nil || string(data) != "ok" {
+					t.Fatalf("kept workspace: %q, %v", data, err)
+				}
+			} else if _, err := os.Stat(workspace); !os.IsNotExist(err) {
+				t.Fatalf("workspace was not removed: %v", err)
+			}
+			rec, err := LoadRun(root, filepath.Base(filepath.Dir(workspace)))
+			if err != nil || len(rec.Stages) != 1 {
+				t.Fatalf("run record: %+v, %v", rec, err)
+			}
+			if log, err := ReadStageLog(root, rec.RunID, rec.Stages[0].LogFile); err != nil || string(log) != "stage output" {
+				t.Fatalf("stage log: %q, %v", log, err)
+			}
+		})
 	}
 }
 

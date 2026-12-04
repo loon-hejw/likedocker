@@ -70,3 +70,28 @@ func TestCanonicalDomainSuffixAndResourceLimits(t *testing.T) {
 		}
 	}
 }
+
+// A ceiling grants no preview by itself. Both policies must allow the exact port.
+func TestPreviewPortCeiling(t *testing.T) {
+	ceiling := &Policy{Version: 1, AllowPreviewPorts: []int{443, 8080}}
+	for _, tc := range []struct {
+		request *Policy
+		want    bool
+	}{
+		{nil, false}, {&Policy{Version: 1}, false}, {&Policy{Version: 1, AllowPreviewPorts: []int{9090, 8080, 8080}}, true},
+	} {
+		got, err := Restrict(tc.request, ceiling)
+		if err != nil || got.PermitsPreview(8080) != tc.want || got.PermitsPreview(9090) || got.PermitsPreview(443) {
+			t.Fatalf("unexpected effective preview ports: %+v %v", got, err)
+		}
+		if tc.want && len(got.AllowPreviewPorts) != 1 {
+			t.Fatal(got.AllowPreviewPorts)
+		}
+	}
+	for _, port := range []int{-1, 0, 3128, 65536} {
+		p := &Policy{Version: 1, AllowPreviewPorts: []int{port}}
+		if p.Normalize() == nil || p.PermitsPreview(port) {
+			t.Fatal(port)
+		}
+	}
+}

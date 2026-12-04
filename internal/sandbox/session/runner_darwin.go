@@ -226,4 +226,4 @@ func nativeWorkingDir(workspace, workdir string) (string, error) {
 	return path, nil
 }
 
-func prepareUpper(upper, lower string) error { return errors.New("writable OCI layers require Linux") }
+func prepareUpper(string, *Workload) error { return errors.New("writable OCI layers require Linux") }

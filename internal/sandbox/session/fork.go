@@ -46,6 +46,9 @@ func (b *Backend) Fork(ctx context.Context, parent string, children []string) er
 		src.State != taskstate.Running && src.State != taskstate.Stopped {
 		return errors.New("fork requires a running or stopped session")
 	}
+	if err := m.checkIdleProcesses(ctx, src); err != nil {
+		return err
+	}
 	var pin io.Closer
 	if b.PinFork != nil && src.Workload != nil && src.Workload.ImageRoot != "" {
 		pin, err = b.PinFork(children)
@@ -230,6 +233,11 @@ func (b *Backend) Merge(ctx context.Context, child string) (*workspace.Report, e
 	if t.State != taskstate.Stopped && t.State != taskstate.Running {
 		return nil, errors.New("merge requires a running or stopped child")
 	}
+	for _, task := range []Task{parent, t} {
+		if err := m.checkIdleProcesses(ctx, task); err != nil {
+			return nil, err
+		}
+	}
 	base, err := os.Open(filepath.Join(m.path(child), "fork-base.tar.gz"))
 	if err != nil {
 		return nil, err
@@ -250,6 +258,9 @@ func (m *Manager) WithForkView(ctx context.Context, id string, use func(workspac
 	}
 	if t.Workload == nil || t.Workload.Spec.Tenant == "" || t.Workload.Spec.Mode != driver.ModeSession {
 		return errors.New("expected a managed session")
+	}
+	if err := m.checkIdleProcesses(ctx, t); err != nil {
+		return err
 	}
 	base := ""
 	if t.ForkParent != "" {

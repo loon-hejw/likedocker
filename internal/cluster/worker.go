@@ -5,9 +5,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/hejw/likedocker/internal/tracecontext"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -108,6 +110,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 				return e
 			}
 		}
+		for name, offer := range r.Backends {
+			offer.JobReceipts = true
+			r.Backends[name] = offer
+		}
 		c, done := context.WithTimeout(ctx, heartbeatEvery)
 		defer done()
 		return post(c, uplink, cfg.Server+"/internal/nodes/"+cfg.ID, r, nil)
@@ -148,6 +154,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 	var locks keylock.Gates
 	starts := make(chan struct{}, cfg.StartSlots)
 	mux := http.NewServeMux()
+	registerWorkerPreview(mux, backends)
 	mux.HandleFunc("POST /internal/command", func(w http.ResponseWriter, r *http.Request) {
 		var c command
 		if err := decode(http.MaxBytesReader(w, r.Body, rpc.MaxMessage), &c); err != nil || !id.Valid(c.Task.ID) || c.Task.Node != cfg.ID {
@@ -168,7 +175,14 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 			return
 		}
 		defer release()
-		if c.Op == opStart || c.Op == "fork" {
+		operation := c.Op
+		if operation == opCall {
+			operation = c.Tool.Op
+		}
+		traced, end := tracecontext.Start(r.Context(), "worker."+operation)
+		defer end()
+		r = r.WithContext(traced)
+		if c.Op == opStart || c.Op == opResume || c.Op == "fork" {
 			select {
 			case starts <- struct{}{}:
 				defer func() { <-starts }()
@@ -183,7 +197,18 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, exe string) error {
 			})
 			return
 		}
-		jsonReply(w, 200, b.apply(r.Context(), c))
+		jobs := filepath.Join(root, "cluster-jobs", cfg.ID)
+		if c.Op == opJob {
+			jsonReply(w, 200, runJobOnce(tracecontext.With(ctx, tracecontext.Value(r.Context())), jobs, c.Task, b.apply))
+			return
+		}
+		out := b.apply(r.Context(), c)
+		if c.Op == opRemove && c.Task.JobReceipt && out.State == "absent" && out.Error == "" {
+			if err := os.RemoveAll(filepath.Join(jobs, c.Task.ID)); err != nil {
+				out.Error = err.Error()
+			}
+		}
+		jsonReply(w, 200, out)
 	})
 	mux.HandleFunc("/internal/fork-files/{driver}/{id}/{part}", func(w http.ResponseWriter, r *http.Request) {
 		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})

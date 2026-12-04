@@ -44,6 +44,9 @@ func (b *Backend) BindWarm(ctx context.Context, s driver.Spec) (err error) {
 	if !reflect.DeepEqual(t.Workload.Spec, s.WarmSource()) {
 		return errors.New("sandbox is not a matching unclaimed pool member")
 	}
+	if err = m.stopProcesses(ctx, s.ID); err != nil {
+		return err
+	}
 	t.Workload.Spec = s
 	t.Workspace = s.Workspace
 	t.State = "binding"

@@ -17,6 +17,7 @@ build-native:
 build-linux:
 	mkdir -p "$(LINUX_BIN)"
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -mod=readonly -trimpath -o "$(LINUX_BIN)/" ./cmd/...
+	ln -sf likedocker "$(LINUX_BIN)/likedocker-oci"
 
 workload:
 	mkdir -p "$(LINUX_BIN)"
@@ -71,3 +72,17 @@ S3RVER ?= $(shell command -v s3rver)
 linux-e2e:
 	@test -x "$(S3RVER)" || { echo "set S3RVER to the test s3rver executable" >&2; exit 1; }
 	$(BUILD_PYTHON) sandbox/tests/native-e2e.py sandbox/bin/likedocker-sandbox-linux-$(GOARCH).tar.gz "$(S3RVER)"
+
+.PHONY: vz-helper vz-notarize k8s-controller containerd-shim
+vz-helper:
+	mkdir -p "$(NATIVE_BIN)"
+	cd cmd/likedocker-vz-helper && CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -mod=readonly -trimpath -o "$(abspath $(NATIVE_BIN))/likedocker-vz-helper" .
+vz-notarize: vz-helper
+	sandbox/scripts/sign-vz-helper.sh "$(NATIVE_BIN)/likedocker-vz-helper"
+k8s-controller:
+	mkdir -p "$(LINUX_BIN)"
+	cd cmd/likedocker-k8s-controller && CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -mod=readonly -trimpath -o "$(abspath $(LINUX_BIN))/likedocker-k8s-controller" .
+containerd-shim:
+	mkdir -p "$(LINUX_BIN)"
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -mod=readonly -trimpath -o "$(LINUX_BIN)/likedocker-microvm-oci" ./cmd/likedocker-microvm-oci
+	cd cmd/containerd-shim-likedocker-v2 && CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -mod=readonly -trimpath -o "$(abspath $(LINUX_BIN))/containerd-shim-likedocker-v2" .

@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/hejw/likedocker/internal/cachemount"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/hejw/likedocker/internal/cgroups"
 	"github.com/hejw/likedocker/internal/core/process"
+	"github.com/hejw/likedocker/internal/core/userns"
 	"github.com/hejw/likedocker/internal/driver/container/isolation"
 	"github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/rpc"
@@ -35,6 +38,7 @@ func (m *Manager) runCommand(ctx context.Context, dir string, t Task, opts execu
 	if w := t.Workload; w != nil {
 		if w.ImageRoot != "" {
 			c.ImageRoot = w.ImageRoot
+			c.ImageLayers = w.ImageLayers
 			if w.Spec.WritableRoot {
 				c.WritableLayer = dir
 			}
@@ -63,6 +67,22 @@ func (m *Manager) runCommand(ctx context.Context, dir string, t Task, opts execu
 		c.Env = append(c.Env, e.Variable()+"="+e.Target())
 	}
 	p := t.SecurityPolicy()
+	if len(opts.processFiles) > 0 {
+		c.Resident = true
+		c.WorkspaceParent = dir
+		var err error
+		c.WorkspaceRelative, err = filepath.Rel(dir, ws)
+		if err != nil || !filepath.IsLocal(c.WorkspaceRelative) {
+			return rpc.Result{}, errors.New("workspace must be inside its task directory")
+		}
+
+		c.ProcessFiles = opts.processFiles
+		c.ProcessPolicy = p
+		if t.Workload != nil {
+			c.ProcessCaches = slices.Clone(t.Workload.Spec.CacheMounts)
+			slices.SortFunc(c.ProcessCaches, func(a, b cachemount.Mount) int { return strings.Compare(a.Tool, b.Tool) })
+		}
+	}
 	if err := p.CheckEnv(c.Env); err != nil {
 		return rpc.Result{}, err
 	}
@@ -115,8 +135,11 @@ func (m *Manager) runCommand(ctx context.Context, dir string, t Task, opts execu
 	if group != nil {
 		defer group.Close()
 	}
-	ctx, cancel := process.WithTimeout(ctx, p.Timeout(req.Timeout))
-	defer cancel()
+	if !c.Resident {
+		var cancel context.CancelFunc
+		ctx, cancel = process.WithTimeout(ctx, p.Timeout(req.Timeout))
+		defer cancel()
+	}
 	run := isolation.Run
 	if t.Workload != nil && t.Workload.Isolation == "landlock" {
 		run = isolation.RunLandlock
@@ -249,8 +272,16 @@ func removeQuota(id string, w *Workload) error {
 	return err
 }
 
-func prepareUpper(upper, lower string) error {
-	st, err := os.Stat(lower)
+func prepareUpper(upper string, workload *Workload) error {
+	if len(workload.ImageLayers) > 0 {
+		if os.Geteuid() == 0 {
+			if err := os.Chown(upper, userns.ImageBase, userns.ImageBase); err != nil {
+				return err
+			}
+		}
+		return os.Chmod(upper, 0755)
+	}
+	st, err := os.Stat(workload.ImageRoot)
 	if err != nil {
 		return err
 	}

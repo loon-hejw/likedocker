@@ -25,7 +25,7 @@ const (
 )
 
 func (r Request) ReadOnly() bool {
-	return r.Op == OpRead || r.Op == OpTree || r.Op == OpLog || r.Op == OpLogs
+	return r.Op == OpRead || r.Op == OpTree || r.Op == OpLog || r.Op == OpLogs || r.Op == OpProcessList || r.Op == OpProcessRead || r.Op == OpProcessCapabilities
 }
 
 type TreeEntry struct {

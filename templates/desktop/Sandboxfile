@@ -1,0 +1,16 @@
+version: 1
+name: desktop-computer-use
+image: ghcr.io/likedocker/desktop:latest
+driver: auto
+working_dir: /workspace
+resources:
+  cpus: 2
+  memory_mib: 2048
+  disk_gib: 8
+preview_ports:
+  - 6080
+policy:
+  version: 1
+  network: egress
+  allow_domains:
+    - example.com

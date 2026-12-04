@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -139,16 +140,47 @@ func (p *Policy) Configure(spec *policy.Policy, tenant, owner string) ([]byte, e
 		return nil, nil
 	}
 	p.Allowed = slices.Clone(spec.AllowDomains)
-	if len(spec.Secrets) == 0 {
+	p.HTTPRules = slices.Clone(spec.HTTPRules)
+	if len(spec.Secrets) == 0 && len(spec.HTTPRules) == 0 {
 		return nil, nil
 	}
 	if tenant == "" && owner == "" {
 		tenant = "local"
 		owner = fmt.Sprintf("uid-%d", os.Getuid())
 	}
-	entries, err := resolve(os.Getenv("LIKEDOCKER_CREDENTIALS"), spec, tenant, owner)
-	if err != nil {
-		return nil, err
+	entries := map[string][]binding{}
+	if len(spec.Secrets) > 0 {
+		if p.Provider != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			vals, err := p.Provider.Resolve(ctx, spec, tenant, owner)
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+			for _, v := range vals {
+				host, err := policy.Domain(v.Host)
+				if err != nil || !slices.Contains(spec.AllowDomains, host) || !validHeader(v.Header) {
+					return nil, fmt.Errorf("invalid dynamic credential for %q", v.Name)
+				}
+				entries[host] = append(entries[host], binding{
+					Credential: Credential{Name: v.Name, Tenant: tenant, Owner: owner, Host: host, Header: v.Header, Scheme: v.Scheme},
+					value:      v.Value,
+				})
+			}
+		} else {
+			var err error
+			entries, err = resolve(os.Getenv("LIKEDOCKER_CREDENTIALS"), spec, tenant, owner)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	interceptHosts := map[string]bool{}
+	for domain := range entries {
+		interceptHosts[domain] = true
+	}
+	for _, rule := range spec.HTTPRules {
+		interceptHosts[rule.Host] = true
 	}
 	b := &broker{hosts: entries, leaves: map[string]*tls.Certificate{}}
 	now := time.Now()
@@ -157,7 +189,7 @@ func (p *Policy) Configure(spec *policy.Policy, tenant, owner string) ([]byte, e
 		return nil, err
 	}
 	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "likedocker sandbox egress"}, NotBefore: now.Add(-time.Minute), NotAfter: now.AddDate(1, 0, 0), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
-	for domain := range entries {
+	for domain := range interceptHosts {
 		ca.PermittedDNSDomains = append(ca.PermittedDNSDomains, domain)
 	}
 	slices.Sort(ca.PermittedDNSDomains)
@@ -167,7 +199,7 @@ func (p *Policy) Configure(spec *policy.Policy, tenant, owner string) ([]byte, e
 		return nil, err
 	}
 	serial := int64(2)
-	for host := range entries {
+	for host := range interceptHosts {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return nil, err

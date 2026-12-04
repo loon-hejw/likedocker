@@ -2,4 +2,4 @@
 
 package policy
 
-var commonSyscalls, archSyscalls []uint32
+var commonSyscalls, archSyscalls []syscallRule

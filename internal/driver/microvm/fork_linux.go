@@ -18,41 +18,11 @@ import (
 	"github.com/hejw/likedocker/internal/driver"
 	"github.com/hejw/likedocker/internal/rpc"
 	"github.com/hejw/likedocker/internal/workspace"
-	"golang.org/x/sys/unix"
 )
-
-func branchLock(ctx context.Context, dir string, shared bool) (*os.File, error) {
-	mode := unix.LOCK_EX
-	if shared {
-		mode = unix.LOCK_SH
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		f, err := os.OpenFile(filepath.Join(dir, "branch.lock"), os.O_CREATE|os.O_RDWR, 0600)
-		if err != nil {
-			return nil, err
-		}
-		err = unix.Flock(int(f.Fd()), mode|unix.LOCK_NB)
-		if err == nil {
-			return f, nil
-		}
-		f.Close()
-		if shared || !errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, fmt.Errorf("acquire fork lease: %w", err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(40 * time.Millisecond):
-		}
-	}
-}
 
 func (s *supervisor) withBranchLease(next rpc.Handler) rpc.Handler {
 	return func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
-		f, err := branchLock(ctx, s.store.task(s.task.ID), true)
+		f, err := branchLock(ctx, s.store.task(s.task.ID), !r.IsWorkspace())
 		if err != nil {
 			return rpc.Result{}, err
 		}
@@ -71,6 +41,14 @@ func (s *supervisor) branchWorkspace(w http.ResponseWriter, r *http.Request) {
 
 func branchView(id string) *rpc.Client {
 	return rpc.Local(filepath.Join(netutil.RunDir, id, "control.sock"))
+}
+
+func checkBranchIdle(ctx context.Context, id string) error {
+	_, err := branchView(id).Call(ctx, rpc.Request{Op: "branch_process_idle"})
+	if err != nil && err.Error() == "expected stop" {
+		return nil
+	}
+	return err
 }
 
 func (t Task) warmMember() bool {
@@ -97,6 +75,11 @@ func (b *Backend) Fork(ctx context.Context, parent string, children []string) er
 	}
 	if t.warmMember() || t.Spec != nil && t.Spec.Mode != driver.ModeSession || t.State != taskstate.Running && t.State != taskstate.Stopped {
 		return errors.New("fork requires a running or stopped session")
+	}
+	if t.State == taskstate.Running {
+		if err := checkBranchIdle(ctx, parent); err != nil {
+			return err
+		}
 	}
 	err = filetree.PublishBranches(s.path, parent, children, func(child string) (bool, error) {
 		other, e := s.load(child)
@@ -258,6 +241,12 @@ func (b *Backend) Merge(ctx context.Context, child string) (report *workspace.Re
 	if err != nil {
 		return nil, err
 	}
+	for _, id := range []string{p.ID, child} {
+		if err := checkBranchIdle(ctx, id); err != nil {
+			base.Close()
+			return nil, err
+		}
+	}
 	return workspace.MergeFork(ctx, base, branchView(child), branchView(p.ID))
 }
 
@@ -282,6 +271,9 @@ func (b *Backend) WithForkView(ctx context.Context, id string, use func(workspac
 	base := ""
 	if t.ForkParent != "" {
 		base = filepath.Join(s.task(id), "fork-base.tar.gz")
+	}
+	if err := checkBranchIdle(ctx, id); err != nil {
+		return err
 	}
 	use(branchView(id), base)
 	return nil

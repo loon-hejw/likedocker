@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/hejw/likedocker/internal/image"
@@ -57,7 +58,7 @@ func TestUsrmergeLinksAndMountPoints(t *testing.T) {
 	if headers["rootfs/lib"].Linkname != "usr/lib" || headers["rootfs/build/src"].Typeflag != tar.TypeDir || headers["rootfs/usr/lib/new"].Linkname != "rootfs/aliases/file" {
 		t.Fatal(headers)
 	}
-	if headers["rootfs/run"].Linkname != "var/run" || !maps.Equal(original, v.Files) {
+	if headers["rootfs/run"].Linkname != "var/run" || !reflect.DeepEqual(original, v.Files) {
 		t.Fatal("guest mount preparation changed the OCI view")
 	}
 	if err = writeTar(t.Context(), io.Discard, v, "/lib"); err == nil {

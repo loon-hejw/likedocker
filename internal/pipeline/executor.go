@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/core/storage"
@@ -87,9 +88,11 @@ func (e Executor) ExecuteContext(ctx context.Context, p *Pipeline, keepWorkspace
 		return fmt.Errorf("create workspace: %w", err)
 	}
 	if !keepWorkspace {
-		// Best-effort: drop the workspace on every exit path, keeping run.json
-		// and logs/ (which live under runDir, not workspace).
-		defer os.RemoveAll(workspace)
+		defer func() {
+			if err := filetree.RemoveTree(workspace); err != nil {
+				fmt.Fprintf(e.Stderr, "could not remove pipeline workspace %s: %v\n", workspace, err)
+			}
+		}()
 	}
 
 	if p.Context != "" {

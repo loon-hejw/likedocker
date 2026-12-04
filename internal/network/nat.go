@@ -48,17 +48,13 @@ func dnatRuleArgs(hostPort int, containerIP string, containerPort int) []string 
 	}
 }
 
-// withVerb assembles a full iptables argument list. iptables (nf_tables
-// backend) requires the table specifier "-t <table>" to appear BEFORE the
-// chain verb (-A/-C/-D), so if args lead with "-t <table>" we splice the verb
-// in after it: e.g. ["-t","nat","POSTROUTING",...] + verb "-A" becomes
-// ["-t","nat","-A","POSTROUTING",...].
+// Wait for the xtables lock and keep the table before the chain verb for nf_tables.
 func withVerb(verb string, args []string) []string {
+	out := []string{"-w", "5"}
 	if len(args) >= 2 && args[0] == "-t" {
-		out := make([]string, 0, len(args)+1)
-		out = append(out, args[0], args[1], verb)
-		out = append(out, args[2:]...)
-		return out
+		out = append(out, args[:2]...)
+		args = args[2:]
 	}
-	return append([]string{verb}, args...)
+	out = append(out, verb)
+	return append(out, args...)
 }

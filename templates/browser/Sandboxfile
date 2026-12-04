@@ -1,0 +1,16 @@
+version: 1
+name: browser-use
+image: ghcr.io/likedocker/browser-use:latest
+driver: auto
+working_dir: /workspace
+resources:
+  cpus: 2
+  memory_mib: 2048
+  disk_gib: 8
+preview_ports:
+  - 9222
+policy:
+  version: 1
+  network: egress
+  allow_domains:
+    - example.com

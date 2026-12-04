@@ -197,8 +197,13 @@ func CopyLimited(dst io.Writer, src io.Reader, limit int64) error {
 	if limit <= 0 {
 		return ErrArchiveLimit
 	}
-	_, err := io.Copy(dst, &archiveBudget{src, limit})
+	_, err := io.Copy(dst, LimitArchiveReader(src, limit))
 	return err
+}
+
+// LimitArchiveReader delivers up to limit bytes and reports ErrArchiveLimit on overflow.
+func LimitArchiveReader(r io.Reader, limit int64) io.Reader {
+	return &archiveBudget{r, max(0, limit)}
 }
 
 var ErrArchiveLimit = errors.New("workspace exceeds disk allowance")

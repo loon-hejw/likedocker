@@ -4,11 +4,8 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	goruntime "runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -50,6 +47,9 @@ func subBlocks(path string) ([]int, error) {
 }
 
 func allocateServiceIDs(container string) (serviceIDs, error) {
+	if rootlessService() {
+		return rootlessIDs(), nil
+	}
 	var ids serviceIDs
 	dir, err := filepath.EvalSymlinks(container)
 	if err != nil {
@@ -123,7 +123,11 @@ func reserveIDs(dir string) (serviceIDs, error) {
 }
 
 func serviceMap(base int) []syscall.SysProcIDMap {
-	return []syscall.SysProcIDMap{{ContainerID: 0, HostID: base, Size: userns.ImageCount}}
+	count := userns.ImageCount
+	if rootlessService() && base == 0 {
+		count = 1
+	}
+	return []syscall.SysProcIDMap{{ContainerID: 0, HostID: base, Size: count}}
 }
 
 func serviceMapping() (serviceIDs, error) {
@@ -135,6 +139,9 @@ func serviceMapping() (serviceIDs, error) {
 	if ids.GID, err = strconv.Atoi(os.Getenv("LIKEDOCKER_SERVICE_SUBGID")); err != nil {
 		return ids, err
 	}
+	if rootlessService() && ids == rootlessIDs() {
+		return ids, nil
+	}
 	if ids.UID < 65536 || ids.GID < 65536 {
 		return ids, errors.New("missing service subordinate IDs")
 	}
@@ -143,38 +150,17 @@ func serviceMapping() (serviceIDs, error) {
 
 // A trusted child creates the user namespace used to present canonical volume
 // owners through the same UID and GID mapping as the service.
-const MappingHelper = "__service_volume_mapping"
+const MappingHelper = userns.MappingHelper
 
 func HoldMapping() error {
-	_, err := io.Copy(io.Discard, os.Stdin)
-	return err
+	return userns.HoldMapping()
 }
 
 func volumeUserNS(ids, backing serviceIDs) (*os.File, error) {
-	rd, wr, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
-	defer rd.Close()
-	defer wr.Close()
-	cmd := exec.Command("/proc/self/exe", MappingHelper)
-	cmd.Stdin = rd
-	cmd.Env = []string{}
-	goruntime.LockOSThread()
-	defer goruntime.UnlockOSThread()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWUSER, UidMappings: []syscall.SysProcIDMap{{ContainerID: backing.UID, HostID: ids.UID, Size: userns.ImageCount}}, GidMappings: []syscall.SysProcIDMap{{ContainerID: backing.GID, HostID: ids.GID, Size: userns.ImageCount}}, GidMappingsEnableSetgroups: false, Credential: &syscall.Credential{Uid: uint32(backing.UID), Gid: uint32(backing.GID), Groups: []uint32{}, NoSetGroups: true}, Pdeathsig: syscall.SIGKILL}
-	if err = cmd.Start(); err != nil {
-		return nil, err
-	}
-	ns, err := os.Open(fmt.Sprintf("/proc/%d/ns/user", cmd.Process.Pid))
-	wr.Close()
-	if err = errors.Join(err, cmd.Wait()); err != nil {
-		if ns != nil {
-			ns.Close()
-		}
-		return nil, err
-	}
-	return ns, nil
+	return userns.Mapping(
+		[]syscall.SysProcIDMap{{ContainerID: backing.UID, HostID: ids.UID, Size: userns.ImageCount}},
+		[]syscall.SysProcIDMap{{ContainerID: backing.GID, HostID: ids.GID, Size: userns.ImageCount}},
+		uint32(backing.UID), uint32(backing.GID))
 }
 
 func bindMappedVolume(source string, target, ns *os.File) error {

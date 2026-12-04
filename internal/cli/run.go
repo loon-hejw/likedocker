@@ -8,6 +8,8 @@ import (
 	"github.com/hejw/likedocker/internal/driver/container"
 	"github.com/hejw/likedocker/internal/driver/local"
 	"github.com/hejw/likedocker/internal/network"
+	"github.com/hejw/likedocker/internal/policy"
+	"github.com/hejw/likedocker/internal/policyfile"
 	"github.com/hejw/likedocker/internal/runtime"
 	"github.com/hejw/likedocker/internal/state"
 	"github.com/hejw/likedocker/internal/volume"
@@ -35,7 +37,9 @@ func addRunCommands(rootCmd *cobra.Command, root string) {
 		runNetwork    string
 		runPublish    []string
 		runVolumes    []string
+		runEnv        []string
 		runPrivileged bool
+		runPolicy     string
 	)
 
 	runCmd := &cobra.Command{
@@ -47,7 +51,19 @@ func addRunCommands(rootCmd *cobra.Command, root string) {
 			if err := validateRunArgs(args, runImage); err != nil {
 				return err
 			}
-			if runNetwork == network.ModeEgress {
+			var servicePolicy *policy.Policy
+			mode := runNetwork
+			if runPolicy != "" {
+				p, err := policyfile.Load(runPolicy)
+				if err != nil {
+					return err
+				}
+				servicePolicy = p
+				if !cmd.Flags().Changed("network") {
+					mode = ""
+				}
+			}
+			if runNetwork == network.ModeEgress && servicePolicy == nil {
 				if runDetach || runPrivileged || len(runPublish) > 0 || len(runVolumes) > 0 || cmd.Flags().Changed("hostname") || runName != "" {
 					return fmt.Errorf("egress runs are foreground sandbox jobs with a private workspace")
 				}
@@ -59,7 +75,7 @@ func addRunCommands(rootCmd *cobra.Command, root string) {
 				if err != nil {
 					return err
 				}
-				spec := driver.Spec{Driver: driver.Container, Mode: driver.ModeJob, Image: runImage, Args: args, Network: driver.NetEgress, Rootless: true, CPUs: cpus, MemoryMiB: memory}
+				spec := driver.Spec{Driver: driver.Container, Mode: driver.ModeJob, Image: runImage, Args: args, Env: runEnv, Network: driver.NetEgress, Rootless: true, CPUs: cpus, MemoryMiB: memory}
 				code, err := b.RunJob(cmd.Context(), spec, driver.JobIO{Stdin: cmd.InOrStdin(), Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr()})
 				if err != nil {
 					return err
@@ -69,7 +85,7 @@ func addRunCommands(rootCmd *cobra.Command, root string) {
 				}
 				return nil
 			}
-			if runNetwork != network.ModeNone && runNetwork != network.ModeBridge {
+			if mode != "" && mode != network.ModeNone && mode != network.ModeBridge && mode != network.ModeEgress {
 				return fmt.Errorf("unknown network mode %q", runNetwork)
 			}
 			var ports []network.PortMapping
@@ -97,10 +113,12 @@ func addRunCommands(rootCmd *cobra.Command, root string) {
 				Memory:      runMemory,
 				CPU:         runCPU,
 				Detach:      runDetach,
-				NetworkMode: runNetwork,
+				NetworkMode: mode,
+				Policy:      servicePolicy,
 				Ports:       ports,
 				Mounts:      mounts,
 				Args:        args,
+				Env:         runEnv,
 				Privileged:  runPrivileged,
 			}
 			services := container.Backend{Store: state.NewStore(root)}
@@ -118,11 +136,13 @@ func addRunCommands(rootCmd *cobra.Command, root string) {
 
 	runCmd.Flags().StringVar(&runHostname, "hostname", "likedocker", "hostname inside the container")
 	runCmd.Flags().StringVar(&runImage, "image", "", "image to use as the container rootfs (name:tag); required unless --privileged uses the host rootfs")
+	runCmd.Flags().StringVar(&runPolicy, "policy", "", "apply a versioned JSON or YAML service policy")
 	runCmd.Flags().StringVar(&runMemory, "memory", "", "memory limit, e.g. 256m or 1g; empty means no limit")
 	runCmd.Flags().StringVar(&runCPU, "cpu", "", "cpu limit, e.g. 0.5 or 50%; empty means no limit")
 	runCmd.Flags().StringVar(&runName, "name", "", "assign a name to the container")
 	runCmd.Flags().BoolVarP(&runDetach, "detach", "d", false, "run container in background and print its id")
-	runCmd.Flags().StringVar(&runNetwork, "network", "bridge", "network mode: bridge, none or proxy-only egress (foreground sandbox job)")
+	runCmd.Flags().StringVar(&runNetwork, "network", "bridge", "network mode: bridge, none or proxy-only egress")
+	runCmd.Flags().StringArrayVarP(&runEnv, "env", "e", nil, "set a workload environment variable (NAME=value)")
 	runCmd.Flags().StringArrayVarP(&runPublish, "publish", "p", nil, "publish a container port to the host (host:container)")
 	runCmd.Flags().StringArrayVarP(&runVolumes, "volume", "v", nil, "bind mount a volume (name:/path or /host/path:/path)")
 	runCmd.Flags().BoolVar(&runPrivileged, "privileged", false, "trusted local access to host privileges, host rootfs and nested cgroups")

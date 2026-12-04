@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/hejw/likedocker/internal/tracecontext"
 	"io"
 	"net"
 	"net/http"
@@ -51,7 +52,7 @@ func client(cfg *tls.Config, name string) *http.Client {
 	c := cfg.Clone()
 	c.ServerName = name
 	return &http.Client{
-		Transport:     &http.Transport{TLSClientConfig: c, ForceAttemptHTTP2: true, DialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext, TLSHandshakeTimeout: 5 * time.Second, IdleConnTimeout: 90 * time.Second},
+		Transport:     tracecontext.Transport{Name: "worker.rpc", Base: &http.Transport{TLSClientConfig: c, ForceAttemptHTTP2: true, DialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext, TLSHandshakeTimeout: 5 * time.Second, IdleConnTimeout: 90 * time.Second}},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
@@ -99,7 +100,7 @@ func jsonReply(w http.ResponseWriter, code int, v any) {
 }
 
 func serve(ctx context.Context, addr string, cfg *tls.Config, h http.Handler) error {
-	srv := &http.Server{Addr: addr, TLSConfig: cfg, Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second}
+	srv := &http.Server{Addr: addr, TLSConfig: cfg, Handler: tracecontext.Handler("cluster.http", h), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second}
 	srv.BaseContext = func(net.Listener) context.Context { return ctx }
 	done := make(chan error, 1)
 	go func() { done <- srv.ListenAndServeTLS("", "") }()

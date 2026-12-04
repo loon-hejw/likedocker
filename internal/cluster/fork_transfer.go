@@ -31,6 +31,9 @@ func (v remoteForkView) fetch(ctx context.Context, part string, f *os.File) (str
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		return "", problem(http.StatusConflict, "worker workspace unavailable for fork export")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("fork export: worker HTTP %d", resp.StatusCode)
 	}
@@ -70,6 +73,9 @@ func (v remoteForkView) Install(ctx context.Context, f *os.File, rev string) err
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		return problem(http.StatusConflict, "worker workspace unavailable for merge")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("fork import: worker HTTP %d", resp.StatusCode)
 	}
@@ -93,6 +99,8 @@ func (v remoteForkView) measure(ctx context.Context, part string) (filetree.Arch
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
+	case http.StatusConflict:
+		return u, false, problem(http.StatusConflict, "worker workspace unavailable for fork sizing")
 	case 404, 405, 501:
 		return u, false, nil // Workers preceding size negotiation.
 	case 200:

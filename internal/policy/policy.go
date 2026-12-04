@@ -16,19 +16,28 @@ import (
 	"golang.org/x/net/idna"
 )
 
+type HTTPRule struct {
+	Host          string   `json:"host" yaml:"host"`
+	Methods       []string `json:"methods,omitempty" yaml:"methods,omitempty"`
+	PathPrefixes  []string `json:"path_prefixes,omitempty" yaml:"path_prefixes,omitempty"`
+	RedactHeaders []string `json:"redact_headers,omitempty" yaml:"redact_headers,omitempty"`
+}
+
 type Policy struct {
-	Version        int      `json:"version" yaml:"version"`
-	Network        string   `json:"network,omitempty" yaml:"network,omitempty"`
-	AllowDomains   []string `json:"allow_domains" yaml:"allow_domains"`
-	DenyRead       []string `json:"deny_read,omitempty" yaml:"deny_read,omitempty"`
-	CPUs           float64  `json:"cpus,omitempty" yaml:"cpus,omitempty"`
-	MemoryMiB      int      `json:"memory_mib,omitempty" yaml:"memory_mib,omitempty"`
-	PidsMax        int      `json:"pids_max,omitempty" yaml:"pids_max,omitempty"`
-	DiskGiB        int      `json:"disk_gib,omitempty" yaml:"disk_gib,omitempty"`
-	TimeoutSeconds int      `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
-	MaxOutputBytes int      `json:"max_output_bytes,omitempty" yaml:"max_output_bytes,omitempty"`
-	Secrets        []string `json:"secrets,omitempty" yaml:"secrets,omitempty"`
-	AllowLandlock  bool     `json:"allow_landlock,omitempty" yaml:"allow_landlock,omitempty"`
+	Version           int        `json:"version" yaml:"version"`
+	Network           string     `json:"network,omitempty" yaml:"network,omitempty"`
+	AllowDomains      []string   `json:"allow_domains" yaml:"allow_domains"`
+	HTTPRules         []HTTPRule `json:"http_rules,omitempty" yaml:"http_rules,omitempty"`
+	AllowPreviewPorts []int      `json:"allow_preview_ports,omitempty" yaml:"allow_preview_ports,omitempty"`
+	DenyRead          []string `json:"deny_read,omitempty" yaml:"deny_read,omitempty"`
+	CPUs              float64  `json:"cpus,omitempty" yaml:"cpus,omitempty"`
+	MemoryMiB         int      `json:"memory_mib,omitempty" yaml:"memory_mib,omitempty"`
+	PidsMax           int      `json:"pids_max,omitempty" yaml:"pids_max,omitempty"`
+	DiskGiB           int      `json:"disk_gib,omitempty" yaml:"disk_gib,omitempty"`
+	TimeoutSeconds    int      `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
+	MaxOutputBytes    int      `json:"max_output_bytes,omitempty" yaml:"max_output_bytes,omitempty"`
+	Secrets           []string `json:"secrets,omitempty" yaml:"secrets,omitempty"`
+	AllowLandlock     bool     `json:"allow_landlock,omitempty" yaml:"allow_landlock,omitempty"`
 }
 
 var envName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
@@ -79,6 +88,13 @@ func (p *Policy) Normalize() error {
 	if math.IsNaN(p.CPUs) || math.IsInf(p.CPUs, 0) || p.CPUs < 0 || p.MemoryMiB < 0 || p.DiskGiB < 0 || p.PidsMax < 0 || p.TimeoutSeconds < 0 || p.TimeoutSeconds > 600 || p.MaxOutputBytes < 0 || p.MaxOutputBytes > 65536 {
 		return errors.New("invalid policy limit (timeout up to 600 seconds, output up to 65536 bytes per stream)")
 	}
+	for _, port := range p.AllowPreviewPorts {
+		if !ValidPreviewPort(port) {
+			return fmt.Errorf("invalid or reserved preview port %d", port)
+		}
+	}
+	slices.Sort(p.AllowPreviewPorts)
+	p.AllowPreviewPorts = slices.Compact(p.AllowPreviewPorts)
 	for i, h := range p.AllowDomains {
 		name, err := Domain(h)
 		if err != nil {
@@ -96,11 +112,43 @@ func (p *Policy) Normalize() error {
 			return fmt.Errorf("invalid secret reference %q", v)
 		}
 	}
-	if p.Network == "" && (p.AllowDomains != nil || len(p.Secrets) > 0) {
+	if p.Network == "" && (p.AllowDomains != nil || len(p.Secrets) > 0 || len(p.HTTPRules) > 0) {
 		p.Network = "egress"
 	}
 	if len(p.Secrets) > 0 && (p.Network != "egress" || len(p.AllowDomains) == 0) {
 		return errors.New("secret references require egress with explicit allow_domains")
+	}
+	if len(p.HTTPRules) > 0 && (p.Network != "egress" || len(p.AllowDomains) == 0) {
+		return errors.New("http_rules require egress with explicit allow_domains")
+	}
+	allowedMethods := []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+	for i := range p.HTTPRules {
+		rule := &p.HTTPRules[i]
+		host, err := Domain(rule.Host)
+		if err != nil {
+			return fmt.Errorf("http_rules[%d]: %w", i, err)
+		}
+		rule.Host = host
+		if !slices.Contains(p.AllowDomains, host) {
+			return fmt.Errorf("http_rules[%d]: host %q must be in allow_domains", i, host)
+		}
+		for j, m := range rule.Methods {
+			m = strings.ToUpper(strings.TrimSpace(m))
+			if !slices.Contains(allowedMethods, m) {
+				return fmt.Errorf("http_rules[%d]: unsupported HTTP method %q", i, m)
+			}
+			rule.Methods[j] = m
+		}
+		for _, pfx := range rule.PathPrefixes {
+			if !strings.HasPrefix(pfx, "/") || strings.ContainsRune(pfx, 0) || strings.Contains(pfx, "..") {
+				return fmt.Errorf("http_rules[%d]: invalid path_prefix %q", i, pfx)
+			}
+		}
+		for _, hdr := range rule.RedactHeaders {
+			if hdr == "" || strings.ContainsAny(hdr, " \t\r\n:\x00") {
+				return fmt.Errorf("http_rules[%d]: invalid redact_header %q", i, hdr)
+			}
+		}
 	}
 	for _, v := range []*[]string{&p.AllowDomains, &p.DenyRead, &p.Secrets} {
 		slices.Sort(*v)
@@ -147,6 +195,7 @@ func (p *Policy) Clone() *Policy {
 	}
 	out := *p
 	out.AllowDomains = slices.Clone(p.AllowDomains)
+	out.AllowPreviewPorts = slices.Clone(p.AllowPreviewPorts)
 	out.Secrets = slices.Clone(p.Secrets)
 	out.DenyRead = slices.Clone(p.DenyRead)
 	return &out
@@ -171,6 +220,13 @@ func (p *Policy) PermitsRead(name string) bool {
 		}
 	}
 	return true
+}
+
+// Port 3128 serves the credential-aware egress proxy inside a workload.
+func ValidPreviewPort(port int) bool { return port > 0 && port <= 65535 && port != 3128 }
+
+func (p *Policy) PermitsPreview(port int) bool {
+	return p != nil && ValidPreviewPort(port) && slices.Contains(p.AllowPreviewPorts, port)
 }
 
 func (p *Policy) CheckEnv(env []string) error {
@@ -226,6 +282,7 @@ func Restrict(request, ceiling *Policy) (*Policy, error) {
 	if request == nil {
 		copy := *ceiling
 		copy.Secrets = nil
+		copy.AllowPreviewPorts = nil
 		copy.AllowLandlock = false
 		return &copy, copy.Normalize()
 	}
@@ -236,6 +293,7 @@ func Restrict(request, ceiling *Policy) (*Policy, error) {
 	p.CPUs = capValue(p.CPUs, ceiling.CPUs)
 	p.MemoryMiB = capValue(p.MemoryMiB, ceiling.MemoryMiB)
 	p.PidsMax = capValue(p.PidsMax, ceiling.PidsMax)
+	p.AllowPreviewPorts = slices.DeleteFunc(p.AllowPreviewPorts, func(port int) bool { return !ceiling.PermitsPreview(port) })
 	p.DiskGiB = capValue(p.DiskGiB, ceiling.DiskGiB)
 	p.TimeoutSeconds = capValue(p.TimeoutSeconds, ceiling.TimeoutSeconds)
 	p.MaxOutputBytes = capValue(p.MaxOutputBytes, ceiling.MaxOutputBytes)

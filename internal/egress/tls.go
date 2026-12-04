@@ -109,6 +109,11 @@ func (p *Policy) intercept(w http.ResponseWriter, r *http.Request, host string) 
 	_ = server.Serve(&tunnelListener{conn: secure, done: c.done})
 }
 func (p *Policy) roundTrip(w http.ResponseWriter, req *http.Request) {
+	redact, l7Err := p.CheckL7(req.URL.Hostname(), req)
+	if l7Err != nil {
+		http.Error(w, "L7 policy denied", http.StatusForbidden)
+		return
+	}
 	p.once.Do(func() {
 		p.transport = &http.Transport{DialContext: p.dial, DisableKeepAlives: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second}
 	})
@@ -119,6 +124,9 @@ func (p *Policy) roundTrip(w http.ResponseWriter, req *http.Request) {
 	}
 	defer resp.Body.Close()
 	clearHop(resp.Header)
+	for _, hdr := range redact {
+		resp.Header.Del(hdr)
+	}
 	for k, vs := range resp.Header {
 		for _, v := range vs {
 			w.Header().Add(k, v)

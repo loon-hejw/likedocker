@@ -20,6 +20,8 @@ func NewRootCommand(root string) *cobra.Command {
 	}
 
 	configurePlatform(rootCmd)
+	addOCI(rootCmd)
+	configureClassic(rootCmd, root)
 	addExecCommands(rootCmd, root)
 	addImageCommands(rootCmd, root)
 	addImagesCommands(rootCmd, root)
@@ -43,6 +45,13 @@ func Execute() error {
 	if runtime.GOOS == "darwin" {
 		// Only image commands need the user's Application Support directory.
 		root = ""
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+		var err error
+		root, err = (local.Options{}).Root()
+		if err != nil {
+			return err
+		}
 	}
 	if custom := os.Getenv("LIKEDOCKER_ROOT"); custom != "" {
 		root = custom

@@ -95,7 +95,7 @@ func (s *Store) IsLegacySource(source string) bool {
 }
 
 // Attach resolves current and historical named-volume identifiers under the store lock.
-func (s *Store) Attach(source string, restricted bool, uid, gid int) (string, error) {
+func (s *Store) Attach(source string, restricted bool, uid, gid int, rootless ...bool) (string, error) {
 	name := filepath.Base(source)
 	if !ValidName(name) || (source != s.Path(name) && source != s.legacy(name)) {
 		return "", fmt.Errorf("invalid named volume source %q", source)
@@ -105,10 +105,13 @@ func (s *Store) Attach(source string, restricted bool, uid, gid int) (string, er
 	}
 	want := ownership{Class: "privileged"}
 	if restricted {
-		if uid < 65536 || gid < 65536 {
+		if len(rootless) > 0 && rootless[0] {
+			want = ownership{"rootless", uid, gid}
+		} else if uid < 65536 || gid < 65536 {
 			return "", errors.New("restricted volume requires subordinate owners")
+		} else {
+			want = ownership{"restricted", uid, gid}
 		}
-		want = ownership{"restricted", uid, gid}
 	}
 	path := s.Path(name)
 	meta := filepath.Join(path, "owners.json")

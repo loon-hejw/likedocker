@@ -102,7 +102,12 @@ func taskTools(ctx context.Context, streams driver.JobIO, args []string, call rp
 		if len(args) != 2 {
 			return errors.New(help)
 		}
-		return tools.Server(call, workspaceEnabled, args[1]).Run(ctx, tools.StdioTransport(streams.Stdin, streams.Stdout))
+		server := tools.Server(call, workspaceEnabled, args[1])
+		caps, err := call(ctx, rpc.Request{Op: rpc.OpProcessCapabilities})
+		if err == nil && caps.Stdout == rpc.ProcessCapability {
+			tools.AddProcessTools(server, call)
+		}
+		return server.Run(ctx, tools.StdioTransport(streams.Stdin, streams.Stdout))
 	case "put":
 		if len(args) != 4 {
 			return errors.New(help)

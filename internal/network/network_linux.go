@@ -19,6 +19,7 @@ type Request struct {
 type Result struct {
 	IP       string // container IP (empty for ModeNone)
 	HostVeth string // host-side veth name (empty for ModeNone)
+	DNS      string // rootless DNS forwarder IP when applicable
 	Ports    []PortMapping
 }
 

@@ -61,9 +61,15 @@ Restricted named volumes use a reserved 65,536-ID backing range in addition to e
 
 ## How images run
 
-likedocker began as a project to learn how Linux containers work. It stores OCI layers by content, merges them into a cached root tree, and mounts that tree as the OverlayFS lower layer for classic services. A Firecracker VM boots a trusted guest and attaches the OCI filesystem as a separate disk. Stopping the VM preserves its disk. Starting it boots a new kernel and userspace.
+On Linux, image import and pull prepare read-only OverlayFS layers keyed by DiffID. Classic services and container sandboxes mount those layers with their own UID/GID mappings and private writes. Existing images and filesystems that need the materialized root tree can still use it. A Firecracker VM boots a trusted guest and attaches the OCI filesystem as a separate disk. Stopping the VM preserves its disk. Starting it boots a new kernel and userspace.
 
-Direct multi-layer mounts, lazy image pulls, memory-state resume, PTYs, authenticated preview URLs and Kubernetes integration are on the [runtime roadmap](sandbox/README.md#沙箱与容器运行时路线图).
+Image pulls and imports allow up to 4 GiB and 250,000 entries per layer by default. On the host or worker, set `LIKEDOCKER_IMAGE_LAYER_MAX_BYTES` (in bytes, up to 1 PiB) and `LIKEDOCKER_IMAGE_LAYER_MAX_ENTRIES` to positive integers to change these limits. The byte limit applies to both the uncompressed tar stream and the sum of logical file sizes. The entry limit applies to both tar members and distinct filesystem paths, including implicit parent directories.
+
+In 50 Linux arm64 trials with a 1 GiB image, first creation through command completion after import took **28.04 ms P50** and **92.25 ms P95**. Including import, P50 was **1,059.55 ms**. [Measurement conditions and raw samples](docs/plans/2026-12-02-phase2-implementation.md)
+
+Linux container and Firecracker sessions support background processes, reconnectable PTYs and authenticated browser previews. Use `likedocker exec -it` to open a terminal in a classic container. The remote CLI, Python and TypeScript clients use the same controller API. [SDK examples](sdk/README.md) · [HTTP and WebSocket contract](docs/openapi.yaml)
+
+Lazy pulls, memory-state resume and Kubernetes integration are planned for later phases. [Architecture and roadmap](docs/specs/2026-12-02-phase2-to-phase4-roadmap-design.md)
 
 ## License
 

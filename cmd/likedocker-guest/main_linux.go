@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,7 +28,9 @@ import (
 	"github.com/hejw/likedocker/internal/core/process"
 	"github.com/hejw/likedocker/internal/core/safefs"
 	"github.com/hejw/likedocker/internal/policy"
+	"github.com/hejw/likedocker/internal/procman"
 	"github.com/hejw/likedocker/internal/rpc"
+	"github.com/hejw/likedocker/internal/tracecontext"
 	"github.com/mdlayher/vsock"
 	"golang.org/x/sys/unix"
 )
@@ -48,39 +51,24 @@ type guestGate struct {
 	sync.RWMutex
 	closing    bool
 	retiredSeq uint64
+	quiesced   bool
 }
 
-func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc.GuestImage, proxyAddress string, stdout, stderr io.Writer) (rpc.Result, error) {
+// guestCommand builds the same confined helper for synchronous and resident processes.
+func guestCommand(ctx context.Context, req rpc.StageCommand, image *rpc.GuestImage, proxyAddress string) (*exec.Cmd, error) {
 	p := activePolicy.Load()
 	if err := p.CheckEnv(req.Env); err != nil {
-		return rpc.Result{}, err
+		return nil, err
 	}
 	if image != nil {
 		if err := p.CheckEnv(image.Env); err != nil {
-			return rpc.Result{}, err
+			return nil, err
 		}
 	}
 	if p != nil {
 		req.Timeout = p.Timeout(req.Timeout)
 		req.Env = p.TrustEnv(req.Env, policy.GuestCA)
 	}
-	dir, err := os.MkdirTemp(filepath.Join(group, "policy-workloads"), "exec-")
-	if err != nil {
-		return rpc.Result{}, err
-	}
-	defer os.Remove(dir)
-	cg, err := os.Open(dir)
-	if err != nil {
-		return rpc.Result{}, err
-	}
-	defer cg.Close()
-	kill, err := os.OpenFile(filepath.Join(dir, "cgroup.kill"), os.O_WRONLY, 0)
-	if err != nil {
-		return rpc.Result{}, err
-	}
-	defer kill.Close()
-	ctx, cancel := process.WithTimeout(ctx, req.Timeout)
-	defer cancel()
 	caches := rpc.GuestCaches(ctx)
 	mode := "image-exec"
 	env := append([]string{}, toolEnv...)
@@ -105,7 +93,7 @@ func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc
 	}
 	raw, err := json.Marshal(req)
 	if err != nil {
-		return rpc.Result{}, err
+		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, "/proc/self/exe", mode, string(raw))
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
@@ -125,34 +113,103 @@ func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc
 	if p != nil {
 		config, err := json.Marshal(p)
 		if err != nil {
-			return rpc.Result{}, err
+			return nil, err
 		}
 		cmd.Env = append(cmd.Env, "LIKEDOCKER_HELPER_POLICY="+string(config))
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS | unix.CLONE_NEWPID | unix.CLONE_NEWIPC}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = req.Stdin, stdout, stderr
-	cmd.SysProcAttr.UseCgroupFD = true
-	cmd.SysProcAttr.CgroupFD = int(cg.Fd())
-	cmd.Cancel = func() error { _, e := kill.WriteString("1"); return e }
-	result, err := process.RunLimited(ctx, cmd, p.OutputLimit())
+	return cmd, nil
+}
+
+type guestGroup struct {
+	dir      string
+	fd, kill *os.File
+}
+
+func newGuestGroup(group string) (*guestGroup, error) {
+	dir, err := os.MkdirTemp(filepath.Join(group, "policy-workloads"), "exec-")
+	if err != nil {
+		return nil, err
+	}
+	fd, err := os.Open(dir)
+	if err != nil {
+		os.Remove(dir)
+		return nil, err
+	}
+	kill, err := os.OpenFile(filepath.Join(dir, "cgroup.kill"), os.O_WRONLY, 0)
+	if err != nil {
+		fd.Close()
+		os.Remove(dir)
+		return nil, err
+	}
+	return &guestGroup{dir, fd, kill}, nil
+}
+
+func (g *guestGroup) close() error {
+	dir, kill := g.dir, g.kill
+	defer os.Remove(dir)
+	defer g.fd.Close()
+	defer kill.Close()
 	if _, e := kill.WriteString("1"); e != nil {
-		return rpc.Result{}, fmt.Errorf("reap task processes: %w", e)
+		return fmt.Errorf("reap task processes: %w", e)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		data, e := os.ReadFile(filepath.Join(dir, "cgroup.events"))
 		if e != nil {
-			return rpc.Result{}, e
+			return e
 		}
 		if strings.Contains(string(data), "populated 0\n") {
 			break
 		}
 		if time.Now().After(deadline) {
-			return rpc.Result{}, errors.New("guest cgroup did not drain")
+			return errors.New("guest cgroup did not drain")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return rpc.ProcessResult(result), err
+	return nil
+}
+
+func runTool(ctx context.Context, req rpc.StageCommand, group string, image *rpc.GuestImage, proxyAddress string, stdout, stderr io.Writer) (rpc.Result, error) {
+	p := activePolicy.Load()
+	ctx, cancel := process.WithTimeout(ctx, p.Timeout(req.Timeout))
+	defer cancel()
+	cmd, err := guestCommand(ctx, req, image, proxyAddress)
+	if err != nil {
+		return rpc.Result{}, err
+	}
+	cg, err := newGuestGroup(group)
+	if err != nil {
+		return rpc.Result{}, err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = req.Stdin, stdout, stderr
+	cmd.SysProcAttr.UseCgroupFD = true
+	cmd.SysProcAttr.CgroupFD = int(cg.fd.Fd())
+	cmd.Cancel = func() error { _, err := cg.kill.WriteString("1"); return err }
+	result, err := process.RunLimited(ctx, cmd, p.OutputLimit())
+	return rpc.ProcessResult(result), errors.Join(err, cg.close())
+}
+
+func guestProcess(ctx context.Context, mgr *procman.Manager, r rpc.Request, group string, image *rpc.GuestImage, proxy string) (rpc.Result, error) {
+	return rpc.ManagedProcess(mgr, r, func() (rpc.ProcessInfo, error) {
+		p := activePolicy.Load()
+		opts := rpc.StageCommand{Args: r.Args, Env: r.Env, WorkingDir: r.WorkingDir, Timeout: r.Timeout}
+		cmd, err := guestCommand(context.WithoutCancel(ctx), opts, image, proxy)
+		if err != nil {
+			return rpc.ProcessInfo{}, err
+		}
+		cg, err := newGuestGroup(group)
+		if err != nil {
+			return rpc.ProcessInfo{}, err
+		}
+		cmd.SysProcAttr.UseCgroupFD = true
+		cmd.SysProcAttr.CgroupFD = int(cg.fd.Fd())
+		cmd.Env = append(cmd.Env, "LIKEDOCKER_PROCESS_INIT=1")
+		info, err := mgr.Start(cmd, r.PTY, r.Rows, r.Cols, p.OutputLimit(), p.Timeout(r.Timeout), func(int) error {
+			return cg.close()
+		})
+		return info, err
+	})
 }
 
 func workspaceFile(op, path string) error {
@@ -326,21 +383,33 @@ func serve() error {
 	if image != nil {
 		image.Writable = writable
 	}
+	var processes atomic.Pointer[procman.Manager]
+	processes.Store(&procman.Manager{})
+	defer func() { processes.Load().Close() }()
 	var toolsInFlight guestGate
 	var writableExec sync.Mutex
 	server := rpc.NewServer(func(ctx context.Context, req rpc.Request) (rpc.Result, error) {
-		if req.Op == rpc.OpInstall || req.Op == rpc.OpShutdown {
+		switch req.Op {
+		case rpc.OpInstall, rpc.OpShutdown, rpc.OpProcessReset, rpc.OpWorkspacePrepare, rpc.OpQuiesce, rpc.OpPostRestore:
 			toolsInFlight.Lock()
 			defer toolsInFlight.Unlock()
-		} else {
+		default:
 			toolsInFlight.RLock()
 			defer toolsInFlight.RUnlock()
+		}
+		if req.Op == rpc.OpPostRestore {
+			return rpc.Result{}, toolsInFlight.postRestore(cg, req.Data)
 		}
 		if toolsInFlight.closing {
 			return rpc.Result{}, errors.New("VM stopping")
 		}
+		if req.Op == rpc.OpProcessReset {
+			processes.Swap(&procman.Manager{}).Close()
+			return rpc.Result{}, nil
+		}
 		if req.Op == rpc.OpShutdown {
 			toolsInFlight.closing = true
+			processes.Load().Close()
 		}
 		if req.Op == rpc.OpInstall {
 			if !install || image == nil {
@@ -355,10 +424,26 @@ func serve() error {
 			writableExec.Lock()
 			defer writableExec.Unlock()
 		}
+		if rpc.IsProcessOp(req.Op) {
+			return guestProcess(ctx, processes.Load(), req, cg, image, proxyAddress)
+		}
 		switch req.Op {
+		case rpc.OpSnapshotSupport:
+			if !pid1Service {
+				return rpc.Result{}, rpc.ErrUnknownTool
+			}
+			return rpc.Result{Stdout: rpc.OpSnapshotSupport}, nil
+		case rpc.OpQuiesce:
+			if !pid1Service {
+				return rpc.Result{}, rpc.ErrUnknownTool
+			}
+			return rpc.Result{}, toolsInFlight.quiesce(ctx, cg, cacheDevice != "")
 		case rpc.OpPolicy:
 			return rpc.Result{}, configurePolicy(req.Data, cg)
 		case rpc.OpWorkspacePrepare:
+			if processes.Load().Active() {
+				return rpc.Result{}, rpc.ErrActiveProcesses
+			}
 			return prepareProject()
 		case rpc.OpHealth:
 			var caps []byte
@@ -434,11 +519,16 @@ func serve() error {
 			http.Error(w, "VM stopping", 503)
 			return
 		}
+		if processes.Load().Active() {
+			http.Error(w, rpc.ErrActiveProcesses.Error(), http.StatusConflict)
+			return
+		}
 		projectFiles(w, r)
 	}), stageServer(&toolsInFlight, cg, image, proxyAddress))
 	server.Handler = rpc.WithGuestCacheRoutes(server.Handler, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		toolsInFlight.cacheTransfer(w, r, cg)
 	}))
+	server.Handler = tracecontext.Handler("likedocker.guest.preview", guestPreview(server.Handler, &toolsInFlight))
 	return server.Serve(hostOnly{l})
 }
 

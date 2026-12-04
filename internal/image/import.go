@@ -9,9 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/hejw/likedocker/internal/core/filetree"
 	"github.com/hejw/likedocker/internal/core/storage"
 	"golang.org/x/sys/unix"
 )
@@ -83,20 +85,18 @@ func (s *Store) extractLayer(expected string, stream io.Reader) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(tmp)
+	defer filetree.RemoveTree(tmp)
 	hash := sha256.New()
-	reader := io.TeeReader(stream, hash)
 	members := map[string]Member{}
-	if err = extractTar(reader, tmp, members); err != nil {
-		return "", err
-	}
-	// The DiffID covers the complete stream, including padding after the tar end marker.
-	if _, err = io.Copy(io.Discard, reader); err != nil {
+	if err = extractTar(io.TeeReader(stream, hash), tmp, members); err != nil {
 		return "", err
 	}
 	id := fmt.Sprintf("sha256:%x", hash.Sum(nil))
 	if expected != "" && id != expected {
 		return "", fmt.Errorf("layer digest %s differs from %s", id, expected)
+	}
+	if err := s.prepareNativeLayer(id, tmp, members); err != nil {
+		return "", fmt.Errorf("prepare native layer: %w", err)
 	}
 	if err = storage.WriteJSON(s.memberPath(id), members, 0755, 0644); err != nil {
 		return "", err
@@ -123,21 +123,52 @@ func ExtractTar(r io.Reader, dest string) error {
 }
 
 func extractTar(r io.Reader, dest string, members map[string]Member) error {
+	maxBytes, err := storage.ByteLimit("LIKEDOCKER_IMAGE_LAYER_MAX_BYTES", 4<<30)
+	if err != nil {
+		return err
+	}
+	maxEntries := 250_000
+	const entryLimitEnv = "LIKEDOCKER_IMAGE_LAYER_MAX_ENTRIES"
+	if value := os.Getenv(entryLimitEnv); value != "" {
+		maxEntries, err = strconv.Atoi(value)
+		if err != nil || maxEntries <= 0 {
+			return fmt.Errorf("%s must be a positive integer", entryLimitEnv)
+		}
+	}
+
+	r = filetree.LimitArchiveReader(r, maxBytes)
+	err = unpackLayerEntries(tar.NewReader(r), dest, members, maxBytes, maxEntries)
+	if err == nil && members != nil {
+		// Stored layers hash the complete uncompressed stream, including trailing padding.
+		_, err = io.Copy(io.Discard, r)
+	}
+	if errors.Is(err, filetree.ErrArchiveLimit) {
+		return fmt.Errorf("image layer exceeds %d uncompressed bytes", maxBytes)
+	}
+	return err
+}
+
+func unpackLayerEntries(tr *tar.Reader, dest string, members map[string]Member, maxBytes int64, maxEntries int) error {
 	cleanDest := filepath.Clean(dest)
-	tr := tar.NewReader(r)
-	for {
+	paths := make(map[string]bool)
+	var logicalBytes int64
+	for entries := 0; ; entries++ {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			break
+			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if entries >= maxEntries {
+			return fmt.Errorf("image layer exceeds %d tar entries", maxEntries)
 		}
 
 		if !filepath.IsLocal(hdr.Name) {
 			return fmt.Errorf("illegal path in tar: %q", hdr.Name)
 		}
-		target := filepath.Join(dest, hdr.Name)
+		name := filepath.Clean(hdr.Name)
+		target := filepath.Join(dest, name)
 		if target != cleanDest && !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) {
 			return fmt.Errorf("illegal path in tar: %q", hdr.Name)
 		}
@@ -146,7 +177,22 @@ func extractTar(r io.Reader, dest string, members map[string]Member) error {
 		}
 
 		if members != nil {
-			members[filepath.Clean(hdr.Name)] = Member{Mode: hdr.Mode, UID: hdr.Uid, GID: hdr.Gid, Type: hdr.Typeflag, Link: hdr.Linkname, ModTime: hdr.ModTime, Size: hdr.Size}
+			members[name] = Member{DevMajor: hdr.Devmajor, DevMinor: hdr.Devminor, Xattrs: hdr.Xattrs, Mode: hdr.Mode, UID: hdr.Uid, GID: hdr.Gid, Type: hdr.Typeflag, Link: hdr.Linkname, ModTime: hdr.ModTime, Size: hdr.Size}
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir, tar.TypeSymlink, tar.TypeLink, tar.TypeReg, tar.TypeRegA:
+		default:
+			continue // Special files have metadata but create no paths.
+		}
+		if len(name) >= unix.PathMax {
+			return fmt.Errorf("image layer member name: %w", unix.ENAMETOOLONG)
+		}
+		// MkdirAll may create parents that have no header of their own.
+		for p := name; p != "." && !paths[p]; p = filepath.Dir(p) {
+			if len(paths) >= maxEntries {
+				return fmt.Errorf("image layer exceeds %d filesystem paths", maxEntries)
+			}
+			paths[p] = true
 		}
 		mode := os.FileMode(hdr.Mode).Perm()
 		if members != nil {
@@ -165,6 +211,11 @@ func extractTar(r io.Reader, dest string, members map[string]Member) error {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
+			// Sparse members can expand beyond the size of the tar stream.
+			if hdr.Size > maxBytes-logicalBytes {
+				return fmt.Errorf("image layer exceeds %d logical file bytes", maxBytes)
+			}
+			logicalBytes += hdr.Size
 			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 				return err
 			}
@@ -218,11 +269,8 @@ func extractTar(r io.Reader, dest string, members map[string]Member) error {
 			if err := os.Link(linkTarget, target); err != nil {
 				return err
 			}
-		default:
-			// Skip unsupported types (devices, FIFOs).
 		}
 	}
-	return nil
 }
 
 // ensureNoSymlinkInParents verifies that no existing path segment between dest

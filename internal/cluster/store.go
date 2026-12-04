@@ -5,16 +5,18 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/hejw/likedocker/internal/tracecontext"
 	"log/slog"
 	"reflect"
 	"time"
 
 	taskid "github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/core/taskstate"
+	"github.com/hejw/likedocker/internal/metering"
 	"github.com/lib/pq"
 )
 
-const schema = baseSchema + poolSchema + forkSchema
+const schema = baseSchema + poolSchema + forkSchema + checkpointSchema + notifySchema + metering.Schema
 const baseSchema = `
 CREATE TABLE IF NOT EXISTS lksb_nodes (
  id text PRIMARY KEY, seen timestamptz NOT NULL, report jsonb NOT NULL
@@ -35,6 +37,10 @@ CREATE TABLE IF NOT EXISTS lksb_tasks (
 );
 ALTER TABLE lksb_tasks ADD COLUMN IF NOT EXISTS stage_attempted boolean NOT NULL DEFAULT false;
 ALTER TABLE lksb_tasks ADD COLUMN IF NOT EXISTS snapshot_discarded boolean NOT NULL DEFAULT false;
+ALTER TABLE lksb_tasks ADD COLUMN IF NOT EXISTS traceparent text NOT NULL DEFAULT '';
+ALTER TABLE lksb_tasks ADD COLUMN IF NOT EXISTS job_receipt boolean NOT NULL DEFAULT false;
+ALTER TABLE lksb_tasks ADD COLUMN IF NOT EXISTS resume_mode text NOT NULL DEFAULT '';
+ALTER TABLE lksb_tasks ADD COLUMN IF NOT EXISTS allow_disk_fallback boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS lksb_task_holders (
  task_id text NOT NULL REFERENCES lksb_tasks(id), node_id text NOT NULL, PRIMARY KEY(task_id,node_id)
 );
@@ -53,7 +59,7 @@ func leader(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
 	if err != nil || !ok {
 		conn.Close()
 		if err == nil {
-			err = errors.New("this database already has an active sandbox server")
+			err = errStandby
 		}
 		return nil, err
 	}
@@ -70,16 +76,16 @@ func lockScope(ctx context.Context, tx *sql.Tx, scope string) error {
 	return err
 }
 
-const reserved = `('forking','binding','starting','running','executing','stopping','recovery')`
+const reserved = `('forking','binding','starting','running','pausing','resuming','executing','stopping','recovery')`
 const columns = `id,tenant,owner,spec,state,node_id,arch,kernel,template,provisioned,deleting,failure,result,
- created,queued,placed,ready,first_exec,disk_ms,boot_ms,recovery_from,fork_parent`
+ created,queued,placed,ready,first_exec,disk_ms,boot_ms,recovery_from,fork_parent,resume_mode,allow_disk_fallback,job_receipt,traceparent`
 
 type scanner interface{ Scan(...any) error }
 
 func scanTask(row scanner) (Task, error) {
 	var t Task
 	var spec, result []byte
-	err := row.Scan(&t.ID, &t.Tenant, &t.Owner, &spec, &t.State, &t.Node, &t.Arch, &t.Kernel, &t.Template, &t.Provisioned, &t.Deleting, &t.Failure, &result, &t.Created, &t.Queued, &t.Placed, &t.Ready, &t.FirstExec, &t.DiskMS, &t.BootMS, &t.RecoveryFrom, &t.ForkParent)
+	err := row.Scan(&t.ID, &t.Tenant, &t.Owner, &spec, &t.State, &t.Node, &t.Arch, &t.Kernel, &t.Template, &t.Provisioned, &t.Deleting, &t.Failure, &result, &t.Created, &t.Queued, &t.Placed, &t.Ready, &t.FirstExec, &t.DiskMS, &t.BootMS, &t.RecoveryFrom, &t.ForkParent, &t.ResumeMode, &t.AllowDiskFallback, &t.JobReceipt, &t.traceparent)
 	if err == nil {
 		err = json.Unmarshal(spec, &t.Spec)
 	}
@@ -145,6 +151,15 @@ func (s store) submit(ctx context.Context, p Principal, key string, spec Spec) (
 	if err = s.admit(ctx, tx, p); err != nil {
 		return Task{}, err
 	}
+	if spec.GPUs > 0 && s.limits.MaxGPUs > 0 {
+		var usedGPUs int
+		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(COALESCE((spec->>'gpus')::int,0)),0) FROM lksb_tasks WHERE tenant=$1 AND (state IN `+reserved+` OR state='queued')`, p.Tenant).Scan(&usedGPUs); err != nil {
+			return Task{}, err
+		}
+		if usedGPUs+spec.GPUs > s.limits.MaxGPUs {
+			return Task{}, taskProblem(quota, "tenant GPU quota reached")
+		}
+	}
 	id, err := taskid.New()
 	if err != nil {
 		return Task{}, err
@@ -153,8 +168,8 @@ func (s store) submit(ctx context.Context, p Principal, key string, spec Spec) (
 	if err != nil {
 		return Task{}, err
 	}
-	t, err := scanTask(tx.QueryRowContext(ctx, `INSERT INTO lksb_tasks(id,tenant,owner,request_key,spec,state)
-	VALUES($1,$2,$3,$4,$5,'queued') RETURNING `+columns, id, p.Tenant, p.Owner, key, string(b)))
+	t, err := scanTask(tx.QueryRowContext(ctx, `INSERT INTO lksb_tasks(id,tenant,owner,request_key,spec,state,traceparent)
+	VALUES($1,$2,$3,$4,$5,'queued',$6) RETURNING `+columns, id, p.Tenant, p.Owner, key, string(b), tracecontext.Value(ctx)))
 	if err != nil {
 		return t, err
 	}
@@ -210,6 +225,7 @@ const eligibleWorker = `n.report->>'protocol'='2'
   AND (NOT COALESCE((q.spec->>'writable_root')::boolean,false) OR COALESCE((offer->>'writable_root')::boolean,false))
   AND (NOT COALESCE((q.spec->>'allow_package_install')::boolean,false) OR COALESCE((offer->>'package_install')::boolean,false))
   AND (q.spec->'policy' IS NULL OR COALESCE((offer->>'policy_v1')::boolean,false))
+  AND (jsonb_array_length(COALESCE(q.spec->'policy'->'allow_preview_ports','[]'::jsonb))=0 OR COALESCE((offer->>'preview')::boolean,false))
   AND n.report->'drivers' ? d.name AND offer->'profiles' ? (q.spec->>'storage')
   AND (offer->>CASE WHEN COALESCE(q.spec->>'image','')='' THEN 'offline' ELSE 'oci' END)::boolean
   AND (jsonb_array_length(COALESCE(q.spec->'cache_mounts','[]'::jsonb))=0 OR COALESCE((offer->>'cache_mounts')::boolean,false))
@@ -234,14 +250,16 @@ CROSS JOIN LATERAL (SELECT n.report->'backends'->d.name AS offer) capability
 CROSS JOIN LATERAL (
     SELECT COALESCE(sum((r.spec->>'cpus')::numeric), 0) AS cpu,
            COALESCE(sum((r.spec->>'memory_mib')::int), 0) AS mem,
-           count(*) FILTER (WHERE r.state = 'starting') AS starts
+           COALESCE(sum(COALESCE((r.spec->>'gpus')::int, 0)), 0) AS gpus,
+           count(*) FILTER (WHERE r.state IN ('starting','resuming')) AS starts
     FROM lksb_tasks r WHERE r.node_id = n.id AND r.state IN ` + reserved + `
 ) used
 WHERE q.state = 'queued' AND n.id = ANY($1) AND n.seen > now() - $2 * interval '1 second'
   AND ` + eligibleWorker + `
-  AND (NOT q.provisioned OR d.name='microvm' OR q.spec->>'storage'<>'local' OR n.id=q.node_id)
+  AND (NOT q.provisioned OR q.spec->>'storage'<>'local' OR n.id=q.node_id)
   AND used.cpu + (q.spec->>'cpus')::numeric <= (n.report->>'allocatable_cpus')::int
   AND used.mem + (q.spec->>'memory_mib')::int <= (n.report->>'allocatable_memory_mib')::int
+  AND (COALESCE((q.spec->>'gpus')::int, 0) = 0 OR used.gpus + COALESCE((q.spec->>'gpus')::int, 0) <= COALESCE((n.report->>'allocatable_gpus')::int, 0))
   AND used.starts < (n.report->>'start_slots')::int
 -- Rotate tenants, then choose their oldest eligible task. A clean resume
 -- prefers another compatible node before comparing reserved memory.
@@ -370,9 +388,9 @@ func (s store) action(ctx context.Context, p Principal, id, op string) error {
 			} else {
 				next = taskstate.Deleted
 			}
-		case taskstate.Stopped:
+		case taskstate.Stopped, taskstate.Paused:
 			next = taskstate.Removing
-		case forkState, bindingState, taskstate.Starting, taskstate.Stopping, taskstate.Executing, taskstate.Recovery, taskstate.Removing: // Reconciliation drains and retires the disk.
+		case forkState, bindingState, taskstate.Starting, taskstate.Pausing, taskstate.Resuming, taskstate.Stopping, taskstate.Executing, taskstate.Recovery, taskstate.Removing: // Reconciliation drains and retires the disk.
 		default:
 			return conflict(t.State)
 		}
@@ -400,9 +418,11 @@ func (s store) transition(ctx context.Context, t Task, next, reason string) erro
 		result = b
 	}
 	update, err := s.db.ExecContext(ctx, `UPDATE lksb_tasks SET state=$4,failure=$5,provisioned=$6,result=CASE WHEN $4='deleted' THEN NULL ELSE COALESCE($7::bytea,result) END,
+	job_receipt=CASE WHEN $4='executing' THEN $12 ELSE job_receipt END,
+	resume_mode=CASE WHEN $4='running' AND state='resuming' THEN $11 WHEN $4 IN ('paused','stopped','deleted') THEN '' ELSE resume_mode END,
 	recovery_from=CASE WHEN $4='recovery' THEN state ELSE '' END,
 	disk_ms=$8,boot_ms=$9,ready=CASE WHEN (state IN ('starting','binding','forking') OR recovery_from='starting') AND $4='running' THEN now() ELSE ready END,last_used=now()
-	WHERE id=$1 AND node_id=$2 AND state=$3 AND (state NOT IN ('binding','forking') OR deleting=$10)`, t.ID, t.Node, t.State, next, reason, t.Provisioned, result, t.DiskMS, t.BootMS, t.Deleting)
+	WHERE id=$1 AND node_id=$2 AND state=$3 AND (state NOT IN ('binding','forking') OR deleting=$10)`, t.ID, t.Node, t.State, next, reason, t.Provisioned, result, t.DiskMS, t.BootMS, t.Deleting, t.ResumeMode, t.JobReceipt)
 	if err == nil {
 		var count int64
 		count, err = update.RowsAffected()
@@ -480,7 +500,7 @@ func (s store) due(ctx context.Context) ([]dueTask, error) {
 	CASE WHEN t.state='removing' THEN (SELECT count(*) FROM lksb_task_holders h WHERE h.task_id=t.id) ELSE 0 END
 	FROM lksb_tasks t LEFT JOIN lksb_nodes n ON t.node_id=n.id
 	WHERE t.state='removing' OR (n.seen>now()-$1*interval '1 second' AND n.id=ANY($3) AND (
-	t.state IN ('forking','binding','starting','executing','stopping','recovery')
+	t.state IN ('forking','binding','starting','pausing','resuming','executing','stopping','recovery') OR (t.state='paused' AND t.deleting)
 	OR (t.state='failed' AND t.deleting AND t.fork_parent<>'' AND NOT t.provisioned)
 	OR (t.state='running' AND (t.spec->>'kind'='job' OR t.deleting OR
 	($2>0 AND t.tenant<>'@likedocker-warm-pool' AND t.last_used < now()-$2*interval '1 second') OR NOT (n.report->'live' ? t.id)))))

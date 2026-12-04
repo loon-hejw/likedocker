@@ -14,10 +14,16 @@ import (
 
 	"github.com/hejw/likedocker/internal/cluster"
 	"github.com/hejw/likedocker/internal/driver"
+	"github.com/hejw/likedocker/internal/telemetry"
 	"github.com/spf13/cobra"
 )
 
-func runClusterRole(ctx context.Context, role, path string) error {
+func runClusterRole(ctx context.Context, role, path string) (retErr error) {
+	stop, e := telemetry.Open(ctx, role)
+	if e != nil {
+		return e
+	}
+	defer func() { retErr = errors.Join(retErr, stop()) }()
 	if role == "worker" {
 		var cfg cluster.WorkerConfig
 		if err := cluster.ReadConfig(path, &cfg); err != nil {
@@ -34,12 +40,13 @@ func runClusterRole(ctx context.Context, role, path string) error {
 	if err := cluster.ReadConfig(path, &cfg); err != nil {
 		return err
 	}
-	db, err := sql.Open("postgres", os.Getenv("LIKEDOCKER_DATABASE_URL"))
+	dsn := os.Getenv("LIKEDOCKER_DATABASE_URL")
+	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	return cluster.RunServer(ctx, cfg, db)
+	return cluster.RunServer(ctx, cfg, db, dsn)
 }
 
 func withSandboxSignals(parent context.Context, run func(context.Context) error) error {

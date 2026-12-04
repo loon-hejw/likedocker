@@ -61,8 +61,39 @@ Python 的 `exec` 和 `exec_stream` 接受 `env=["LANG=C"]`、`working_dir="/wor
 | 读取执行记录列表和单条记录 | `execution_logs`、`execution_log` | `executionLogs`、`executionLog` |
 | 列出可见工作节点 | `list_nodes` | `listNodes` |
 | 认领并读取来源 | `claim_with_info` | `claimWithInfo` |
+| 启动与列出后台进程 | `start_process`、`list_processes` | `startProcess`、`listProcesses` |
+| 发送信号与调整终端尺寸 | `signal_process`、`resize_pty` | `signalProcess`、`resizePty` |
+| 从字节偏移读取或连接终端 | `process_output`、`attach_process` | `processOutput`、`attachProcess` |
+| 获取浏览器预览入口 | `preview_url` | `previewUrl` |
 
 目录页和日志页的 `next` 可作为下一页的 `cursor`。认领结果包含 `task` 和 `source`，支持该响应头的控制器返回 `warm` 或 `cold`。错误响应附带的 `Retry-After` 保存在 Python 的 `APIError.retry_after` 或 TypeScript 的 `APIError.retryAfter` 中。
+
+## 断线后继续使用同一个终端
+
+在运行中的 Linux 用户命名空间容器或 Firecracker 会话中，先保存启动返回的 `process_id`。每次读取的 `next` 是下一次连接的起始字节位置。客户端退出后，可以凭同一个句柄和偏移从另一客户端接续。启动请求的响应丢失时可先列举进程，再决定如何恢复。
+
+```python
+proc = client.start_process(sid, ["/bin/sh"], pty=True, rows=24, cols=80)
+pid = proc["process_id"]
+with client.attach_process(sid, pid) as term:
+    term.write(b"printf 'ready\\n'\n")
+    page = term.read()
+    offset = page["next"]
+
+client.resize_pty(sid, pid, 32, 100)
+with client.attach_process(sid, pid, offset=offset) as term:
+    term.write(b"exit 7\n")
+    while True:
+        page = term.read()
+        for frame in page["frames"]:
+            print(frame["data"].decode(errors="replace"), end="")
+        if page["state"] == "exited" and page["next"] == page["end"]:
+            break
+```
+
+交互终端合并输出到 `pty` 通道。普通进程分别保留 `stdout` 和 `stderr`。进程管理器保留有界历史，旧偏移被淘汰时，响应中的 `truncated` 和 `earliest` 标明可继续读取的位置。停止或释放会话会回收进程。MCP 对具备该能力的会话提供 `start_process`、`stop_process`、`read_process_output`。[HTTP、WebSocket 与进程帧](../docs/openapi.yaml)
+
+运行 Web 服务时，将端口加入策略的 `allow_preview_ports`，让服务监听同一个会话的 loopback，再通过 `client.preview_url(sid, port)` 或 `await client.previewUrl(sid, port)` 取得入口。在浏览器里打开该入口后，在控制面完成登录，页面和子资源会从该沙箱端口的专属域加载。[配置预览域与端口](../sandbox/POLICY.md)
 
 ## 端到端验证
 

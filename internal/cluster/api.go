@@ -32,6 +32,15 @@ func writeError(w http.ResponseWriter, err error) {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	s.registerRoutes(mux)
+	return s.previewHosts(mux)
+}
+
+type routeMux interface {
+	HandleFunc(string, func(http.ResponseWriter, *http.Request))
+}
+
+func (s *server) registerRoutes(mux routeMux) {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
@@ -54,6 +63,11 @@ func (s *server) routes() http.Handler {
 	handle := func(pattern, perm string, handler authorizedHandler) {
 		mux.HandleFunc(pattern, s.authorize(perm, handler))
 	}
+	handle("POST /v1/sandboxes/{id}/pause", permissionManage, s.memoryAction(opPause))
+	handle("POST /v1/sandboxes/{id}/resume", permissionManage, s.memoryAction(opResume))
+	handle("POST /v1/sandboxes/{id}/checkpoints", permissionManage, s.createCheckpoint)
+	handle("GET /v1/sandboxes/{id}/checkpoints", permissionRead, s.listCheckpoints)
+	handle("POST /v1/sandboxes/{id}/rewind", permissionManage, s.rewindSandbox)
 	handle("POST /v1/sandboxes/{id}/install", permissionManage, s.installPackages)
 	handle("POST /v1/sandboxes/{id}/fork", permissionManage, s.forkSandbox)
 	handle("POST /v1/sandboxes/{id}/merge", permissionManage, s.mergeSandbox)
@@ -66,15 +80,21 @@ func (s *server) routes() http.Handler {
 		handle(pattern, permissionManage, s.lifecycle(op))
 	}
 	handle("POST /v1/sandboxes/{id}/call", "", s.callTool)
-	handle("/v1/sandboxes/{id}/mcp", "", s.serveMCP)
-	handle("/v1/sandboxes/{id}/stage", permissionExecute, s.stage)
+	handle("POST /v1/sandboxes/{id}/mcp", "", s.serveMCP)
+	// The MCP transport handles DELETE when legacy stateless sessions are enabled.
+	handle("DELETE /v1/sandboxes/{id}/mcp", "", s.serveMCP)
+	for _, method := range []string{"GET", "PUT", "POST", "OPTIONS"} {
+		handle(method+" /v1/sandboxes/{id}/stage", permissionExecute, s.stage)
+	}
+	handle("GET /v1/usage", permissionRead, s.usage)
 	handle("GET /v1/nodes", permissionNodes, s.listNodes)
-	return mux
+	s.registerProcessRoutes(handle)
+	s.registerPreviewRoutes(mux)
 }
 
 func (s *server) availability(ctx context.Context, t *Task) error {
 	switch t.State {
-	case forkState, bindingState, taskstate.Starting, taskstate.Running, taskstate.Executing, taskstate.Stopping, taskstate.Removing, taskstate.Recovery:
+	case forkState, bindingState, taskstate.Starting, taskstate.Pausing, taskstate.Resuming, taskstate.Running, taskstate.Executing, taskstate.Stopping, taskstate.Removing, taskstate.Recovery:
 		ok, err := s.store.online(ctx, t.Node)
 		if err != nil {
 			return err
@@ -105,7 +125,7 @@ func (s *server) call(ctx context.Context, p Principal, id string, req rpc.Reque
 		return empty, problem(400, err.Error())
 	}
 	perm := permissionExecute
-	if req.ReadOnly() {
+	if req.ReadOnly() && !(req.Op == rpc.OpProcessRead && p.allows(permissionExecute)) {
 		perm = permissionRead
 	}
 	if req.Op == rpc.OpInstall {
@@ -146,7 +166,12 @@ func (s *server) call(ctx context.Context, p Principal, id string, req rpc.Reque
 	if t.State != taskstate.Running || t.Spec.Kind != "session" || t.Deleting {
 		return empty, conflict(t.State)
 	}
-	if req.Op == rpc.OpExec {
+	if rpc.IsProcessOp(req.Op) {
+		if err := s.requireProcessSupport(ctx, t, req.Op); err != nil {
+			return empty, err
+		}
+	}
+	if req.Op == rpc.OpExec || req.Op == rpc.OpProcessStart {
 		if err := p.cachePermission(t.Spec); err != nil {
 			return empty, err
 		}
@@ -162,9 +187,24 @@ func (s *server) call(ctx context.Context, p Principal, id string, req rpc.Reque
 	}
 	out, err := s.rpc(ctx, t, opCall, req)
 	if err != nil {
+		if rpc.IsProcessOp(req.Op) && req.ReadOnly() {
+			return empty, problem(http.StatusBadGateway, "worker process response unavailable")
+		}
 		return empty, unknownOutcome("worker reply unavailable; tool outcome unknown, request was not replayed")
 	}
 	if out.Error != "" || out.Result == nil {
+		if out.Error == rpc.ErrActiveProcesses.Error() {
+			return empty, problem(http.StatusConflict, out.Error)
+		}
+		if rpc.IsProcessOp(req.Op) {
+			switch out.Error {
+			case rpc.ErrProcessNotFound.Error():
+				return empty, problem(404, out.Error)
+			case rpc.ErrProcessCapacity.Error():
+				return empty, problem(429, out.Error)
+			}
+			return empty, problem(409, out.Error)
+		}
 		if (req.Op == rpc.OpInstall || req.Op == rpc.OpExec) && out.State == taskstate.Running {
 			return empty, unknownOutcome("command outcome unknown; request was not replayed: " + out.Error)
 		}
@@ -308,8 +348,13 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request, p Principal) e
 		}
 		return problem(400, "could not read MCP request")
 	}
-	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
-		return tools.Server(func(ctx context.Context, req rpc.Request) (rpc.Result, error) { return s.call(ctx, p, t.ID, req) }, t.Spec.Workspace != "", t.ID)
+	h := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		call := func(ctx context.Context, req rpc.Request) (rpc.Result, error) { return s.call(ctx, p, t.ID, req) }
+		server := tools.Server(call, t.Spec.Workspace != "", t.ID)
+		if s.requireProcessSupport(r.Context(), t, rpc.OpProcessList) == nil {
+			tools.AddProcessTools(server, call)
+		}
+		return server
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: !stream, MaxRequestBodyBytes: rpc.MaxMessage})
 	h.ServeHTTP(w, r)
 	return nil

@@ -22,9 +22,12 @@ import (
 )
 
 const workspaceCommands = "workspace save|sync ID [--revision REV --resolve PATH ...]"
-const driverUsage = "likedocker sandbox [--driver container|microvm|native] create|run [--image REF | --template NAME] [--storage PROFILE] [--network none|egress] [--policy FILE] [-- COMMAND ...]\nlist | inspect ID | fork [--count N] ID | merge CHILD | start|stop|sync ID | rm [-f] ID | exec ID -- COMMAND | install ID PACKAGE... | put|get|mcp | workspace save|sync | doctor"
+const driverUsage = "likedocker sandbox [--driver container|microvm|native] create|run [--image REF | --template NAME] [--storage PROFILE] [--network none|egress] [--policy FILE] [-- COMMAND ...]\nup|down|status|build-template [Sandboxfile] | serve-local [--socket PATH] | mcp [--from Sandboxfile | ID]\nlist | inspect ID | fork [--count N] ID | merge CHILD | start|stop|sync ID | rm [-f] ID | exec ID -- COMMAND | install ID PACKAGE... | put|get | workspace save|sync | doctor\nlikedocker sandbox --server HTTPS_URL [--ca FILE] claim|release|fork|merge|ps|logs|preview|pause|resume|checkpoint|checkpoints|rewind|usage"
 
 func sandboxDispatch(ctx context.Context, args []string, opts local.Options, streams driver.JobIO) error {
+	if handled, err := remoteSandbox(ctx, args, streams); handled {
+		return err
+	}
 	name := ""
 	selected := false
 	rest := make([]string, 0, len(args))
@@ -75,9 +78,35 @@ func sandboxDispatch(ctx context.Context, args []string, opts local.Options, str
 		rest = rest[1:]
 	}
 	switch op {
+	case "up":
+		override := ""
+		if selected {
+			override = name
+		}
+		return sandboxUp(ctx, override, opts, rest, streams)
+	case "down":
+		return sandboxDown(ctx, opts, rest, streams)
+	case "status":
+		return sandboxStatus(ctx, opts, rest, streams)
+	case "build-template":
+		return sandboxBuildTemplate(rest, streams)
+	case "serve-local":
+		override := ""
+		if selected {
+			override = name
+		}
+		return sandboxServeLocal(ctx, override, opts, rest, streams)
+	case "mcp":
+		override := ""
+		if selected {
+			override = name
+		}
+		if handled, err := sandboxMCPFromFile(ctx, override, opts, rest, streams); handled {
+			return err
+		}
 	case "create", "run":
 		return sandboxWorkload(ctx, name, op, rest, opts, streams)
-	case "install", "fork", "merge", "list", "doctor", "inspect", "start", "stop", "sync", "rm", "exec", "mcp", "get", "put", "workspace":
+	case "install", "fork", "merge", "list", "doctor", "inspect", "start", "stop", "sync", "rm", "exec", "get", "put", "workspace":
 	default:
 		if strings.HasPrefix(op, "-") {
 			return sandboxWorkload(ctx, name, op, rest, opts, streams)

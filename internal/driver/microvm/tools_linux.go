@@ -2,6 +2,7 @@ package microvm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hejw/likedocker/internal/core/netutil"
+	"github.com/hejw/likedocker/internal/procman"
 	"github.com/hejw/likedocker/internal/rpc"
 	"github.com/hejw/likedocker/internal/snapshot"
 )
@@ -18,10 +20,15 @@ import (
 // Close cancels HTTP connections before their handlers finish. Track admitted
 // handlers so the supervisor can keep its writer lock until their disk I/O ends.
 type toolServer struct {
-	server *http.Server
-	mu     sync.Mutex
-	closed bool
-	active sync.WaitGroup
+	completionIDs   []string
+	server          *http.Server
+	mu              sync.Mutex
+	closed          bool
+	active          sync.WaitGroup
+	cancel          context.CancelFunc
+	cachedProcesses int
+	usedProcesses   bool
+	completions     map[string]*cacheCompletion
 }
 
 func (t *toolServer) admit() bool {
@@ -56,6 +63,9 @@ func (t *toolServer) httpHandler(next http.Handler) http.Handler {
 func (t *toolServer) stopAccepting() {
 	t.mu.Lock()
 	t.closed = true
+	if t.cancel != nil {
+		t.cancel()
+	}
 	t.mu.Unlock()
 }
 
@@ -103,7 +113,8 @@ func (s *supervisor) listenTools(revisions snapshot.Backend) (*toolServer, error
 	if err != nil {
 		return nil, err
 	}
-	tools := &toolServer{}
+	lifetime, cancel := context.WithCancel(context.Background())
+	tools := &toolServer{cancel: cancel}
 	var stage http.Handler
 	if s.task.Spec != nil && s.task.Spec.Mode == "job" {
 		stage = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -132,8 +143,30 @@ func (s *supervisor) listenTools(revisions snapshot.Backend) (*toolServer, error
 		})
 	}
 	base := s.toolHandler(revisions, hasCaches)
+	if hasCaches {
+		tools.completions = make(map[string]*cacheCompletion)
+		next := base
+		base = func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+			if r.Op == rpc.OpProcessStart {
+				return s.startCachedProcess(ctx, lifetime, tools, r)
+			}
+			result, err := next(ctx, r)
+			if err == nil {
+				err = tools.cacheResult(r, &result)
+			}
+			return result, err
+		}
+	}
 	taskDir := s.store.task(s.task.ID)
 	observed := func(ctx context.Context, r rpc.Request) (rpc.Result, error) {
+		if rpc.IsProcessOp(r.Op) && s.task.Spec != nil && s.task.Spec.Mode == "job" {
+			return rpc.Result{}, rpc.ErrUnknownTool
+		}
+		if r.Op == rpc.OpProcessStart {
+			tools.mu.Lock()
+			tools.usedProcesses = true
+			tools.mu.Unlock()
+		}
 		switch r.Op {
 		case rpc.OpLog, rpc.OpLogs:
 			return rpc.ExecutionLogs(taskDir, r)
@@ -169,6 +202,9 @@ func (s *supervisor) prepareWorkspace(ctx context.Context) (snapshot.Backend, er
 	}
 	if err = revisions.CheckConditions(ctx); err != nil {
 		return nil, err
+	}
+	if s.machine.restore != nil {
+		return revisions, nil
 	}
 	guest := s.machine.guest
 	state, err := guest.Call(ctx, rpc.Request{Op: rpc.OpWorkspacePrepare})
@@ -222,6 +258,19 @@ func (s *supervisor) toolHandler(revisions snapshot.Backend, hasCaches bool) rpc
 		if err := r.ValidateTool(); err != nil {
 			return rpc.Result{}, err
 		}
+		if rpc.IsProcessOp(r.Op) {
+			if r.Op == rpc.OpProcessStart {
+				if err := s.processSpec(&r); err != nil {
+					return rpc.Result{}, err
+				}
+			}
+			return guest.Call(ctx, r)
+		}
+		if r.IsWorkspace() {
+			if err := s.ensureProcessesIdle(ctx); err != nil {
+				return rpc.Result{}, err
+			}
+		}
 		if (managed || hasCaches) && !r.ReadOnly() {
 			if err := s.machine.lockMutation(ctx); err != nil {
 				return rpc.Result{}, err
@@ -241,17 +290,201 @@ func (s *supervisor) toolHandler(revisions snapshot.Backend, hasCaches bool) rpc
 			defer calls.RUnlock()
 		}
 		if r.Op == rpc.OpExec {
-			if s.task.Spec != nil {
-				r.Env = append(append([]string(nil), s.task.Spec.Env...), r.Env...)
-				if r.WorkingDir == "" {
-					r.WorkingDir = s.task.Spec.WorkingDir
-				}
-				if err := s.task.Spec.Policy.CheckEnv(r.Env); err != nil {
-					return rpc.Result{}, err
-				}
+			if err := s.processSpec(&r); err != nil {
+				return rpc.Result{}, err
 			}
 			return s.withCaches(ctx, func(ctx context.Context) (rpc.Result, error) { return guest.Call(ctx, r) })
 		}
 		return guest.Call(ctx, r)
 	}
+}
+
+// processSpec applies the immutable session settings to all workload starts.
+func (s *supervisor) processSpec(r *rpc.Request) error {
+	if spec := s.task.Spec; spec != nil {
+		r.Env = append(append([]string(nil), spec.Env...), r.Env...)
+		if r.WorkingDir == "" {
+			r.WorkingDir = spec.WorkingDir
+		}
+		return spec.Policy.CheckEnv(r.Env)
+	}
+	return nil
+}
+
+// Retain checkout ownership once a handle has been returned. Control requests
+// bypass the mutation lock so a caller can stop a process that holds a lease.
+func (s *supervisor) startCachedProcess(ctx, lifetime context.Context, tools *toolServer, r rpc.Request) (rpc.Result, error) {
+	if err := r.ValidateTool(); err != nil {
+		return rpc.Result{}, err
+	}
+	if err := s.processSpec(&r); err != nil {
+		return rpc.Result{}, err
+	}
+	tools.mu.Lock()
+	if tools.closed {
+		tools.mu.Unlock()
+		return rpc.Result{}, errors.New("task is stopping")
+	}
+	tools.cachedProcesses++
+	tools.active.Add(1)
+	tools.mu.Unlock()
+	type reply struct {
+		res rpc.Result
+		err error
+	}
+	started := make(chan reply, 1)
+	work, stop := context.WithCancel(lifetime)
+	detach := context.AfterFunc(ctx, stop)
+	go func() {
+		defer tools.active.Done()
+		defer func() {
+			tools.mu.Lock()
+			tools.cachedProcesses--
+			tools.mu.Unlock()
+		}()
+		defer stop()
+		defer detach()
+		if err := s.machine.lockMutation(work); err != nil {
+			started <- reply{err: err}
+			return
+		}
+		defer s.machine.unlockMutation()
+		var completion *cacheCompletion
+		_, err := s.withCaches(work, func(c context.Context) (rpc.Result, error) {
+			res, err := s.machine.guest.Call(c, r)
+			if err != nil {
+				return rpc.Result{}, err
+			}
+			var p rpc.ProcessInfo
+			if err = json.Unmarshal(res.Data, &p); err != nil {
+				return rpc.Result{}, err
+			}
+			detach()
+			completion = &cacheCompletion{}
+			tools.mu.Lock()
+			if len(tools.completionIDs) == procman.MaxHandles {
+				delete(tools.completions, tools.completionIDs[0])
+				tools.completionIDs = tools.completionIDs[1:]
+			}
+			tools.completionIDs = append(tools.completionIDs, p.ID)
+			tools.completions[p.ID] = completion
+			tools.mu.Unlock()
+			started <- reply{res: res}
+			tick := time.NewTicker(75 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-work.Done():
+					kill, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_, _ = s.machine.guest.Call(kill, rpc.Request{Op: rpc.OpProcessSignal, ProcessID: p.ID, Signal: "KILL"})
+					cancel()
+					return rpc.Result{}, work.Err()
+				case <-tick.C:
+					result, err := s.machine.guest.Call(c, rpc.Request{Op: rpc.OpProcessList})
+					if err != nil {
+						return rpc.Result{}, err
+					}
+					var handles []rpc.ProcessInfo
+					if err = json.Unmarshal(result.Data, &handles); err != nil {
+						return rpc.Result{}, err
+					}
+					for _, h := range handles {
+						if h.ID == p.ID && h.ExitCode != nil {
+							return rpc.Result{ExitCode: *h.ExitCode}, nil
+						}
+					}
+				}
+			}
+		})
+		if completion == nil {
+			started <- reply{err: err}
+			return
+		}
+		tools.mu.Lock()
+		completion.done = true
+		completion.err = err
+		tools.mu.Unlock()
+	}()
+	select {
+	case out := <-started:
+		return out.res, out.err
+	case <-ctx.Done():
+		return rpc.Result{}, ctx.Err()
+	case <-lifetime.Done():
+		return rpc.Result{}, lifetime.Err()
+	}
+}
+
+// Expose the exit only after the host has published or discarded the checkout.
+type cacheCompletion struct {
+	done bool
+	err  error
+}
+
+func (t *toolServer) cacheResult(r rpc.Request, result *rpc.Result) error {
+	if r.Op != rpc.OpProcessList && r.Op != rpc.OpProcessRead {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	override := func(p *rpc.ProcessInfo) {
+		if c := t.completions[p.ID]; c != nil {
+			if !c.done {
+				p.State = "running"
+				p.ExitCode = nil
+				p.Signal = ""
+			} else if c.err != nil {
+				p.Error = c.err.Error()
+				if p.ExitCode == nil || *p.ExitCode == 0 {
+					code := 1
+					p.ExitCode = &code
+				}
+				p.State = "exited"
+			}
+		}
+	}
+	var err error
+	if r.Op == rpc.OpProcessRead {
+		var page rpc.ProcessPage
+		if err = json.Unmarshal(result.Data, &page); err != nil {
+			return err
+		}
+		override(&page.Info)
+		result.Data, err = json.Marshal(page)
+	} else {
+		var handles []rpc.ProcessInfo
+		if err = json.Unmarshal(result.Data, &handles); err != nil {
+			return err
+		}
+		for i := range handles {
+			override(&handles[i])
+		}
+		result.Data, err = json.Marshal(handles)
+	}
+	return err
+}
+
+func (t *toolServer) retireProcesses(ctx context.Context, guest *rpc.Client) error {
+	t.mu.Lock()
+	used := t.usedProcesses
+	t.mu.Unlock()
+	if !used {
+		return nil
+	}
+	_, err := guest.Call(ctx, rpc.Request{Op: rpc.OpProcessReset})
+	if errors.Is(err, rpc.ErrUnknownTool) {
+		return nil
+	}
+	return err
+}
+
+func (s *supervisor) ensureProcessesIdle(ctx context.Context) error {
+	res, err := s.machine.guest.Call(ctx, rpc.Request{Op: rpc.OpProcessList})
+	if errors.Is(err, rpc.ErrUnknownTool) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return rpc.CheckIdleProcesses(res)
 }

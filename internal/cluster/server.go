@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/hejw/likedocker/internal/tracecontext"
 	"log"
 	"net/http"
 	"reflect"
@@ -16,10 +17,12 @@ import (
 
 	"github.com/hejw/likedocker/internal/core/keylock"
 	"github.com/hejw/likedocker/internal/core/taskstate"
+	"github.com/hejw/likedocker/internal/preview"
 	"github.com/hejw/likedocker/internal/rpc"
 )
 
 type server struct {
+	preview      *preview.Gateway
 	wake         chan struct{}
 	nextDeadline func(context.Context) (time.Duration, error)
 	reportsMu    sync.Mutex
@@ -33,7 +36,7 @@ type server struct {
 	locks        keylock.Gates
 }
 
-func RunServer(ctx context.Context, cfg ServerConfig, db *sql.DB) error {
+func RunServer(ctx context.Context, cfg ServerConfig, db *sql.DB, databaseURL ...string) error {
 	if cfg.Listen == "" || len(cfg.Workers) == 0 || len(cfg.Credentials)+len(cfg.IdentityProxies) == 0 {
 		return errors.New("server requires a listen address, workers and an identity mapping")
 	}
@@ -76,6 +79,12 @@ func RunServer(ctx context.Context, cfg ServerConfig, db *sql.DB) error {
 	}
 	t.ClientAuth = tls.VerifyClientCertIfGiven
 	s := &server{wake: make(chan struct{}, 1), health: db.PingContext, cfg: cfg, clients: map[string]*http.Client{}}
+	if cfg.Preview != nil {
+		s.preview, err = preview.Open(*cfg.Preview)
+		if err != nil {
+			return err
+		}
+	}
 	storage := store{changed: s.notify, db: db, limits: *l}
 	for id, addr := range cfg.Workers {
 		if !endpoint(addr) || !validWorker(id) {
@@ -89,24 +98,26 @@ func RunServer(ctx context.Context, cfg ServerConfig, db *sql.DB) error {
 	s.store = storage
 	s.nextDeadline = storage.nextDeadline
 	db.SetMaxOpenConns(24)
-	conn, err := leader(ctx, db)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if _, err = db.ExecContext(ctx, schema); err != nil {
-		return err
-	}
-	if err = s.configurePools(ctx, storage); err != nil {
+	if err := initializeSchema(ctx, db); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	finished := make(chan error, 1)
-	go func() { err := s.loop(ctx, conn.PingContext); finished <- err; cancel() }()
-	err = serve(ctx, cfg.Listen, t, s.routes())
+	if len(databaseURL) > 0 {
+		if err := s.listenChanges(ctx, db, databaseURL[0]); err != nil {
+			return err
+		}
+	}
+	var election leadership
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		election.run(ctx, db, s)
+	}()
+	err = serve(ctx, cfg.Listen, t, election.handler(s.routes()))
 	cancel()
-	return errors.Join(err, <-finished)
+	<-finished
+	return err
 }
 
 func (s *server) notify() {
@@ -246,6 +257,11 @@ func (s *server) rpc(ctx context.Context, t Task, op string, req rpc.Request) (o
 	ctx, stop := context.WithTimeout(ctx, (rpc.MaxTimeout+180)*time.Second)
 	defer stop()
 	var out observation
+	if tracecontext.Value(ctx) == "" {
+		ctx = tracecontext.With(ctx, t.traceparent)
+	}
+	ctx, end := tracecontext.Start(ctx, "control."+op)
+	defer end()
 	err := post(ctx, c, s.cfg.Workers[t.Node]+"/internal/command", command{Op: op, Task: t, Tool: req}, &out)
 	return out, err
 }
@@ -256,6 +272,13 @@ func (s *server) reconcile(ctx context.Context, id string) error {
 		return err
 	}
 	switch t.State {
+	case taskstate.Pausing, taskstate.Resuming:
+		return s.reconcileMemory(ctx, t)
+	case taskstate.Paused:
+		if t.Deleting {
+			return s.store.transition(ctx, t, taskstate.Removing, "")
+		}
+		return nil
 	case forkState:
 		return s.reconcileFork(ctx, t)
 	case taskstate.Failed:
@@ -285,6 +308,9 @@ func (s *server) reconcile(ctx context.Context, id string) error {
 	case taskstate.Recovery:
 		return s.reconcileRecovery(ctx, t)
 	case taskstate.Executing:
+		if t.JobReceipt {
+			return s.collectJob(ctx, t)
+		}
 		// The process holding the per-task gate handles normal completion. Seeing
 		// this phase here means it stopped before persisting the result.
 		return s.unknownJob(ctx, t)
@@ -354,12 +380,31 @@ func (s *server) unknownJob(ctx context.Context, t Task) error {
 }
 
 func (s *server) executeJob(ctx context.Context, t Task) error {
+	offer, err := s.taskOffer(ctx, t)
+	if err != nil {
+		return err
+	}
+	t.JobReceipt = offer.JobReceipts
 	if err := s.store.transition(ctx, t, taskstate.Executing, ""); err != nil {
 		return err
 	}
 	t.State = taskstate.Executing
-	o, err := s.rpc(ctx, t, opCall, rpc.Request{Op: rpc.OpExec, Args: t.Spec.Args, Timeout: t.Spec.Timeout})
+	return s.collectJob(ctx, t)
+}
+
+func (s *server) collectJob(ctx context.Context, t Task) error {
+	op := opCall
+	if t.JobReceipt {
+		op = opJob
+	}
+	o, err := s.rpc(ctx, t, op, rpc.Request{Op: rpc.OpExec, Args: t.Spec.Args, Timeout: t.Spec.Timeout})
 	if err != nil || o.Result == nil {
+		if t.JobReceipt {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("awaiting worker job receipt: %s", o.Error)
+		}
 		// Both transport errors and a guest losing its reply can follow command execution.
 		return s.unknownJob(ctx, t)
 	}
@@ -427,6 +472,12 @@ func (s *server) reconcileRunning(ctx context.Context, t Task) error {
 	switch o.State {
 	case taskstate.Running:
 		return nil
+	case taskstate.Paused:
+		t.Provisioned = true
+		if t.Deleting {
+			return s.store.transition(ctx, t, taskstate.Removing, t.Failure)
+		}
+		return s.store.transition(ctx, t, taskstate.Paused, "")
 	case taskstate.Stopped:
 		t.Provisioned = true
 		return s.stopped(ctx, t, o.Error)
@@ -454,6 +505,12 @@ func (s *server) reconcileRecovery(ctx context.Context, t Task) error {
 			return s.store.transition(ctx, t, taskstate.Stopping, t.Failure)
 		}
 		return s.store.transition(ctx, t, taskstate.Running, "")
+	case taskstate.Paused:
+		t.Provisioned = true
+		if t.Deleting || t.RecoveryFrom == taskstate.Removing {
+			return s.store.transition(ctx, t, taskstate.Removing, t.Failure)
+		}
+		return s.store.transition(ctx, t, taskstate.Paused, "")
 	case taskstate.Stopped:
 		t.Provisioned = true
 		return s.stopped(ctx, t, o.Error)

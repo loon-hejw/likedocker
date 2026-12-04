@@ -67,14 +67,26 @@ func mountContainerFilesystems() error {
 // devices and fd symlinks. Must run post-pivot_root (so /dev is the container's)
 // with /proc mounted (for the fd symlinks). The container runs as real root
 // (sudo) so CAP_MKNOD is available. An already-existing node is tolerated.
-func makeDevNodes() error {
+func makeDevNodes() error { return installDevNodes(nil) }
+func installDevNodes(devices []*os.File) error {
 	if err := os.MkdirAll("/dev", 0755); err != nil {
 		return fmt.Errorf("mkdir /dev: %w", err)
 	}
 	old := unix.Umask(0)
 	defer unix.Umask(old)
 	mode := uint32(unix.S_IFCHR | 0o666)
-	for _, d := range standardDevNodes {
+	for i, d := range standardDevNodes {
+		if len(devices) > 0 {
+			f, e := os.OpenFile(d.path, os.O_CREATE|os.O_EXCL, 0600)
+			if e != nil {
+				return e
+			}
+			f.Close()
+			if e = unix.Mount(fmt.Sprintf("/proc/self/fd/%d", devices[i].Fd()), d.path, "", unix.MS_BIND, ""); e != nil {
+				return e
+			}
+			continue
+		}
 		dev := int(unix.Mkdev(d.major, d.minor))
 		if err := unix.Mknod(d.path, mode, dev); err != nil {
 			if errors.Is(err, unix.EEXIST) {

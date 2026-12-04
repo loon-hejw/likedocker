@@ -22,6 +22,8 @@ import (
 )
 
 type Task struct {
+	Checkpoint      string         `json:"memory_checkpoint,omitempty"`
+	ResumeMode      string         `json:"resume_mode,omitempty"`
 	Binding         bool           `json:"binding,omitempty"`
 	ForkParent      string         `json:"fork_parent,omitempty"`
 	Spec            *driver.Spec   `json:"workload,omitempty"`
@@ -131,7 +133,7 @@ func (s *Store) claim(id string) (Task, *os.File, error) {
 	return s.claimWriter(id, false)
 }
 
-func (s *Store) claimWriter(id string, starting bool) (Task, *os.File, error) {
+func (s *Store) claimWriter(id string, starting bool, allowed ...string) (Task, *os.File, error) {
 	var t Task
 	f, err := os.OpenFile(filepath.Join(s.task(id), "writer.lock"), os.O_RDWR, 0)
 	if err != nil {
@@ -145,7 +147,10 @@ func (s *Store) claimWriter(id string, starting bool) (Task, *os.File, error) {
 	if err == nil && t.Binding && !starting {
 		err = errors.New("consumed warm member requires retirement")
 	}
-	if err == nil && t.State != taskstate.Stopped {
+	if len(allowed) == 0 {
+		allowed = []string{taskstate.Stopped}
+	}
+	if err == nil && !slices.Contains(allowed, t.State) {
 		err = fmt.Errorf("task is %s on %s: %s", t.State, t.Host, t.Failure)
 	}
 	if err != nil {
@@ -171,6 +176,8 @@ func (s *Store) finish(t Task, disk *os.File, outcome error) error {
 	}
 	if outcome != nil {
 		t.State, t.Failure = taskstate.Faulted, outcome.Error()
+	} else if t.State == taskstate.Paused {
+		t.Host, t.Failure = "", ""
 	} else {
 		t.State, t.Host, t.Failure = taskstate.Stopped, "", ""
 	}
@@ -275,11 +282,14 @@ func (c Config) Remove(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	_, lock, err := s.claim(id)
+	_, lock, err := s.claimWriter(id, false, taskstate.Stopped, taskstate.Paused)
 	if err != nil {
 		return errors.Join(err, branch.Close())
 	}
-	return s.retire(ctx, id, lock, branch)
+	if err := s.retire(ctx, id, lock, branch); err != nil {
+		return err
+	}
+	return os.RemoveAll(filepath.Join(c.VM.JailBase, ".checkpoints", id))
 }
 
 // retire drops the public name under the writer lease, then closes the lease
@@ -305,7 +315,13 @@ func (c Config) FinishRemoval(ctx context.Context, profile, id string) error {
 		return err
 	}
 	defer s.Close()
-	return s.finishRemoval(ctx, id)
+	if err := s.finishRemoval(ctx, id); err != nil {
+		return err
+	}
+	if _, err := os.Stat(s.task(id)); errors.Is(err, os.ErrNotExist) {
+		return os.RemoveAll(filepath.Join(c.VM.JailBase, ".checkpoints", id))
+	}
+	return nil
 }
 
 func (s *Store) finishRemoval(ctx context.Context, id string) error {

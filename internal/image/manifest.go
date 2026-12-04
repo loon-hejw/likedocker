@@ -1,12 +1,14 @@
 package image
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hejw/likedocker/internal/core/filetree"
@@ -16,18 +18,19 @@ import (
 // ImageManifest is likedocker's own per-image record (not an OCI manifest).
 // Layers are diffIDs ordered bottom (base) to top.
 type ImageManifest struct {
-	ManifestDigest string    `json:"manifest_digest,omitempty"`
-	Name           string    `json:"name"`
-	Tag            string    `json:"tag"`
-	Digest         string    `json:"digest,omitempty"`
-	Registry       string    `json:"registry"`
-	Platform       string    `json:"platform"`
-	Env            []string  `json:"env,omitempty"`
-	Entrypoint     []string  `json:"entrypoint,omitempty"`
-	Cmd            []string  `json:"cmd,omitempty"`
-	WorkingDir     string    `json:"working_dir,omitempty"`
-	Layers         []string  `json:"layers"`
-	PulledAt       time.Time `json:"pulled_at"`
+	RawConfig      json.RawMessage `json:"oci_config,omitempty"`
+	ManifestDigest string          `json:"manifest_digest,omitempty"`
+	Name           string          `json:"name"`
+	Tag            string          `json:"tag"`
+	Digest         string          `json:"digest,omitempty"`
+	Registry       string          `json:"registry"`
+	Platform       string          `json:"platform"`
+	Env            []string        `json:"env,omitempty"`
+	Entrypoint     []string        `json:"entrypoint,omitempty"`
+	Cmd            []string        `json:"cmd,omitempty"`
+	WorkingDir     string          `json:"working_dir,omitempty"`
+	Layers         []string        `json:"layers"`
+	PulledAt       time.Time       `json:"pulled_at"`
 }
 
 func (m ImageManifest) reference() (Reference, error) {
@@ -194,6 +197,10 @@ func (s *Store) PruneLayers() (removed []string, freed int64, err error) {
 		return nil, 0, err
 	}
 
+	pinned, err := s.pinnedRoots(inUse)
+	if err != nil {
+		return nil, 0, err
+	}
 	layersDir := filepath.Join(s.Root, "layers", "sha256")
 	entries, rerr := os.ReadDir(layersDir)
 	if rerr != nil && !os.IsNotExist(rerr) {
@@ -214,9 +221,20 @@ func (s *Store) PruneLayers() (removed []string, freed int64, err error) {
 		removed = append(removed, e.Name())
 		freed += size
 	}
-	pinned, err := s.pinnedRoots()
-	if err != nil {
+	nativeDir := filepath.Join(s.Root, "layers", "overlay-v1")
+	native, err := os.ReadDir(nativeDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return removed, freed, err
+	}
+	for _, e := range native {
+		if !e.IsDir() || !digestPattern.MatchString("sha256:"+e.Name()) || inUse[e.Name()] {
+			continue
+		}
+		n, err := removeImageEntry(filepath.Join(nativeDir, e.Name()))
+		if err != nil {
+			return removed, freed, err
+		}
+		freed += n
 	}
 	for key := range views {
 		pinned[key] = true
@@ -247,6 +265,9 @@ func layerHex(diffID string) string {
 // The caller holds the exclusive layers lock and has verified the entry is unused.
 func removeImageEntry(dir string) (int64, error) {
 	var total int64
+	// The native layer and portable payload can share data, as can entries
+	// within a layer. Count an inode when this removal unlinks its last name.
+	links := map[[2]uint64]uint64{}
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -258,6 +279,14 @@ func removeImageEntry(dir string) (int64, error) {
 		info, ierr := d.Info()
 		if ierr != nil {
 			return ierr
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		if st.Nlink > 1 {
+			key := [2]uint64{uint64(st.Dev), uint64(st.Ino)}
+			links[key]++
+			if links[key] < uint64(st.Nlink) {
+				return nil
+			}
 		}
 		total += info.Size()
 		return nil

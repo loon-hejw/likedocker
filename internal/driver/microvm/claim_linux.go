@@ -115,6 +115,10 @@ func (s *supervisor) bindTools(req bindingRequest, old *toolServer, stops <-chan
 			return
 		}
 		old.close()
+		if err := old.retireProcesses(ctx, s.machine.guest); err != nil {
+			ready <- imported{err: err}
+			return
+		}
 		revisions, err := target.prepareWorkspace(ctx)
 		ready <- imported{revisions, err}
 	}()

@@ -29,12 +29,15 @@ func ApplyPolicy(s *Spec) error {
 		if s.Mode == ModeJob {
 			alias = s.WorkingDir
 		}
-		if err := p.ValidateMasks(s.WritableRoot || bootRoot, alias, writableDirs); err != nil {
+		if err := p.ValidateMasks(s.WritableRoot || bootRoot || s.Mode == ModeService, alias, writableDirs); err != nil {
 			return err
 		}
 	}
-	if s.Mode == ModeService || s.Privileged || s.Network == NetBridge {
-		return errors.New("sandbox policy requires an isolated session or job")
+	if s.Privileged || s.Network == NetBridge || len(s.Ports) != 0 {
+		return errors.New("policy requires an isolated workload with none or egress networking")
+	}
+	if s.Mode == ModeService && (p.DiskGiB > 0 || p.TimeoutSeconds > 0 || p.MaxOutputBytes > 0) {
+		return errors.New("classic services cannot enforce policy disk_gib, timeout_seconds or max_output_bytes")
 	}
 	if err := p.CheckEnv(s.Env); err != nil {
 		return err

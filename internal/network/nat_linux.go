@@ -1,6 +1,7 @@
 package network
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -10,11 +11,17 @@ import (
 // `iptables -C <rule>` checks; if absent, `iptables -A <rule>` appends.
 func iptablesEnsure(args []string) error {
 	check := withVerb("-C", args)
-	if err := exec.Command("iptables", check...).Run(); err == nil {
+	out, err := exec.Command("iptables", check...).CombinedOutput()
+	if err == nil {
 		return nil // already present
 	}
+	// A missing rule returns 1. A lock timeout is a resource error (4).
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		return fmt.Errorf("iptables -C %v: %w (%s)", args, err, strings.TrimSpace(string(out)))
+	}
 	add := withVerb("-A", args)
-	out, err := exec.Command("iptables", add...).CombinedOutput()
+	out, err = exec.Command("iptables", add...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("iptables -A %v: %w (%s)", args, err, strings.TrimSpace(string(out)))
 	}

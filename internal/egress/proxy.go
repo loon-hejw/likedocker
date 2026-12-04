@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hejw/likedocker/internal/core/netutil"
+	"github.com/hejw/likedocker/internal/policy"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
@@ -64,6 +65,9 @@ func (s *Server) Close() error {
 
 type Policy struct {
 	Allowed        []string
+	HTTPRules      []policy.HTTPRule
+	Audit          func(AuditEvent)
+	Provider       CredentialProvider
 	broker         *broker
 	Lookup         func(context.Context, string, string) ([]netip.Addr, error)
 	InterfaceAddrs func() ([]net.Addr, error)

@@ -12,7 +12,9 @@ import (
 
 	"github.com/hejw/likedocker/internal/core/netutil"
 	"github.com/hejw/likedocker/internal/core/safefs"
+	"github.com/hejw/likedocker/internal/image"
 	"github.com/hejw/likedocker/internal/policy"
+	"github.com/hejw/likedocker/internal/procman"
 	"golang.org/x/sys/unix"
 )
 
@@ -37,9 +39,28 @@ func Init() error {
 	if err := loopback(); err != nil {
 		return fmt.Errorf("enable private loopback: %w", err)
 	}
+	var helper *os.File
+	if c.Resident {
+		var err error
+		helper, err = openProcessHelper()
+		if err != nil {
+			return err
+		}
+		defer helper.Close()
+	}
 	if err := c.rootfs(); err != nil {
 		return fmt.Errorf("prepare sandbox root: %w", err)
 	}
+	if c.Resident {
+		return serveProcesses(c, helper)
+	}
+	if err := c.maskWorkload(); err != nil {
+		return err
+	}
+	return enterWorkload(c)
+}
+
+func (c Config) maskWorkload() error {
 	if err := policy.MaskProc(); err != nil {
 		return err
 	}
@@ -54,7 +75,15 @@ func Init() error {
 	if err := policy.MaskReadPaths(c.DenyRead, c.WorkspaceTarget); err != nil {
 		return err
 	}
-	if err := policy.DropPrivileges(); err != nil {
+	return nil
+}
+
+func enterWorkload(c Config) error {
+	drop := policy.DropPrivileges
+	if c.Resident {
+		drop = policy.DropProcessPrivileges
+	}
+	if err := drop(); err != nil {
 		return fmt.Errorf("drop sandbox privileges: %w", err)
 	}
 	if c.StackLandlock && LandlockABI() >= 3 {
@@ -78,6 +107,15 @@ func Init() error {
 	if c.Probe {
 		return os.WriteFile("isolation-proof", []byte("ok"), 0600)
 	}
+	var ready *os.File
+	if c.ProcessHandle {
+		var err error
+		ready, err = procman.InitReadyFile()
+		if err != nil {
+			return err
+		}
+		defer ready.Close()
+	}
 	os.Clearenv()
 	for _, e := range c.Env {
 		k, v, ok := strings.Cut(e, "=")
@@ -88,7 +126,7 @@ func Init() error {
 			return err
 		}
 	}
-	if c.ProxySocket != "" {
+	if c.ProxySocket != "" && !c.Resident {
 		args := []string{"/run/likedocker-proxy"}
 		c.Args = append(args, c.Args...)
 	}
@@ -98,6 +136,9 @@ func Init() error {
 	path, err := exec.LookPath(c.Args[0])
 	if err != nil {
 		return err
+	}
+	if c.ProcessHandle {
+		return procman.RunAsInit(path, c.Args, os.Environ(), ready)
 	}
 	return unix.Exec(path, c.Args, os.Environ())
 }
@@ -141,7 +182,13 @@ func (c Config) rootfs() error {
 				}
 			}
 		}
-		if err := mountOverlay(c.ImageRoot, layer, root); err != nil {
+		var err error
+		if len(c.ImageLayers) != 0 {
+			err = image.MountLowers(c.ImageLayers, filepath.Join(layer, "upper"), filepath.Join(layer, "work"), root, nil, true)
+		} else {
+			err = mountOverlay(c.ImageRoot, layer, root)
+		}
+		if err != nil {
 			return err
 		}
 	} else {
@@ -181,6 +228,26 @@ func (c Config) rootfs() error {
 			return err
 		}
 	}
+	if c.Resident {
+		if err := bind(root, c.WorkspaceParent, workspaceSource, false); err != nil {
+			return err
+		}
+		pts, err := mountPoint(root, "/dev/pts", true)
+		if err != nil {
+			return err
+		}
+		if err = unix.Mount("devpts", pts, "devpts", unix.MS_NOSUID|unix.MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620,gid=1000"); err != nil {
+			return err
+		}
+		if err = os.Symlink("pts/ptmx", filepath.Join(root, "dev/ptmx")); err != nil {
+			return err
+		}
+		for _, m := range c.ProcessCaches {
+			if _, err := mountPoint(root, m.Target(), true); err != nil {
+				return err
+			}
+		}
+	}
 	for i, name := range []string{"stdin", "stdout", "stderr"} {
 		if err := os.Symlink(fmt.Sprintf("/proc/self/fd/%d", i), filepath.Join(root, "dev", name)); err != nil {
 			return err
@@ -217,7 +284,19 @@ func (c Config) rootfs() error {
 		return errors.New("workspace changed before bind")
 	}
 	workspaceFD := fmt.Sprintf("/proc/self/fd/%d", pinned.Fd())
-	for _, m := range [][2]string{{workspaceFD, "/workspace"}, {c.Home, "/home/sandbox"}, {c.Temp, "/tmp"}} {
+	workspaceMount := func(target string) error {
+		// A resident launch binds the current workspace in each workload's
+		// private namespace, after any exchange of the session's draft.
+		if c.Resident {
+			_, err := mountPoint(root, target, true)
+			return err
+		}
+		return bind(root, workspaceFD, target, false)
+	}
+	if err := workspaceMount("/workspace"); err != nil {
+		return err
+	}
+	for _, m := range [][2]string{{c.Home, "/home/sandbox"}, {c.Temp, "/tmp"}} {
 		if err := bind(root, m[0], m[1], false); err != nil {
 			return err
 		}
@@ -228,7 +307,7 @@ func (c Config) rootfs() error {
 		}
 	}
 	if c.WorkspaceTarget != "" && c.WorkspaceTarget != "/workspace" {
-		if err := bind(root, workspaceFD, c.WorkspaceTarget, false); err != nil {
+		if err := workspaceMount(c.WorkspaceTarget); err != nil {
 			return err
 		}
 	}

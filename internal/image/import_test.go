@@ -3,8 +3,12 @@ package image
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -184,5 +188,102 @@ func TestExtractRequiresRegularDestination(t *testing.T) {
 	got, err := os.ReadFile(file)
 	if err != nil || string(got) != "original" {
 		t.Fatalf("original file %q: %v", got, err)
+	}
+}
+
+func TestLayerUncompressedByteLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rootfs.tar")
+	writeTestTar(t, path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, make([]byte, 512)...) // Padding after the tar end marker is part of the DiffID.
+	store := NewStore(t.TempDir())
+	t.Setenv("LIKEDOCKER_IMAGE_LAYER_MAX_BYTES", strconv.Itoa(len(data)))
+	want := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	if id, err := store.StoreLayer(bytes.NewReader(data)); err != nil || id != want {
+		t.Fatalf("exact fit: got %q, %v; want %s", id, err, want)
+	}
+	if _, err := store.StoreLayer(bytes.NewReader(append(data, 0))); err == nil || !strings.Contains(err.Error(), "uncompressed bytes") {
+		t.Fatalf("extra padding: %v", err)
+	}
+	t.Setenv("LIKEDOCKER_IMAGE_LAYER_MAX_BYTES", "511")
+	if err := ExtractTar(bytes.NewReader(data), t.TempDir()); err == nil || !strings.Contains(err.Error(), "uncompressed bytes") {
+		t.Fatalf("partial header at byte limit: %v", err)
+	}
+}
+
+func TestLayerEntryLimits(t *testing.T) {
+	t.Setenv("LIKEDOCKER_IMAGE_LAYER_MAX_ENTRIES", "2")
+	for _, tc := range []struct {
+		name    string
+		headers []tar.Header
+		wantErr string
+	}{
+		{"shared parent", []tar.Header{{Name: "dir/a"}, {Name: "dir/", Typeflag: tar.TypeDir}}, ""},
+		{"implicit directories", []tar.Header{{Name: "dir/sub/a"}}, "filesystem paths"},
+		{"duplicate members", []tar.Header{{Name: "a"}, {Name: "a"}, {Name: "a"}}, "tar entries"},
+		{"skipped members", []tar.Header{{Name: "unused/sub/fifo", Typeflag: tar.TypeFifo}, {Name: "a"}, {Name: "b"}}, "tar entries"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var data bytes.Buffer
+			tw := tar.NewWriter(&data)
+			for _, h := range tc.headers {
+				h.Mode = 0700
+				if err := tw.WriteHeader(&h); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			err := ExtractTar(&data, t.TempDir())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want %s error, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestLayerLogicalFileBytes(t *testing.T) {
+	var data bytes.Buffer
+	tw := tar.NewWriter(&data)
+	for _, name := range []string{"first", "second"} {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Size: 3, Mode: 0600}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte("abc")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	// Exercise the file-size budget independently of the tar headers and padding.
+	err := unpackLayerEntries(tar.NewReader(&data), dir, nil, 5, 2)
+	if err == nil || !strings.Contains(err.Error(), "logical file bytes") {
+		t.Fatalf("cumulative size: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "second")); !os.IsNotExist(err) {
+		t.Fatalf("over-budget file was opened: %v", err)
+	}
+}
+
+func TestLayerLimitsRejectInvalidConfiguration(t *testing.T) {
+	for _, key := range []string{"LIKEDOCKER_IMAGE_LAYER_MAX_BYTES", "LIKEDOCKER_IMAGE_LAYER_MAX_ENTRIES"} {
+		for _, value := range []string{"0", "-1", "invalid"} {
+			t.Run(key+"/"+value, func(t *testing.T) {
+				t.Setenv(key, value)
+				if err := ExtractTar(bytes.NewReader(nil), t.TempDir()); err == nil || !strings.Contains(err.Error(), key) {
+					t.Fatalf("invalid configuration: %v", err)
+				}
+			})
+		}
 	}
 }

@@ -31,8 +31,9 @@ type VMPaths struct {
 }
 
 type Config struct {
-	VM     VMPaths `json:"-"`
-	launch func(string, string, int) error
+	MemoryBackend string  `json:"memory_backend,omitempty"`
+	VM            VMPaths `json:"-"`
+	launch        func(string, string, int, ...string) error
 
 	CacheRoot         string             `json:"cache_root,omitempty"`
 	Kernel            string             `json:"kernel"`
@@ -46,7 +47,7 @@ type Config struct {
 	Deny              []netip.Prefix     `json:"deny_cidrs"`
 }
 
-func LoadConfigAt(path string, launch func(string, string, int) error) (Config, error) {
+func LoadConfigAt(path string, launch func(string, string, int, ...string) error) (Config, error) {
 	c := Config{VM: VMPaths{JailBase: defaultJailBase, Firecracker: "/usr/local/bin/firecracker", Jailer: "/usr/local/bin/jailer"}, launch: launch}
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -57,6 +58,9 @@ func LoadConfigAt(path string, launch func(string, string, int) error) (Config, 
 	}
 	if !filepath.IsAbs(c.Kernel) || !filepath.IsAbs(c.Template) || c.TemplateVersion == "" || len(c.Profiles) == 0 {
 		return c, errors.New("incomplete sandbox configuration")
+	}
+	if c.MemoryBackend != "" && c.MemoryBackend != "File" && c.MemoryBackend != "Uffd" {
+		return c, errors.New("memory_backend must be File or Uffd")
 	}
 	switch c.GuestConsole {
 	case "", "ttyS0", "ttyAMA0", "hvc0":

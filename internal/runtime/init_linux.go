@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/hejw/likedocker/internal/core/process"
+	"github.com/hejw/likedocker/internal/policy"
 	"github.com/hejw/likedocker/internal/volume"
 	"golang.org/x/sys/unix"
 )
@@ -54,6 +56,18 @@ func InitMain() error {
 	}
 
 	if rootfs != "" {
+		var devices []*os.File
+		if rootlessService() {
+			for _, d := range standardDevNodes {
+				fd, e := unix.Open(d.path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+				if e != nil {
+					return e
+				}
+				f := os.NewFile(uintptr(fd), d.path)
+				devices = append(devices, f)
+				defer f.Close()
+			}
+		}
 		if err := pivotRoot(rootfs); err != nil {
 			return fmt.Errorf("pivot root: %w", err)
 		}
@@ -81,7 +95,7 @@ func InitMain() error {
 				return err
 			}
 		}
-		if err := makeDevNodes(); err != nil {
+		if err := installDevNodes(devices); err != nil {
 			return fmt.Errorf("create device nodes: %w", err)
 		}
 	} else {
@@ -100,6 +114,12 @@ func InitMain() error {
 			return fmt.Errorf("missing sync pipe")
 		}
 		err := waitForParent(pipe)
+		if err == nil && os.Getenv(envServicePolicy) != "" {
+			var p policy.Policy
+			if err = json.Unmarshal([]byte(os.Getenv(envServicePolicy)), &p); err == nil && len(p.Secrets) > 0 {
+				err = installServiceCA(pipe)
+			}
+		}
 		pipe.Close()
 		if err != nil {
 			return err
@@ -151,6 +171,12 @@ func execUser(userArgs []string, control *os.File) error {
 	}
 	cmd := &exec.Cmd{Path: binary, Args: userArgs, Env: finalEnv, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		SysProcAttr: &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}}
+	if os.Getenv("LIKEDOCKER_EXEC_TTY") == "1" {
+		cmd.SysProcAttr.Setpgid = false
+		cmd.SysProcAttr.Setsid = true
+		cmd.SysProcAttr.Setctty = true
+		cmd.SysProcAttr.Ctty = 0
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -218,7 +244,9 @@ func bindVolumes(rootfs string, mounts []volume.Mount) error {
 		if err != nil {
 			return err
 		}
-		if m.Named && os.Getenv("LIKEDOCKER_RESTRICTED") == "1" {
+		if m.Named && rootlessService() {
+			err = bindRestrictedHost(m.Source, target)
+		} else if m.Named && os.Getenv("LIKEDOCKER_RESTRICTED") == "1" {
 			if ns == nil {
 				// FDs 3 and 4 carry startup synchronization. The parent
 				// creates fd 5 while /proc still addresses host PIDs.

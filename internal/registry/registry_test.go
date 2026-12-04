@@ -3,6 +3,7 @@ package registry
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -272,5 +273,60 @@ func TestCachedLayerSkipsBlobGETForDigestPull(t *testing.T) {
 	}
 	if _, err = store.Lookup(parsed); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEnsureEnforcesLayerLimitsBeforePublishing(t *testing.T) {
+	host := newTestRegistry(t)
+	layer := tarLayer(t, map[string]string{"dir/file": "ok"})
+	diffID, err := layer.DiffID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag, err := name.NewTag(host+"/test/limited:v1", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(tag, img); err != nil {
+		t.Fatal(err)
+	}
+	store := image.NewStore(t.TempDir())
+	ref, err := image.ParseReference(tag.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LIKEDOCKER_IMAGE_LAYER_MAX_ENTRIES", "1")
+	if _, err := Ensure(t.Context(), store, tag.Name()); err == nil || !strings.Contains(err.Error(), "filesystem paths") {
+		t.Fatalf("cold pull: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(store.LayerPath(diffID.String()))); err != nil || len(entries) != 0 {
+		t.Fatalf("failed layer or staging directory remains: %v, %v", entries, err)
+	}
+	if _, err := store.Lookup(ref); !errors.Is(err, os.ErrNotExist) || store.HasMetadata(diffID.String()) {
+		t.Fatalf("failed pull published metadata or manifest: %v", err)
+	}
+
+	t.Setenv("LIKEDOCKER_IMAGE_LAYER_MAX_ENTRIES", "2")
+	if _, err := Ensure(t.Context(), store, tag.Name()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LIKEDOCKER_IMAGE_LAYER_MAX_ENTRIES", "1")
+	if _, err := Ensure(t.Context(), store, tag.Name()); err != nil {
+		t.Fatalf("complete cached layer: %v", err)
+	}
+	// A legacy layer without its index must pass the current limits on hydration.
+	index := filepath.Join(store.Root, "layers", "metadata", diffID.Hex+".json")
+	if err := os.Remove(index); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ensure(t.Context(), store, tag.Name()); err == nil || !strings.Contains(err.Error(), "filesystem paths") {
+		t.Fatalf("reindex: %v", err)
+	}
+	if present, err := store.HasLayer(diffID.String()); err != nil || !present || store.HasMetadata(diffID.String()) {
+		t.Fatalf("unexpected cache after failed reindex: present=%v, %v", present, err)
 	}
 }

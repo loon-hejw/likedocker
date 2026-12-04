@@ -9,6 +9,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type syscallRule struct {
+	name   string
+	number uint32
+}
+
+// SyscallNames lists the native unconditional workload syscalls for OCI profiles.
+// Socket families and namespace creation have separate argument filters.
+func SyscallNames() []string {
+	names := make([]string, 0, len(commonSyscalls)+len(archSyscalls))
+	for _, rules := range [][]syscallRule{commonSyscalls, archSyscalls} {
+		for _, rule := range rules {
+			names = append(names, rule.name)
+		}
+	}
+	return names
+}
+
 // RestrictSyscalls installs the workload allowlist on every thread.
 // Its descendants inherit the filter across clone and exec.
 func RestrictSyscalls() error {
@@ -48,9 +65,9 @@ func RestrictSyscalls() error {
 		{Code: ret, K: deny},
 		{Code: ret, K: unix.SECCOMP_RET_ALLOW},
 	}
-	for _, calls := range [][]uint32{commonSyscalls, archSyscalls} {
+	for _, calls := range [][]syscallRule{commonSyscalls, archSyscalls} {
 		for _, call := range calls {
-			filter = append(filter, unix.SockFilter{Code: equal, K: call, Jf: 1}, unix.SockFilter{Code: ret, K: unix.SECCOMP_RET_ALLOW})
+			filter = append(filter, unix.SockFilter{Code: equal, K: call.number, Jf: 1}, unix.SockFilter{Code: ret, K: unix.SECCOMP_RET_ALLOW})
 		}
 	}
 	filter = append(filter, unix.SockFilter{Code: ret, K: deny})

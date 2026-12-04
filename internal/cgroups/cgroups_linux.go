@@ -12,7 +12,7 @@ import (
 //
 // Each requested controller is delegated when its limit is configured.
 func New(id string) (*Cgroup, error) {
-	return NewAt(defaultRoot, id)
+	return NewAt(configuredRoot(), id)
 }
 
 func NewAt(root, id string) (*Cgroup, error) {
@@ -29,7 +29,7 @@ func NewAt(root, id string) (*Cgroup, error) {
 // FromID returns a Cgroup handle for an existing container id without creating
 // any directory. Use it for teardown (Delete) of a previously created cgroup.
 func FromID(id string) *Cgroup {
-	return &Cgroup{root: defaultRoot, id: id}
+	return &Cgroup{root: configuredRoot(), id: id}
 }
 
 func (c *Cgroup) enableController(name string) error {
@@ -96,3 +96,10 @@ func (c *Cgroup) Delete() error {
 }
 
 func (c *Cgroup) Open() (*os.File, error) { return os.Open(c.path()) }
+
+func configuredRoot() string {
+	if p := os.Getenv("LIKEDOCKER_CGROUP_ROOT"); filepath.IsAbs(p) {
+		return p
+	}
+	return defaultRoot
+}

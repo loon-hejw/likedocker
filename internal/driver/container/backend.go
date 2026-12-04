@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/hejw/likedocker/internal/cgroups"
 	"github.com/hejw/likedocker/internal/core/id"
 	"github.com/hejw/likedocker/internal/core/storage"
 	"github.com/hejw/likedocker/internal/core/taskstate"
@@ -68,11 +69,7 @@ func (b *Backend) prepare(ctx context.Context, s driver.Spec) (*session.Workload
 		lock.Close()
 		return nil, err
 	}
-	materialize := store.MaterializeRoot
-	if s.WritableRoot {
-		materialize = store.MaterializeSandboxRoot
-	}
-	w.ImageRoot, err = materialize(ctx, view)
+	w.ImageRoot, w.ImageLayers, err = store.SandboxRoot(ctx, view, s.WritableRoot)
 	if err == nil {
 		err = store.BindRoot(b.Sessions.Manager.TaskFile(s.ID))
 	}
@@ -120,7 +117,7 @@ func (b *Backend) Create(ctx context.Context, s driver.Spec) (driver.Instance, e
 	if s.Mode != driver.ModeService {
 		return b.Sessions.Create(ctx, s)
 	}
-	if s.Rootless || s.Network == driver.NetEgress {
+	if s.Rootless || s.Network == driver.NetEgress && s.Policy == nil {
 		return driver.Instance{}, errors.New("use session or job mode for a rootless or egress workload")
 	}
 	if s.Template != "" {
@@ -155,6 +152,23 @@ func (b *Backend) Create(ctx context.Context, s driver.Spec) (driver.Instance, e
 }
 
 func (b *Backend) RunService(ctx context.Context, spec ctr.ContainerSpec) (string, error) {
+	if spec.Policy != nil {
+		cpu, memory, err := cgroups.SandboxLimits(spec.CPU, spec.Memory)
+		if err != nil {
+			return "", err
+		}
+		s := driver.Spec{Mode: driver.ModeService, Driver: driver.Container, Image: spec.Image, Args: spec.Args,
+			Env: spec.Env, Mounts: spec.Mounts, Ports: spec.Ports, Privileged: spec.Privileged, CPUs: cpu,
+			MemoryMiB: memory, Network: driver.NetworkPolicy(spec.NetworkMode), Policy: spec.Policy}
+		if err = driver.ApplyPolicy(&s); err != nil {
+			return "", err
+		}
+		if err = driver.Validate(driver.Container, b.Capabilities(), s); err != nil {
+			return "", err
+		}
+		effective := containerSpec(s)
+		spec.NetworkMode, spec.CPU, spec.Memory, spec.Policy = effective.NetworkMode, effective.CPU, effective.Memory, s.Policy
+	}
 	spec.Context = ctx
 	return ctr.RunAt(b.Store, spec)
 }
@@ -312,7 +326,7 @@ func (b *Backend) Call(ctx context.Context, key string, r rpc.Request) (rpc.Resu
 }
 
 func containerSpec(s driver.Spec) ctr.ContainerSpec {
-	v := ctr.ContainerSpec{Name: s.Name, Image: s.Image, Args: s.Args, Env: s.Env, WorkingDir: s.WorkingDir, Mounts: s.Mounts, Ports: s.Ports, NetworkMode: string(s.Network), Privileged: s.Privileged}
+	v := ctr.ContainerSpec{Name: s.Name, Image: s.Image, Args: s.Args, Env: s.Env, WorkingDir: s.WorkingDir, Mounts: s.Mounts, Ports: s.Ports, NetworkMode: string(s.Network), Privileged: s.Privileged, Policy: s.Policy, Tenant: s.Tenant, Owner: s.Owner}
 	if s.CPUs > 0 {
 		v.CPU = strconv.FormatFloat(s.CPUs, 'f', -1, 64)
 	}

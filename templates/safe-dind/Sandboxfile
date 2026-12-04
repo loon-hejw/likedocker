@@ -1,0 +1,17 @@
+version: 1
+name: safe-dind
+image: ghcr.io/likedocker/safe-dind:latest
+driver: microvm
+writable_root: true
+working_dir: /workspace
+resources:
+  cpus: 4
+  memory_mib: 4096
+  disk_gib: 16
+policy:
+  version: 1
+  network: egress
+  allow_domains:
+    - registry-1.docker.io
+    - auth.docker.io
+    - production.cloudflare.docker.com

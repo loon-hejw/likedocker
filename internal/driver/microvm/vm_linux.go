@@ -74,6 +74,10 @@ func (t *tail) String() string {
 }
 
 type machine struct {
+	pager         *pageServer
+	snapshotAPI   bool
+	restore       *memoryCheckpoint
+	checkpointDir string
 	// Shared by the control listener and every tools listener for this machine.
 	mutations      chan struct{}
 	cacheSeq       uint64           // protected by mutations
@@ -117,6 +121,9 @@ func (m *machine) bind(source, name string, readonly bool) error {
 }
 
 func (m *machine) close() error {
+	if m.pager != nil {
+		m.pager.Close()
+	}
 	if m.proxy != nil {
 		m.proxy.Close()
 	}
@@ -207,18 +214,24 @@ func (m *machine) prepare(c Config, s *Store, t Task) error {
 			return err
 		}
 		cacheDisk := filepath.Join(m.jail, "cache.ext4")
-		f, err := os.OpenFile(cacheDisk, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
-		}
-		if err = errors.Join(f.Truncate(plan.ImageBytes), f.Close()); err != nil {
-			return err
-		}
-		if err = c.runTool("mke2fs", plan.Ext4Args(cacheDisk, 0, 0)...); err != nil {
-			return err
-		}
-		if err = os.Chown(cacheDisk, vmmUID, vmmUID); err != nil {
-			return err
+		if m.restore != nil {
+			if err := c.copyDisk(filepath.Join(m.checkpointDir, "cache.ext4"), cacheDisk, 0660); err != nil {
+				return err
+			}
+		} else {
+			f, err := os.OpenFile(cacheDisk, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err != nil {
+				return err
+			}
+			if err = errors.Join(f.Truncate(plan.ImageBytes), f.Close()); err != nil {
+				return err
+			}
+			if err = c.runTool("mke2fs", plan.Ext4Args(cacheDisk, 0, 0)...); err != nil {
+				return err
+			}
+			if err = os.Chown(cacheDisk, vmmUID, vmmUID); err != nil {
+				return err
+			}
 		}
 		device := "vdb"
 		if m.image {
@@ -259,8 +272,13 @@ func (m *machine) prepare(c Config, s *Store, t Task) error {
 	if err = os.Chown(m.jail, vmmUID, vmmUID); err != nil {
 		return err
 	}
+	m.guest = rpc.NewClient(guestDial(filepath.Join(m.jail, "v.sock")))
+	return m.startProxy(c, t)
+}
+
+func (m *machine) startProxy(c Config, t Task) error {
 	sock := filepath.Join(m.jail, "v.sock")
-	m.guest = rpc.NewClient(guestDial(sock))
+	egressEnabled := t.Spec != nil && t.Spec.Network == "egress"
 	if !egressEnabled {
 		return nil
 	}
@@ -288,11 +306,20 @@ func (m *machine) prepare(c Config, s *Store, t Task) error {
 }
 
 func (m *machine) launch(id string) error {
-	cmd := exec.Command(m.paths.Jailer,
+	args := []string{
 		"--id", id, "--exec-file", m.paths.Firecracker,
 		"--uid", strconv.Itoa(vmmUID), "--gid", strconv.Itoa(vmmUID),
 		"--chroot-base-dir", m.paths.JailBase, "--cgroup-version", "2",
-		"--", "--no-api", "--config-file", "/vm.json")
+		"--"}
+	if m.snapshotAPI {
+		args = append(args, "--api-sock", "/api.sock")
+	} else {
+		args = append(args, "--no-api")
+	}
+	if m.restore == nil {
+		args = append(args, "--config-file", "/vm.json")
+	}
+	cmd := exec.Command(m.paths.Jailer, args...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	cmd.Stdout = &m.logs
 	cmd.Stderr = &m.logs

@@ -1,3 +1,8 @@
+import {checkedOffset, connectProcess, decodeProcessPage} from "./process.js";
+import type {ProcessInfo} from "./process.js";
+import {createUnixFetch, defaultLocalSocketPath} from "./local.js";
+export type {ProcessAttachment, ProcessInfo, ProcessPage} from "./process.js";
+
 export interface SandboxSpec {
   kind?: "session" | "job" | "stage";
   driver?: "container" | "microvm" | "native";
@@ -29,6 +34,7 @@ export interface Task {
   kernel_sha256?: string;
   template_version?: string;
   fork_parent?: string;
+  resume_mode?: "memory" | "disk";
   provisioned: boolean;
   deleting?: boolean;
   created_at: string;
@@ -86,14 +92,27 @@ export class APIError extends Error {
 
 export class Client {
   private readonly base: string;
+  private readonly transport: typeof fetch;
 
-  constructor(url: string, private readonly token: string, private readonly transport: typeof fetch = fetch, private readonly timeoutMs = 660_000) {
-    const address = new URL(url);
-    if (address.protocol !== "https:" || address.username || address.password || address.search || address.hash) {
-      throw new TypeError("controller URL must be HTTPS");
-    }
+  constructor(url: string, private readonly token: string = "", transport?: typeof fetch, private readonly timeoutMs = 660_000) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new RangeError("timeoutMs must be positive");
+    const address = new URL(url);
+    if (address.protocol === "local:" || address.protocol === "unix:") {
+      const sock = address.protocol === "unix:" && address.pathname ? address.pathname : defaultLocalSocketPath();
+      this.base = "http://localhost/v1";
+      this.transport = transport ?? createUnixFetch(sock);
+      return;
+    }
+    if (address.protocol !== "https:" || address.username || address.password || address.search || address.hash) {
+      throw new TypeError("controller URL must be HTTPS or local:///unix://");
+    }
     this.base = url.replace(/\/+$/, "") + "/v1";
+    this.transport = transport ?? fetch;
+  }
+
+  static local(opts?: { socketPath?: string; transport?: typeof fetch; timeoutMs?: number }) {
+    const url = opts?.socketPath ? "unix://" + opts.socketPath : "local://";
+    return new Client(url, "", opts?.transport, opts?.timeoutMs);
   }
 
   private id(value: string) {
@@ -104,7 +123,8 @@ export class Client {
   private task(id: string) { return "/sandboxes/" + this.id(id); }
 
   private async send(method: string, path: string, body?: unknown, key?: string, signal?: AbortSignal, accept = "application/json") {
-    const headers = new Headers({ Authorization: "Bearer " + this.token, Accept: accept });
+    const headers = new Headers({ Accept: accept });
+    if (this.token) headers.set("Authorization", "Bearer " + this.token);
     if (key) headers.set("Idempotency-Key", key);
     if (body !== undefined) headers.set("Content-Type", "application/json");
     const deadline = AbortSignal.timeout(this.timeoutMs);
@@ -167,8 +187,74 @@ export class Client {
     return this.request<ExecResult>("POST", this.task(id) + "/call", command(args, options), undefined, signal);
   }
 
-  fork(id: string, count = 1, key: string = crypto.randomUUID()) {
-    return this.request<{children: string[]}>("POST", this.task(id) + "/fork", {count}, key);
+  runCode(id: string, code: string, opts?: { language?: "python" | "node" | "bash"; timeoutSeconds?: number }) {
+    const lang = opts?.language ?? "python";
+    const argv =
+      lang === "python" ? ["python3", "-c", code]
+      : lang === "node" ? ["node", "-e", code]
+      : lang === "bash" ? ["bash", "-lc", code]
+      : (() => { throw new TypeError("unsupported language " + lang); })();
+    return this.exec(id, argv, opts?.timeoutSeconds ?? 30);
+  }
+
+  async startProcess(id: string, args: string[], options: ExecOptions & {pty?: boolean; rows?: number; cols?: number} = {}) {
+    const path = this.task(id) + "/processes";
+    try {
+      return await this.request<ProcessInfo>("POST", path, {
+        args, pty: options.pty, rows: options.rows, cols: options.cols, env: options.env,
+        working_dir: options.workingDir, timeout_seconds: options.timeoutSeconds,
+      }, undefined, options.signal);
+    } catch (error) {
+      if (error instanceof APIError) throw error;
+      throw new APIError(502, "process start outcome unknown after disconnect", true);
+    }
+  }
+
+  listProcesses(id: string) { return this.request<ProcessInfo[]>("GET", this.task(id) + "/processes"); }
+
+  private processPath(id: string, processId: string) { return this.task(id) + "/processes/" + this.id(processId); }
+
+  signalProcess(id: string, processId: string, signal = "TERM") {
+    return this.request<ProcessInfo>("POST", this.processPath(id, processId) + "/signal", {signal});
+  }
+
+  resizePty(id: string, processId: string, rows: number, cols: number) {
+    return this.request<ProcessInfo>("POST", this.processPath(id, processId) + "/resize", {rows, cols});
+  }
+
+  async processOutput(id: string, processId: string, offset = 0) {
+    const page = await this.request("GET", this.processPath(id, processId) + "/output?offset=" + checkedOffset(offset));
+    return decodeProcessPage(page, processId, offset);
+  }
+
+  attachProcess(id: string, processId: string, offset = 0) {
+    const url = new URL(this.base + this.processPath(id, processId) + "/attach");
+    url.protocol = "wss:";
+    return connectProcess(url, processId, this.token, offset, this.timeoutMs);
+  }
+
+  async previewUrl(id: string, port: number) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RangeError("invalid preview port");
+    return (await this.request<{url: string}>("POST", this.task(id) + "/preview/" + port)).url;
+  }
+
+  fork(id: string, count = 1, key: string = crypto.randomUUID(), opts?: { fromCheckpoint?: string; mode?: "disk" | "memory" }) {
+    const body: Record<string, unknown> = { count };
+    if (opts?.fromCheckpoint) body.from_checkpoint = this.id(opts.fromCheckpoint);
+    if (opts?.mode) body.mode = opts.mode;
+    return this.request<{children: string[]}>("POST", this.task(id) + "/fork", body, key);
+  }
+
+  checkpoint(id: string, name?: string) {
+    return this.request<Checkpoint>("POST", this.task(id) + "/checkpoints", name ? { name } : undefined);
+  }
+
+  listCheckpoints(id: string) {
+    return this.request<Checkpoint[]>("GET", this.task(id) + "/checkpoints");
+  }
+
+  rewind(id: string, checkpointId: string) {
+    return this.request<Task>("POST", this.task(id) + "/rewind", { checkpoint_id: this.id(checkpointId) });
   }
 
   merge(child: string) { return this.request<WorkspaceReport>("POST", this.task(child) + "/merge"); }
@@ -271,6 +357,51 @@ export class Client {
   }
 
   start(id: string) { return this.request<Task>("POST", this.task(id) + "/start"); }
+  pause(id: string) { return this.request<Task>("POST", this.task(id) + "/pause"); }
+  resume(id: string, allowDiskFallback = false) {
+    return this.request<Task>("POST", this.task(id) + "/resume", {allow_disk_fallback: allowDiskFallback});
+  }
   stop(id: string) { return this.request<Task>("POST", this.task(id) + "/stop"); }
   remove(id: string) { return this.request<Task>("DELETE", this.task(id)); }
+  usage(opts?: { from?: string; until?: string; after?: string; limit?: number; tenant?: string }) {
+    const params = new URLSearchParams();
+    if (opts?.from) params.set("from", opts.from);
+    if (opts?.until) params.set("until", opts.until);
+    if (opts?.after) params.set("after", opts.after);
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts?.tenant) params.set("tenant", opts.tenant);
+    const q = params.toString();
+    return this.request<UsageResponse>("GET", "/usage" + (q ? "?" + q : ""));
+  }
+}
+
+export interface UsageItem {
+  sandbox_id: string;
+  driver: string;
+  vcpu_seconds: number;
+  mem_mib_seconds: number;
+  disk_gib_hours: number;
+}
+
+export interface UsageResponse {
+  tenant: string;
+  owner: string;
+  from: string;
+  until: string;
+  items: UsageItem[];
+  next?: string;
+}
+
+export interface Checkpoint {
+  id: string;
+  sandbox_id: string;
+  tenant?: string;
+  owner?: string;
+  name?: string;
+  parent_checkpoint?: string;
+  generation: string;
+  memory_sha256?: string;
+  state_sha256?: string;
+  root_sha256?: string;
+  created_at: string;
 }
